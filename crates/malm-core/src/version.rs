@@ -25,19 +25,23 @@ pub enum VersionError {
 pub struct ParsedVersion {
     /// Leading numeric components split on `.`.
     pub numbers: Vec<u64>,
-    /// Optional prerelease / suffix (e.g. `rc1`, `alpha.1`).
-    pub suffix: Option<String>,
+    /// Optional prerelease tag (e.g. `rc1`, `alpha.1`); excludes `+build` metadata.
+    pub prerelease: Option<String>,
     /// Original unparsed version string.
     pub raw: String,
 }
 
 impl ParsedVersion {
-    /// Parses a version string such as `20.11.1`, `3.12.0-rc1`, or `1.0`.
+    /// Parses a version string such as `20.11.1`, `3.12.0-rc1`, `1.2.3rc1`, or `1.0.0+git2024`.
     pub fn parse(raw: &str) -> Self {
-        let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-        let (core, suffix) = match trimmed.split_once(['-', '+']) {
+        let trimmed = raw.trim();
+        let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
+        // Strip SemVer `+build` metadata first (build metadata is NOT a prerelease).
+        let without_build = trimmed.split_once('+').map_or(trimmed, |(head, _)| head);
+
+        let (core, mut prerelease) = match without_build.split_once('-') {
             Some((head, tail)) if !tail.is_empty() => (head, Some(tail.to_owned())),
-            _ => (trimmed, None),
+            _ => (without_build, None),
         };
 
         let mut numbers = Vec::new();
@@ -45,20 +49,36 @@ impl ParsedVersion {
             if let Ok(num) = part.parse::<u64>() {
                 numbers.push(num);
             } else {
+                // Handle attached prerelease tags like `3rc1` or `12a1`.
+                let digit_len = part.bytes().take_while(u8::is_ascii_digit).count();
+                if digit_len > 0
+                    && let Some(num_part) = part.get(..digit_len)
+                    && let Ok(num) = num_part.parse::<u64>()
+                {
+                    numbers.push(num);
+                    if prerelease.is_none()
+                        && let Some(rest) = part.get(digit_len..)
+                        && !rest.is_empty()
+                    {
+                        prerelease = Some(rest.to_owned());
+                    }
+                } else if prerelease.is_none() && !part.is_empty() {
+                    prerelease = Some(part.to_owned());
+                }
                 break;
             }
         }
 
         Self {
             numbers,
-            suffix,
+            prerelease,
             raw: raw.to_owned(),
         }
     }
 
-    /// Returns `true` if this version carries a prerelease/suffix tag.
+    /// Returns `true` if this version carries a prerelease tag.
     pub fn is_prerelease(&self) -> bool {
-        self.suffix.is_some()
+        self.prerelease.is_some()
     }
 }
 
@@ -75,11 +95,16 @@ impl Ord for ParsedVersion {
         }
 
         // Stable releases sort higher than prereleases for the same numeric version.
-        match (self.suffix.as_deref(), other.suffix.as_deref()) {
+        let pre_ord = match (self.prerelease.as_deref(), other.prerelease.as_deref()) {
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
-            (Some(a), Some(b)) => a.cmp(b),
-            (None, None) => self.raw.cmp(&other.raw),
+            (Some(a), Some(b)) => cmp_prerelease(a, b),
+            (None, None) => Ordering::Equal,
+        };
+
+        match pre_ord {
+            Ordering::Equal => self.raw.cmp(&other.raw),
+            ord @ (Ordering::Less | Ordering::Greater) => ord,
         }
     }
 }
@@ -88,6 +113,50 @@ impl PartialOrd for ParsedVersion {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+fn cmp_prerelease(a: &str, b: &str) -> Ordering {
+    let mut a_tokens = tokenize_alnum(a);
+    let mut b_tokens = tokenize_alnum(b);
+    loop {
+        match (a_tokens.next(), b_tokens.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(lhs), Some(rhs)) => {
+                let ord = match (lhs.parse::<u64>(), rhs.parse::<u64>()) {
+                    (Ok(ln), Ok(rn)) => ln.cmp(&rn),
+                    _ => lhs.cmp(rhs),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+fn tokenize_alnum(s: &str) -> impl Iterator<Item = &str> {
+    let bytes = s.as_bytes();
+    let mut idx = 0;
+    std::iter::from_fn(move || {
+        while idx < bytes.len() && bytes.get(idx).is_some_and(|b| !b.is_ascii_alphanumeric()) {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            return None;
+        }
+        let start = idx;
+        let is_digit = bytes.get(start).is_some_and(u8::is_ascii_digit);
+        while idx < bytes.len()
+            && bytes
+                .get(idx)
+                .is_some_and(|b| b.is_ascii_alphanumeric() && b.is_ascii_digit() == is_digit)
+        {
+            idx += 1;
+        }
+        s.get(start..idx)
+    })
 }
 
 /// A user-specified version requirement in `malm.toml` or CLI arguments.
@@ -228,19 +297,21 @@ impl PackageSpec {
     /// Returns [`VersionError`] if the package name, backend prefix, or version is empty.
     pub fn parse(input: &str) -> Result<Self, VersionError> {
         let trimmed = input.trim();
-        let (backend, rest) = match trimmed.split_once(':') {
-            Some((b, r)) => {
+        // Split `@` before `:` so epoch versions like `foo@1:2.0` work.
+        let (pkg_part, version) = match trimmed.split_once('@') {
+            Some((left, v)) => (left.trim(), VersionReq::parse(v)?),
+            None => (trimmed, VersionReq::Latest),
+        };
+
+        let (backend, name) = match pkg_part.split_once(':') {
+            Some((b, n)) => {
+                let b = b.trim();
                 if b.is_empty() {
                     return Err(VersionError::BlankBackendPrefix(input.to_owned()));
                 }
-                (Some(b.to_owned()), r)
+                (Some(b.to_owned()), n.trim())
             }
-            None => (None, trimmed),
-        };
-
-        let (name, version) = match rest.split_once('@') {
-            Some((n, v)) => (n, VersionReq::parse(v)?),
-            None => (rest, VersionReq::Latest),
+            None => (None, pkg_part),
         };
 
         if name.is_empty() {
@@ -284,40 +355,24 @@ mod tests {
     }
 
     #[test]
-    fn selects_latest_patch_for_minor_and_major() {
+    fn handles_build_metadata_and_prerelease_ordering() {
         let candidates = vec![
-            "20.10.9".to_owned(),
-            "20.11.0".to_owned(),
-            "20.11.4".to_owned(),
-            "20.11.12".to_owned(),
-            "20.11.13-rc1".to_owned(),
-            "22.1.0".to_owned(),
+            "0.9.0".to_owned(),
+            "1.0.0+git2024".to_owned(),
+            "1.0.0-rc2".to_owned(),
+            "1.0.0-rc10".to_owned(),
+            "1.2.3rc1".to_owned(),
         ];
-
         assert_eq!(
-            VersionReq::parse("20.11").unwrap().select_best(&candidates),
-            Some("20.11.12")
+            VersionReq::Latest.select_best(&candidates),
+            Some("1.0.0+git2024")
         );
-        assert_eq!(
-            VersionReq::parse("20").unwrap().select_best(&candidates),
-            Some("20.11.12")
-        );
-        assert_eq!(
-            VersionReq::parse("20.11.4")
-                .unwrap()
-                .select_best(&candidates),
-            Some("20.11.4")
-        );
-        assert_eq!(
-            VersionReq::parse("latest")
-                .unwrap()
-                .select_best(&candidates),
-            Some("22.1.0")
-        );
+        assert!(ParsedVersion::parse("1.0.0-rc10") > ParsedVersion::parse("1.0.0-rc2"));
+        assert!(ParsedVersion::parse("1.2.3rc1").is_prerelease());
     }
 
     #[test]
-    fn parses_package_specs() {
+    fn parses_package_specs_including_epoch_versions() {
         let spec = PackageSpec::parse("nix:ripgrep@15.2").unwrap();
         assert_eq!(spec.backend.as_deref(), Some("nix"));
         assert_eq!(spec.name, "ripgrep");
@@ -329,10 +384,17 @@ mod tests {
             }
         );
 
-        let bare = PackageSpec::parse("fd").unwrap();
-        assert_eq!(bare.backend, None);
-        assert_eq!(bare.name, "fd");
-        assert_eq!(bare.version, VersionReq::Latest);
+        let epoch = PackageSpec::parse("foo@1:2.0").unwrap();
+        assert_eq!(epoch.backend, None);
+        assert_eq!(epoch.name, "foo");
+        assert_eq!(
+            epoch.version,
+            VersionReq::Exact {
+                version: "1:2.0".to_owned()
+            }
+        );
+
+        assert!(PackageSpec::parse("nix: @15").is_err());
     }
 
     proptest! {

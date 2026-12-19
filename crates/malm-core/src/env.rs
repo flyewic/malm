@@ -42,36 +42,54 @@ pub struct EnvPatch {
 }
 
 impl EnvPatch {
-    /// Returns `true` if this patch performs no modifications.
+    /// Returns `true` if this patch performs no effective modifications.
     pub fn is_empty(&self) -> bool {
-        self.path_prepend.is_empty()
+        self.path_prepend.iter().all(String::is_empty)
             && self.env_set.is_empty()
-            && self.env_prepend.is_empty()
+            && self
+                .env_prepend
+                .values()
+                .all(|entries| entries.iter().all(String::is_empty))
             && self.env_unset.is_empty()
     }
 
-    /// Merges `other` into `self` (values in `other` take precedence).
+    /// Merges `other` into `self` (values and prepends in `other` take precedence).
     pub fn merge(&mut self, other: Self) {
-        for p in other.path_prepend {
-            if !self.path_prepend.contains(&p) {
-                self.path_prepend.push(p);
-            }
-        }
-        for (k, v) in other.env_set {
-            self.env_set.insert(k, v);
-        }
-        for (k, entries) in other.env_prepend {
-            let slot = self.env_prepend.entry(k).or_default();
-            for entry in entries {
-                if !slot.contains(&entry) {
-                    slot.push(entry);
+        if !other.path_prepend.is_empty() {
+            let mut merged = Vec::with_capacity(other.path_prepend.len() + self.path_prepend.len());
+            for p in other
+                .path_prepend
+                .into_iter()
+                .chain(self.path_prepend.drain(..))
+            {
+                if !p.is_empty() && !merged.contains(&p) {
+                    merged.push(p);
                 }
             }
+            self.path_prepend = merged;
         }
+
+        for (k, entries) in other.env_prepend {
+            let slot = self.env_prepend.entry(k).or_default();
+            let mut merged = Vec::with_capacity(entries.len() + slot.len());
+            for entry in entries.into_iter().chain(slot.drain(..)) {
+                if !entry.is_empty() && !merged.contains(&entry) {
+                    merged.push(entry);
+                }
+            }
+            *slot = merged;
+        }
+
         for k in other.env_unset {
+            self.env_set.remove(&k);
             if !self.env_unset.contains(&k) {
                 self.env_unset.push(k);
             }
+        }
+
+        for (k, v) in other.env_set {
+            self.env_unset.retain(|u| u != &k);
+            self.env_set.insert(k, v);
         }
     }
 }
@@ -165,20 +183,38 @@ pub fn compute_transition(
         }
     }
 
+    // Snapshot clean baseline before applying `next_patch` so `original_env` never captures
+    // intermediate prepends.
+    let baseline = working.clone();
+
     // 2. Apply next patch and record the new EnvState.
     let new_state = next_patch.filter(|p| !p.is_empty()).map(|patch| {
         let mut state = EnvState::default();
 
-        // Prepend PATH entries.
-        if !patch.path_prepend.is_empty() {
-            apply_prepend(&mut working, &mut state, "PATH", &patch.path_prepend);
+        // Combine `path_prepend` and any `env_prepend["PATH"]` into a single `PATH` prepend.
+        let mut combined_path = Vec::new();
+        for entry in &patch.path_prepend {
+            if !entry.is_empty() && !combined_path.contains(entry) {
+                combined_path.push(entry.clone());
+            }
+        }
+        if let Some(extra_path) = patch.env_prepend.get("PATH") {
+            for entry in extra_path {
+                if !entry.is_empty() && !combined_path.contains(entry) {
+                    combined_path.push(entry.clone());
+                }
+            }
+        }
+        if !combined_path.is_empty() {
+            apply_prepend(&mut working, &mut state, "PATH", &combined_path);
         }
 
         // Prepend other colon-separated variables.
         for (var, entries) in &patch.env_prepend {
-            if !entries.is_empty() {
-                apply_prepend(&mut working, &mut state, var, entries);
+            if var == "PATH" {
+                continue;
             }
+            apply_prepend(&mut working, &mut state, var, entries);
         }
 
         // Unset variables.
@@ -186,7 +222,7 @@ pub fn compute_transition(
             if !state.original_env.contains_key(key) {
                 state
                     .original_env
-                    .insert(key.clone(), working.get(key).cloned());
+                    .insert(key.clone(), baseline.get(key).cloned());
             }
             working.remove(key);
         }
@@ -196,7 +232,7 @@ pub fn compute_transition(
             if !state.original_env.contains_key(key) {
                 state
                     .original_env
-                    .insert(key.clone(), working.get(key).cloned());
+                    .insert(key.clone(), baseline.get(key).cloned());
             }
             working.insert(key.clone(), value.clone());
         }
@@ -229,6 +265,16 @@ fn apply_prepend(
     var: &str,
     entries: &[String],
 ) {
+    let mut added = Vec::new();
+    for entry in entries {
+        if !entry.is_empty() && !added.contains(entry) {
+            added.push(entry.clone());
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+
     let existed = working.contains_key(var);
     if !existed {
         state.created_list_vars.push(var.to_owned());
@@ -242,23 +288,17 @@ fn apply_prepend(
         }
     });
 
-    let mut added = Vec::new();
-    let mut combined = Vec::new();
-    for entry in entries {
-        if !entry.is_empty() && !combined.contains(entry) {
-            combined.push(entry.clone());
-            added.push(entry.clone());
-        }
-    }
-    for entry in existing {
-        combined.push(entry);
-    }
+    let mut combined = added.clone();
+    combined.extend(existing);
 
     working.insert(var.to_owned(), combined.join(":"));
     state.prepended.insert(var.to_owned(), added);
 }
 
 fn remove_prepended<'a>(current: &'a str, added: &[String]) -> Vec<&'a str> {
+    if current.is_empty() {
+        return Vec::new();
+    }
     let mut to_remove: Vec<&str> = added.iter().map(String::as_str).collect();
     let mut out = Vec::new();
     for segment in current.split(':') {
@@ -309,6 +349,28 @@ mod tests {
     }
 
     #[test]
+    fn merge_gives_other_precedence_for_lists_and_unset() {
+        let mut base = EnvPatch {
+            path_prepend: vec!["/base/bin".to_owned()],
+            env_set: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+            env_prepend: BTreeMap::new(),
+            env_unset: vec!["B".to_owned()],
+        };
+        let overlay = EnvPatch {
+            path_prepend: vec!["/overlay/bin".to_owned()],
+            env_set: BTreeMap::from([("B".to_owned(), "2".to_owned())]),
+            env_prepend: BTreeMap::new(),
+            env_unset: vec!["A".to_owned()],
+        };
+        base.merge(overlay);
+        assert_eq!(base.path_prepend, vec!["/overlay/bin", "/base/bin"]);
+        assert!(!base.env_set.contains_key("A"));
+        assert!(base.env_unset.contains(&"A".to_owned()));
+        assert_eq!(base.env_set["B"], "2");
+        assert!(!base.env_unset.contains(&"B".to_owned()));
+    }
+
+    #[test]
     fn apply_then_leave_restores_exact_original_env() {
         let original = BTreeMap::from([
             ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
@@ -321,10 +383,14 @@ mod tests {
                 ("FOO".to_owned(), "overridden".to_owned()),
                 ("BAR".to_owned(), "added".to_owned()),
             ]),
-            env_prepend: BTreeMap::from([(
-                "PKG_CONFIG_PATH".to_owned(),
-                vec!["/nix/store/ssl/lib/pkgconfig".to_owned()],
-            )]),
+            env_prepend: BTreeMap::from([
+                (
+                    "PKG_CONFIG_PATH".to_owned(),
+                    vec!["/nix/store/ssl/lib/pkgconfig".to_owned()],
+                ),
+                ("PATH".to_owned(), vec!["/nix/store/c/bin".to_owned()]),
+                ("EMPTY_LIST".to_owned(), vec![String::new()]),
+            ]),
             env_unset: Vec::new(),
         };
 
@@ -334,11 +400,12 @@ mod tests {
 
         assert_eq!(
             env["PATH"],
-            "/nix/store/a/bin:/nix/store/b/bin:/usr/bin:/bin"
+            "/nix/store/a/bin:/nix/store/b/bin:/nix/store/c/bin:/usr/bin:/bin"
         );
         assert_eq!(env["FOO"], "overridden");
         assert_eq!(env["BAR"], "added");
         assert_eq!(env["PKG_CONFIG_PATH"], "/nix/store/ssl/lib/pkgconfig");
+        assert!(!env.contains_key("EMPTY_LIST"));
 
         let (leave_muts, next_state) = compute_transition(&env, state.as_ref(), None);
         apply_mutations(&mut env, &leave_muts);

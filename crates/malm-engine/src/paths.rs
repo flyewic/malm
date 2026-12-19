@@ -15,23 +15,17 @@ pub struct MalmPaths {
 impl MalmPaths {
     /// Resolves paths from `MALM_CONFIG_DIR` / `MALM_CACHE_DIR` or standard XDG defaults.
     pub fn discover() -> Self {
-        let config_dir = env::var_os("MALM_CONFIG_DIR").map_or_else(
-            || {
-                dirs::config_dir()
-                    .unwrap_or_else(|| PathBuf::from(".config"))
-                    .join("malm")
-            },
-            PathBuf::from,
-        );
+        let config_dir = non_empty_env_path("MALM_CONFIG_DIR").unwrap_or_else(|| {
+            dirs::config_dir()
+                .unwrap_or_else(|| PathBuf::from(".config"))
+                .join("malm")
+        });
 
-        let cache_dir = env::var_os("MALM_CACHE_DIR").map_or_else(
-            || {
-                dirs::cache_dir()
-                    .unwrap_or_else(|| PathBuf::from(".cache"))
-                    .join("malm")
-            },
-            PathBuf::from,
-        );
+        let cache_dir = non_empty_env_path("MALM_CACHE_DIR").unwrap_or_else(|| {
+            dirs::cache_dir()
+                .unwrap_or_else(|| PathBuf::from(".cache"))
+                .join("malm")
+        });
 
         Self {
             config_dir,
@@ -57,5 +51,14 @@ impl MalmPaths {
     /// Directory storing Nix GC root symlinks.
     pub fn gcroots_dir(&self) -> PathBuf {
         self.cache_dir.join("gcroots")
+    }
+}
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    let val = env::var_os(key)?;
+    if val.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(val))
     }
 }

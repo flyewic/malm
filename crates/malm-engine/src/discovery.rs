@@ -1,14 +1,86 @@
 //! Hierarchical discovery of `malm.toml` and `malm.lock` files.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use malm_core::config::{CONFIG_FILENAME, ConfigFile, LOCKFILE_FILENAME, ResolvedConfig};
-use malm_core::hash::compute_env_key;
 use malm_core::lockfile::Lockfile;
 
 use crate::EngineError;
 use crate::paths::MalmPaths;
+
+/// Raw unparsed config + lockfile bytes collected during fast-path discovery.
+#[derive(Debug, Clone)]
+pub struct RawLayer {
+    /// Path to `malm.toml` (or global `config.toml`).
+    pub config_path: PathBuf,
+    /// Raw bytes of the config file.
+    pub config_bytes: Vec<u8>,
+    /// Expected path to the paired `malm.lock`.
+    pub lock_path: PathBuf,
+    /// Raw bytes of `malm.lock` if it exists.
+    pub lock_bytes: Option<Vec<u8>>,
+}
+
+/// Fast-path discovery result that hashes raw bytes without parsing TOML.
+#[derive(Debug, Clone)]
+pub struct RawDiscovered {
+    /// Ordered raw layers from lowest precedence (global) to highest (closest project).
+    pub layers: Vec<RawLayer>,
+    /// Deterministic `blake3` key covering all active config and lockfile contents + host target.
+    pub env_key: String,
+}
+
+impl RawDiscovered {
+    /// Parses all discovered TOML configs and lockfiles into a [`DiscoveredEnv`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if any file is invalid UTF-8 or malformed TOML.
+    pub fn parse(self) -> Result<DiscoveredEnv, EngineError> {
+        let mut parsed_layers = Vec::with_capacity(self.layers.len());
+        for raw in self.layers {
+            let config_str = std::str::from_utf8(&raw.config_bytes).map_err(|source| {
+                EngineError::InvalidUtf8 {
+                    path: raw.config_path.clone(),
+                    source,
+                }
+            })?;
+            let config = ConfigFile::from_toml_str(config_str)?;
+
+            let lockfile = match raw.lock_bytes {
+                Some(ref bytes) => {
+                    let lock_str =
+                        std::str::from_utf8(bytes).map_err(|source| EngineError::InvalidUtf8 {
+                            path: raw.lock_path.clone(),
+                            source,
+                        })?;
+                    Some(Lockfile::from_toml_str(lock_str)?)
+                }
+                None => None,
+            };
+
+            parsed_layers.push(DiscoveredLayer {
+                config_path: raw.config_path,
+                config_bytes: raw.config_bytes,
+                config,
+                lock_path: raw.lock_path,
+                lock_bytes: raw.lock_bytes,
+                lockfile,
+            });
+        }
+
+        let configs: Vec<ConfigFile> = parsed_layers.iter().map(|l| l.config.clone()).collect();
+        let resolved = ResolvedConfig::merge(&configs)?;
+
+        Ok(DiscoveredEnv {
+            layers: parsed_layers,
+            resolved,
+            env_key: self.env_key,
+        })
+    }
+}
 
 /// A single discovered config file layer and its optional paired lockfile.
 #[derive(Debug, Clone)]
@@ -46,22 +118,42 @@ impl DiscoveredEnv {
 
     /// Recomputes `env_key` from the current layer bytes (e.g. after updating a lockfile).
     pub fn recompute_key(&mut self) {
-        self.env_key = hash_layers(&self.layers);
+        self.env_key = hash_parsed_layers(&self.layers);
     }
 }
 
-/// Discovers global and ancestor `malm.toml` files starting from `cwd`.
+/// Finds the nearest `malm.toml` in `cwd` or any ancestor directory.
+pub fn find_nearest_config(cwd: &Path) -> Option<PathBuf> {
+    let mut cursor = Some(cwd);
+    while let Some(dir) = cursor {
+        let candidate = dir.join(CONFIG_FILENAME);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
+/// Discovers global and ancestor `malm.toml` files without parsing TOML (for the `hook-env` fast path).
 ///
 /// # Errors
 ///
-/// Returns [`EngineError`] if a discovered config or lockfile cannot be read or parsed.
-pub fn discover(paths: &MalmPaths, cwd: &Path) -> Result<DiscoveredEnv, EngineError> {
-    let mut config_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+/// Returns [`EngineError`] if an existing file cannot be read.
+pub fn discover_raw(paths: &MalmPaths, cwd: &Path) -> Result<RawDiscovered, EngineError> {
+    let mut raw_layers = Vec::new();
 
     // 1. Global config (lowest precedence).
     let global_cfg = paths.global_config_file();
-    if global_cfg.is_file() {
-        config_files.push((global_cfg, paths.global_lock_file()));
+    if let Some(config_bytes) = read_if_exists(&global_cfg)? {
+        let lock_path = paths.global_lock_file();
+        let lock_bytes = read_if_exists(&lock_path)?;
+        raw_layers.push(RawLayer {
+            config_path: global_cfg,
+            config_bytes,
+            lock_path,
+            lock_bytes,
+        });
     }
 
     // 2. Walk up from `cwd` to filesystem root, then reverse so root -> cwd order.
@@ -69,72 +161,111 @@ pub fn discover(paths: &MalmPaths, cwd: &Path) -> Result<DiscoveredEnv, EngineEr
     let mut cursor = Some(cwd);
     while let Some(dir) = cursor {
         let candidate = dir.join(CONFIG_FILENAME);
-        if candidate.is_file() {
-            ancestors.push((candidate, dir.join(LOCKFILE_FILENAME)));
+        if let Some(config_bytes) = read_if_exists(&candidate)? {
+            let lock_path = dir.join(LOCKFILE_FILENAME);
+            let lock_bytes = read_if_exists(&lock_path)?;
+            ancestors.push(RawLayer {
+                config_path: candidate,
+                config_bytes,
+                lock_path,
+                lock_bytes,
+            });
         }
         cursor = dir.parent();
     }
     ancestors.reverse();
-    config_files.extend(ancestors);
+    raw_layers.extend(ancestors);
 
-    let mut layers = Vec::with_capacity(config_files.len());
-    for (config_path, lock_path) in config_files {
-        let config_bytes = fs::read(&config_path)?;
-        let config_str =
-            std::str::from_utf8(&config_bytes).map_err(|source| EngineError::InvalidUtf8 {
-                path: config_path.clone(),
-                source,
-            })?;
-        let config = ConfigFile::from_toml_str(config_str)?;
-
-        let (lock_bytes, lockfile) = if lock_path.is_file() {
-            let bytes = fs::read(&lock_path)?;
-            let lock_str =
-                std::str::from_utf8(&bytes).map_err(|source| EngineError::InvalidUtf8 {
-                    path: lock_path.clone(),
-                    source,
-                })?;
-            let parsed = Lockfile::from_toml_str(lock_str)?;
-            (Some(bytes), Some(parsed))
-        } else {
-            (None, None)
-        };
-
-        layers.push(DiscoveredLayer {
-            config_path,
-            config_bytes,
-            config,
-            lock_path,
-            lock_bytes,
-            lockfile,
-        });
-    }
-
-    let configs: Vec<ConfigFile> = layers.iter().map(|l| l.config.clone()).collect();
-    let resolved = ResolvedConfig::merge(&configs)?;
-    let env_key = hash_layers(&layers);
-
-    Ok(DiscoveredEnv {
-        layers,
-        resolved,
+    let env_key = hash_raw_layers(&raw_layers);
+    Ok(RawDiscovered {
+        layers: raw_layers,
         env_key,
     })
 }
 
-fn hash_layers(layers: &[DiscoveredLayer]) -> String {
-    let mut owned_labels: Vec<(String, &[u8])> = Vec::with_capacity(layers.len() * 2);
+/// Discovers only the global config layer (used by `malm use -g`).
+///
+/// # Errors
+///
+/// Returns [`EngineError`] if the global config or lockfile cannot be read or parsed.
+pub fn discover_global(paths: &MalmPaths) -> Result<DiscoveredEnv, EngineError> {
+    let mut raw_layers = Vec::new();
+    let global_cfg = paths.global_config_file();
+    if let Some(config_bytes) = read_if_exists(&global_cfg)? {
+        let lock_path = paths.global_lock_file();
+        let lock_bytes = read_if_exists(&lock_path)?;
+        raw_layers.push(RawLayer {
+            config_path: global_cfg,
+            config_bytes,
+            lock_path,
+            lock_bytes,
+        });
+    }
+    let env_key = hash_raw_layers(&raw_layers);
+    RawDiscovered {
+        layers: raw_layers,
+        env_key,
+    }
+    .parse()
+}
+
+/// Discovers and parses global and ancestor `malm.toml` files starting from `cwd`.
+///
+/// # Errors
+///
+/// Returns [`EngineError`] if a discovered config or lockfile cannot be read or parsed.
+pub fn discover(paths: &MalmPaths, cwd: &Path) -> Result<DiscoveredEnv, EngineError> {
+    discover_raw(paths, cwd)?.parse()
+}
+
+fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(EngineError::IoPath {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn hash_raw_layers(layers: &[RawLayer]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    feed_host_header(&mut hasher);
     for layer in layers {
-        owned_labels.push((
-            layer.config_path.display().to_string(),
-            layer.config_bytes.as_slice(),
-        ));
+        feed_file(&mut hasher, &layer.config_path, &layer.config_bytes);
         if let Some(ref lock_bytes) = layer.lock_bytes {
-            owned_labels.push((layer.lock_path.display().to_string(), lock_bytes.as_slice()));
+            feed_file(&mut hasher, &layer.lock_path, lock_bytes);
         }
     }
-    let refs: Vec<(&str, &[u8])> = owned_labels
-        .iter()
-        .map(|(label, bytes)| (label.as_str(), *bytes))
-        .collect();
-    compute_env_key(&refs)
+    hasher.finalize().to_hex().to_string()
+}
+
+fn hash_parsed_layers(layers: &[DiscoveredLayer]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    feed_host_header(&mut hasher);
+    for layer in layers {
+        feed_file(&mut hasher, &layer.config_path, &layer.config_bytes);
+        if let Some(ref lock_bytes) = layer.lock_bytes {
+            feed_file(&mut hasher, &layer.lock_path, lock_bytes);
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn feed_host_header(hasher: &mut blake3::Hasher) {
+    hasher.update(std::env::consts::ARCH.as_bytes());
+    hasher.update(b"-");
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(b"\0");
+}
+
+fn feed_file(hasher: &mut blake3::Hasher, path: &Path, bytes: &[u8]) {
+    let path_bytes = path.as_os_str().as_encoded_bytes();
+    let path_len = u64::try_from(path_bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&path_len.to_le_bytes());
+    hasher.update(path_bytes);
+    let data_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&data_len.to_le_bytes());
+    hasher.update(bytes);
 }

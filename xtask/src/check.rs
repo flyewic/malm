@@ -1,6 +1,7 @@
 //! Workspace verification gate: fmt, layering, clippy, tests.
 #![expect(clippy::print_stdout, reason = "CLI output")]
 
+use std::ffi::OsString;
 use std::process::Command;
 
 use anyhow::{Result, bail};
@@ -8,10 +9,11 @@ use anyhow::{Result, bail};
 use crate::deps;
 
 pub(crate) fn run() -> Result<()> {
-    run_cmd("cargo", &["fmt", "--all", "--", "--check"])?;
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    run_cmd(&cargo, &["fmt", "--all", "--", "--check"])?;
     deps::run()?;
     run_cmd(
-        "cargo",
+        &cargo,
         &[
             "clippy",
             "--workspace",
@@ -21,16 +23,20 @@ pub(crate) fn run() -> Result<()> {
             "warnings",
         ],
     )?;
-    run_cmd("cargo", &["test", "--workspace"])?;
+    run_cmd(&cargo, &["test", "--workspace"])?;
     println!("xtask check: all checks passed");
     Ok(())
 }
 
-fn run_cmd(program: &str, args: &[&str]) -> Result<()> {
-    println!("==> {program} {}", args.join(" "));
+fn run_cmd(program: &OsString, args: &[&str]) -> Result<()> {
+    println!("==> {} {}", program.to_string_lossy(), args.join(" "));
     let status = Command::new(program).args(args).status()?;
     if !status.success() {
-        bail!("command failed: {program} {}", args.join(" "));
+        bail!(
+            "command failed: {} {}",
+            program.to_string_lossy(),
+            args.join(" ")
+        );
     }
     Ok(())
 }

@@ -6,6 +6,7 @@ pub mod nix_expr;
 pub mod nixhub;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ use tracing::{debug, warn};
 
 use crate::nix_expr::{
     NixLockedRef, extract_dev_env_patch, generate_mk_shell_expr, generate_symlink_join_expr,
+    validate_store_path,
 };
 use crate::nixhub::{NixhubClient, OutputRecord, PlatformRecord, VersionIndex};
 
@@ -60,7 +62,7 @@ impl NixBackend {
 
 /// Detects the current Nix system tuple (e.g. `x86_64-linux`, `aarch64-darwin`).
 pub fn detect_nix_system() -> &'static str {
-    match (std::env::consts::ARCH, std::env::consts::OS) {
+    match (env::consts::ARCH, env::consts::OS) {
         ("aarch64", "linux") => "aarch64-linux",
         ("x86_64", "macos") => "x86_64-darwin",
         ("aarch64", "macos") => "aarch64-darwin",
@@ -91,10 +93,22 @@ impl Backend for NixBackend {
                 .collect()
         });
 
-        let versions: Vec<String> = record
+        let host_releases: Vec<_> = record
             .releases
             .iter()
             .filter(|rel| rel.platforms.iter().any(|p| p.system == self.system))
+            .collect();
+
+        if host_releases.is_empty() {
+            return Err(BackendError::UnsupportedPlatform {
+                name: name.to_owned(),
+                version: req.to_string(),
+                system: self.system.clone(),
+            });
+        }
+
+        let versions: Vec<String> = host_releases
+            .iter()
             .map(|rel| rel.version.clone())
             .collect();
 
@@ -108,17 +122,12 @@ impl Backend for NixBackend {
             return Err(BackendError::NoMatchingVersion {
                 name: name.to_owned(),
                 requested: req.to_string(),
-                available: if sample.is_empty() {
-                    "none for this system".to_owned()
-                } else {
-                    sample
-                },
+                available: sample,
             });
         };
 
-        let matching_releases: Vec<_> = record
-            .releases
-            .iter()
+        let matching_releases: Vec<_> = host_releases
+            .into_iter()
             .filter(|r| r.version == chosen_version)
             .collect();
 
@@ -226,7 +235,7 @@ impl Backend for NixBackend {
             }
 
             // Fallback: evaluate symlinkJoin via `nix build`.
-            let expr = generate_symlink_join_expr(&self.system, &refs);
+            let expr = generate_symlink_join_expr(&self.system, &refs)?;
             let out_link = gcroot_dir.join("profile");
             run_nix_build_expr(&expr, &out_link)?;
 
@@ -243,18 +252,15 @@ impl Backend for NixBackend {
         }
 
         // Library-aware path: capture `mkShellNoCC` env diff via `nix print-dev-env --json`
-        // and pin all inputs with a GC root.
-        let shell_expr = generate_mk_shell_expr(&self.system, &refs);
-        let dev_env_json = run_nix_print_dev_env(&shell_expr)?;
+        // while pinning the full dev-env closure (including `.dev`/`.lib` outputs) via `--profile`.
+        let shell_expr = generate_mk_shell_expr(&self.system, &refs)?;
+        let profile_link = gcroot_dir.join("dev-profile");
+        let dev_env_json = run_nix_print_dev_env(&shell_expr, &profile_link)?;
         let patch = extract_dev_env_patch(&dev_env_json)?;
-
-        let join_expr = generate_symlink_join_expr(&self.system, &refs);
-        let out_link = gcroot_dir.join("inputs");
-        run_nix_build_expr(&join_expr, &out_link)?;
 
         Ok(RealizedEnv {
             patch,
-            gc_roots: vec![out_link],
+            gc_roots: vec![profile_link],
         })
     }
 }
@@ -268,7 +274,7 @@ fn select_output_paths(plat: &PlatformRecord, kind: PackageKind) -> Vec<String> 
 
     for &want in preferred {
         for out in &plat.outputs {
-            if out.name == want && !paths.contains(&out.path) {
+            if out.name == want && !out.path.is_empty() && !paths.contains(&out.path) {
                 paths.push(out.path.clone());
             }
         }
@@ -276,7 +282,7 @@ fn select_output_paths(plat: &PlatformRecord, kind: PackageKind) -> Vec<String> 
 
     if paths.is_empty() {
         for out in &plat.outputs {
-            if is_useful_default(out) && !paths.contains(&out.path) {
+            if is_useful_default(out) && !out.path.is_empty() && !paths.contains(&out.path) {
                 paths.push(out.path.clone());
             }
         }
@@ -290,6 +296,9 @@ fn is_useful_default(out: &OutputRecord) -> bool {
 }
 
 fn realize_store_paths(paths: &[String], gcroot_dir: &Path) -> Result<RealizedEnv, BackendError> {
+    for path in paths {
+        validate_store_path(path)?;
+    }
     debug!(count = paths.len(), "realizing nix store paths directly");
 
     // Batched realization of all paths in a single nix-store call.
@@ -319,6 +328,9 @@ fn realize_store_paths(paths: &[String], gcroot_dir: &Path) -> Result<RealizedEn
             .map_err(|e| BackendError::Realize(format!("failed creating GC root: {e}")))?;
 
         if !root_out.status.success() {
+            for created in &gc_roots {
+                drop(fs::remove_file(created));
+            }
             let stderr = String::from_utf8_lossy(&root_out.stderr);
             return Err(BackendError::Realize(format!(
                 "failed adding GC root for `{store_path}`: {}",
@@ -365,18 +377,40 @@ fn run_nix_build_expr(expr: &str, out_link: &Path) -> Result<(), BackendError> {
     Ok(())
 }
 
-fn run_nix_print_dev_env(expr: &str) -> Result<Vec<u8>, BackendError> {
-    debug!("running nix print-dev-env --json");
-    let output = Command::new("nix")
+fn run_nix_print_dev_env(expr: &str, profile_link: &Path) -> Result<Vec<u8>, BackendError> {
+    debug!(profile = %profile_link.display(), "running nix print-dev-env --json");
+    let mut cmd = Command::new("nix");
+    // Run with a sanitized minimal env so host `PATH`/`PKG_CONFIG_PATH`/`XDG_DATA_DIRS`/`CC`
+    // do not leak into the cached environment patch.
+    cmd.env_clear();
+    for key in [
+        "HOME",
+        "USER",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "NIX_CONF_DIR",
+        "NIX_SSL_CERT_FILE",
+        "SSL_CERT_FILE",
+        "NIX_REMOTE",
+        "TMPDIR",
+    ] {
+        if let Some(val) = env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("PATH", "/usr/bin:/bin");
+
+    let output = cmd
         .args([
             "print-dev-env",
             "--extra-experimental-features",
             "nix-command flakes",
             "--impure",
             "--json",
-            "--expr",
-            expr,
+            "--profile",
         ])
+        .arg(profile_link)
+        .args(["--expr", expr])
         .output()
         .map_err(|e| BackendError::Realize(format!("failed to spawn nix print-dev-env: {e}")))?;
 
@@ -431,11 +465,20 @@ mod tests {
                 summary: "grep".to_owned(),
                 releases: vec![
                     ReleaseRecord {
+                        version: "15.1.4".to_owned(),
+                        platforms: vec![PlatformRecord {
+                            system: "aarch64-darwin".to_owned(),
+                            attribute_path: "ripgrep".to_owned(),
+                            commit_hash: "darwin_only".to_owned(),
+                            outputs: vec![],
+                        }],
+                    },
+                    ReleaseRecord {
                         version: "15.1.0".to_owned(),
                         platforms: vec![PlatformRecord {
                             system: "x86_64-linux".to_owned(),
                             attribute_path: "ripgrep".to_owned(),
-                            commit_hash: "commit1".to_owned(),
+                            commit_hash: "aaaaaaa".to_owned(),
                             outputs: vec![OutputRecord {
                                 name: "out".to_owned(),
                                 path: "/nix/store/111-rg-15.1.0".to_owned(),
@@ -448,7 +491,7 @@ mod tests {
                         platforms: vec![PlatformRecord {
                             system: "x86_64-linux".to_owned(),
                             attribute_path: "ripgrep".to_owned(),
-                            commit_hash: "commit2".to_owned(),
+                            commit_hash: "bbbbbbb".to_owned(),
                             outputs: vec![OutputRecord {
                                 name: "out".to_owned(),
                                 path: "/nix/store/222-rg-15.1.4".to_owned(),
@@ -473,6 +516,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(locked.resolved_version, "15.1.4");
-        assert_eq!(locked.backend_data["commit"].as_str(), Some("commit2"));
+        assert_eq!(locked.backend_data["commit"].as_str(), Some("bbbbbbb"));
     }
 }

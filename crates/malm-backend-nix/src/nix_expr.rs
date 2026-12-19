@@ -1,4 +1,4 @@
-//! Nix expression generation and `nix print-dev-env --json` parsing.
+//! Nix expression generation, input validation, and `nix print-dev-env --json` parsing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -37,6 +37,62 @@ const SCALAR_VARS: &[&str] = &[
     "AR",
 ];
 
+/// Validates that a Nixpkgs commit hash is a 7..=40 character ASCII hex string.
+///
+/// # Errors
+///
+/// Returns [`BackendError::Realize`] if `commit` is malformed.
+pub fn validate_commit(commit: &str) -> Result<(), BackendError> {
+    let valid = (7..=40).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid {
+        return Err(BackendError::Realize(format!(
+            "invalid nixpkgs commit hash `{commit}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that a Nix system tuple (e.g. `x86_64-linux`) contains only safe characters.
+///
+/// # Errors
+///
+/// Returns [`BackendError::Realize`] if `system` is malformed.
+pub fn validate_system(system: &str) -> Result<(), BackendError> {
+    let valid = !system.is_empty()
+        && system
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if !valid {
+        return Err(BackendError::Realize(format!(
+            "invalid Nix system tuple `{system}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that a store path from `malm.lock` is a safe `/nix/store/...` path (preventing CLI flag injection).
+///
+/// # Errors
+///
+/// Returns [`BackendError::Realize`] if `path` is not a safe `/nix/store/` path.
+pub fn validate_store_path(path: &str) -> Result<(), BackendError> {
+    let rest = path.strip_prefix("/nix/store/").ok_or_else(|| {
+        BackendError::Realize(format!(
+            "invalid Nix store path `{path}` (must start with `/nix/store/`)"
+        ))
+    })?;
+    if rest.is_empty()
+        || rest.contains("..")
+        || rest.contains('/')
+        || rest.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(BackendError::Realize(format!(
+            "invalid Nix store path `{path}`"
+        )));
+    }
+    Ok(())
+}
+
 /// Parsed Nix-specific fields stored inside [`LockedPackage::backend_data`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NixLockedRef {
@@ -57,7 +113,7 @@ impl NixLockedRef {
     ///
     /// # Errors
     ///
-    /// Returns [`BackendError::Realize`] if required fields (`commit`, `attr`) are missing.
+    /// Returns [`BackendError::Realize`] if required fields (`commit`, `attr`) are missing or invalid.
     pub fn from_locked(pkg: &LockedPackage) -> Result<Self, BackendError> {
         let commit = pkg
             .backend_data
@@ -70,6 +126,7 @@ impl NixLockedRef {
                 ))
             })?
             .to_owned();
+        validate_commit(&commit)?;
 
         let attr = pkg
             .backend_data
@@ -94,6 +151,7 @@ impl NixLockedRef {
                     let paths: Vec<String> = arr
                         .iter()
                         .filter_map(toml::Value::as_str)
+                        .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned)
                         .collect();
                     if !paths.is_empty() {
@@ -138,8 +196,22 @@ impl NixLockedRef {
 }
 
 /// Generates a Nix expression that combines all packages with `symlinkJoin`.
-pub fn generate_symlink_join_expr(system: &str, refs: &[NixLockedRef]) -> String {
-    let commits = unique_commits(refs);
+///
+/// # Errors
+///
+/// Returns [`BackendError::Realize`] if `refs` is empty or any ref contains unsafe Nix syntax.
+pub fn generate_symlink_join_expr(
+    system: &str,
+    refs: &[NixLockedRef],
+) -> Result<String, BackendError> {
+    if refs.is_empty() {
+        return Err(BackendError::Realize(
+            "cannot generate symlinkJoin expression for empty package set".to_owned(),
+        ));
+    }
+    validate_system(system)?;
+
+    let commits = unique_commits(refs)?;
     let mut expr = String::from("let\n");
     write_nixpkgs_bindings(&mut expr, system, &commits);
 
@@ -148,17 +220,28 @@ pub fn generate_symlink_join_expr(system: &str, refs: &[NixLockedRef]) -> String
     write_line(&mut expr, format_args!("  paths = ["));
     for r in refs {
         let idx = commit_index(&commits, &r.commit);
-        let attr = nix_attr_access(&format!("pkgs_{idx}"), &r.attr);
+        let attr = nix_attr_access(&format!("pkgs_{idx}"), &r.attr)?;
         write_line(&mut expr, format_args!("    ({attr})"));
     }
     write_line(&mut expr, format_args!("  ];"));
     expr.push_str("}\n");
-    expr
+    Ok(expr)
 }
 
 /// Generates a `mkShellNoCC` Nix expression for environments with `[libraries]`.
-pub fn generate_mk_shell_expr(system: &str, refs: &[NixLockedRef]) -> String {
-    let commits = unique_commits(refs);
+///
+/// # Errors
+///
+/// Returns [`BackendError::Realize`] if `refs` is empty or any ref contains unsafe Nix syntax.
+pub fn generate_mk_shell_expr(system: &str, refs: &[NixLockedRef]) -> Result<String, BackendError> {
+    if refs.is_empty() {
+        return Err(BackendError::Realize(
+            "cannot generate mkShellNoCC expression for empty package set".to_owned(),
+        ));
+    }
+    validate_system(system)?;
+
+    let commits = unique_commits(refs)?;
     let mut expr = String::from("let\n");
     write_nixpkgs_bindings(&mut expr, system, &commits);
 
@@ -166,7 +249,7 @@ pub fn generate_mk_shell_expr(system: &str, refs: &[NixLockedRef]) -> String {
     write_line(&mut expr, format_args!("  packages = ["));
     for r in refs.iter().filter(|r| r.kind == PackageKind::Tool) {
         let idx = commit_index(&commits, &r.commit);
-        let attr = nix_attr_access(&format!("pkgs_{idx}"), &r.attr);
+        let attr = nix_attr_access(&format!("pkgs_{idx}"), &r.attr)?;
         write_line(&mut expr, format_args!("    ({attr})"));
     }
     write_line(&mut expr, format_args!("  ];"));
@@ -174,24 +257,25 @@ pub fn generate_mk_shell_expr(system: &str, refs: &[NixLockedRef]) -> String {
     write_line(&mut expr, format_args!("  buildInputs = ["));
     for r in refs.iter().filter(|r| r.kind == PackageKind::Library) {
         let idx = commit_index(&commits, &r.commit);
-        let attr = nix_attr_access(&format!("pkgs_{idx}"), &r.attr);
+        let attr = nix_attr_access(&format!("pkgs_{idx}"), &r.attr)?;
         write_line(&mut expr, format_args!("    ({attr})"));
     }
     write_line(&mut expr, format_args!("  ];"));
 
     expr.push_str("}\n");
-    expr
+    Ok(expr)
 }
 
-fn unique_commits(refs: &[NixLockedRef]) -> Vec<String> {
+fn unique_commits(refs: &[NixLockedRef]) -> Result<Vec<String>, BackendError> {
     let mut set = BTreeSet::new();
     let mut ordered = Vec::new();
     for r in refs {
+        validate_commit(&r.commit)?;
         if set.insert(r.commit.clone()) {
             ordered.push(r.commit.clone());
         }
     }
-    ordered
+    Ok(ordered)
 }
 
 fn commit_index(commits: &[String], commit: &str) -> usize {
@@ -215,19 +299,36 @@ fn write_line(out: &mut String, args: std::fmt::Arguments<'_>) {
     }
 }
 
-fn nix_attr_access(root: &str, attr_path: &str) -> String {
+fn nix_attr_access(root: &str, attr_path: &str) -> Result<String, BackendError> {
+    if attr_path.is_empty() {
+        return Err(BackendError::Realize(
+            "Nix attribute path cannot be empty".to_owned(),
+        ));
+    }
     let mut out = root.to_owned();
     for segment in attr_path.split('.') {
+        if segment.is_empty() || segment.bytes().any(|b| b.is_ascii_control()) {
+            return Err(BackendError::Realize(format!(
+                "invalid Nix attribute path `{attr_path}`"
+            )));
+        }
         out.push_str(".\"");
-        for ch in segment.chars() {
-            if ch == '"' || ch == '\\' {
-                out.push('\\');
+        let mut chars = segment.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' | '\\' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                '$' if chars.peek() == Some(&'{') => {
+                    out.push_str("\\$");
+                }
+                _ => out.push(ch),
             }
-            out.push(ch);
         }
         out.push('"');
     }
-    out
+    Ok(out)
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,7 +377,7 @@ pub fn extract_dev_env_patch(json_bytes: &[u8]) -> Result<EnvPatch, BackendError
         {
             let entries: Vec<String> = val
                 .split(':')
-                .filter(|s| !s.is_empty())
+                .filter(|s| s.starts_with("/nix/store/"))
                 .map(ToOwned::to_owned)
                 .collect();
             if !entries.is_empty() {
@@ -306,6 +407,7 @@ mod tests {
 
     use super::{
         NixLockedRef, extract_dev_env_patch, generate_mk_shell_expr, generate_symlink_join_expr,
+        nix_attr_access, validate_commit, validate_store_path,
     };
 
     #[test]
@@ -314,28 +416,42 @@ mod tests {
             NixLockedRef {
                 name: "ripgrep".to_owned(),
                 kind: PackageKind::Tool,
-                commit: "aaaa".to_owned(),
+                commit: "aaaaaaa".to_owned(),
                 attr: "ripgrep".to_owned(),
                 store_paths: BTreeMap::new(),
             },
             NixLockedRef {
                 name: "openssl".to_owned(),
                 kind: PackageKind::Library,
-                commit: "bbbb".to_owned(),
+                commit: "bbbbbbb".to_owned(),
                 attr: "openssl".to_owned(),
                 store_paths: BTreeMap::new(),
             },
         ];
 
-        let join = generate_symlink_join_expr("x86_64-linux", &refs);
+        let join = generate_symlink_join_expr("x86_64-linux", &refs).unwrap();
         assert!(join.contains("pkgs_0.symlinkJoin"));
         assert!(join.contains("pkgs_0.\"ripgrep\""));
         assert!(join.contains("pkgs_1.\"openssl\""));
 
-        let shell = generate_mk_shell_expr("x86_64-linux", &refs);
+        let shell = generate_mk_shell_expr("x86_64-linux", &refs).unwrap();
         assert!(shell.contains("pkgs_0.mkShellNoCC"));
         assert!(shell.contains("packages = ["));
         assert!(shell.contains("buildInputs = ["));
+    }
+
+    #[test]
+    fn rejects_injection_in_commit_attr_and_store_paths() {
+        assert!(validate_commit("55ba7f49ef2962b42cbd126522b7df5f95037679").is_ok());
+        assert!(validate_commit("aaaa\"; builtins.readFile /etc/passwd").is_err());
+
+        let escaped = nix_attr_access("pkgs_0", "foo${bar}").unwrap();
+        assert_eq!(escaped, "pkgs_0.\"foo\\${bar}\"");
+        assert!(nix_attr_access("pkgs_0", "a..b").is_err());
+
+        assert!(validate_store_path("/nix/store/abc-rg-15.2.0").is_ok());
+        assert!(validate_store_path("--option").is_err());
+        assert!(validate_store_path("/nix/store/../etc/passwd").is_err());
     }
 
     #[test]
@@ -343,7 +459,7 @@ mod tests {
         let sample = br#"{
             "variables": {
                 "PATH": {"type": "exported", "value": "/nix/store/aaa-rg/bin:/usr/bin:/nix/store/bbb-pkg/bin"},
-                "PKG_CONFIG_PATH": {"type": "exported", "value": "/nix/store/ssl-dev/lib/pkgconfig"},
+                "PKG_CONFIG_PATH": {"type": "exported", "value": "/nix/store/ssl-dev/lib/pkgconfig:/usr/lib/pkgconfig"},
                 "NIX_CFLAGS_COMPILE": {"type": "exported", "value": "-isystem /nix/store/ssl-dev/include"},
                 "NIX_BUILD_TOP": {"type": "exported", "value": "/tmp/nix-build-noise"}
             }

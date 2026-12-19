@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context as _, Result, bail};
@@ -18,12 +18,15 @@ use clap::{Parser, Subcommand};
 use malm_backend::BackendRegistry;
 use malm_backend_nix::NixBackend;
 use malm_core::config::CONFIG_FILENAME;
-use malm_core::env::{apply_mutations, compute_transition};
+use malm_core::env::{
+    ENV_DIFF_VAR, ENV_HASH_VAR, EnvMutation, EnvPatch, apply_mutations, compute_transition,
+};
 use malm_core::lockfile::PackageKind;
 use malm_core::shell::{Shell, render_activate};
 use malm_core::version::PackageSpec;
-use malm_engine::Engine;
+use malm_engine::discovery::find_nearest_config;
 use malm_engine::paths::MalmPaths;
+use malm_engine::{ConfigTarget, Engine};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -55,11 +58,17 @@ enum Commands {
         #[arg(long, short)]
         global: bool,
     },
-    /// Remove tools or libraries from `malm.toml` and `malm.lock`.
+    /// Remove tools or libraries from `malm.toml`, update `malm.lock`, and refresh cache.
     Remove {
         /// Package names to remove.
         #[arg(required = true)]
         names: Vec<String>,
+        /// Only remove from `[tools]`.
+        #[arg(long, conflicts_with = "lib")]
+        tool: bool,
+        /// Only remove from `[libraries]`.
+        #[arg(long, conflicts_with = "tool")]
+        lib: bool,
         /// Edit the global `~/.config/malm/config.toml` instead of local `malm.toml`.
         #[arg(long, short)]
         global: bool,
@@ -158,19 +167,16 @@ fn main() -> ExitCode {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum ConfigScope {
-    Local,
-    Global,
-}
-
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     let paths = MalmPaths::discover();
 
-    let mut registry = BackendRegistry::new();
-    registry.register(Box::new(NixBackend::with_nixhub(&paths.cache_dir)));
-    let engine = Engine::new(paths, registry);
+    // Lazily initialize backends so `hook-env` no-ops/cache-hits never construct HTTP/TLS clients.
+    let engine = Engine::with_lazy_registry(paths, |cache_dir| {
+        let mut registry = BackendRegistry::new();
+        registry.register(Box::new(NixBackend::with_nixhub(cache_dir)));
+        registry
+    });
 
     let cwd = env::current_dir().context("failed to read current working directory")?;
 
@@ -181,20 +187,29 @@ fn run() -> Result<ExitCode> {
             lib,
             backend,
             global,
+        } => cmd_use(
+            &engine,
+            &cwd,
+            &specs,
+            kind(lib),
+            backend.as_deref(),
+            target(global),
+        ),
+        Commands::Remove {
+            names,
+            tool,
+            lib,
+            global,
         } => {
-            let kind = if lib {
-                PackageKind::Library
+            let filter = if tool {
+                Some(PackageKind::Tool)
+            } else if lib {
+                Some(PackageKind::Library)
             } else {
-                PackageKind::Tool
+                None
             };
-            let scope = if global {
-                ConfigScope::Global
-            } else {
-                ConfigScope::Local
-            };
-            cmd_use(&engine, &cwd, &specs, kind, backend.as_deref(), scope)
+            cmd_remove(&engine, &cwd, &names, filter, target(global))
         }
-        Commands::Remove { names, global } => cmd_remove(&engine, &cwd, &names, scope(global)),
         Commands::Install => {
             let summary = engine.install(&cwd)?;
             print_summary("installed", &summary);
@@ -260,24 +275,75 @@ fn kind(lib: bool) -> PackageKind {
 
 #[expect(
     clippy::fn_params_excessive_bools,
-    reason = "maps clap --global flag into ConfigScope"
+    reason = "maps clap --global flag into ConfigTarget"
 )]
-fn scope(global: bool) -> ConfigScope {
+fn target(global: bool) -> ConfigTarget {
     if global {
-        ConfigScope::Global
+        ConfigTarget::Global
     } else {
-        ConfigScope::Local
+        ConfigTarget::Project
     }
+}
+
+fn resolve_target_config(engine: &Engine, cwd: &Path, cfg_target: ConfigTarget) -> PathBuf {
+    match cfg_target {
+        ConfigTarget::Global => engine.paths().global_config_file(),
+        ConfigTarget::Project => {
+            find_nearest_config(cwd).unwrap_or_else(|| cwd.join(CONFIG_FILENAME))
+        }
+    }
+}
+
+fn cmd_init(cwd: &Path) -> Result<ExitCode> {
+    let dest = cwd.join(CONFIG_FILENAME);
+    if dest.exists() {
+        bail!("`{}` already exists", dest.display());
+    }
+    let template = "\
+# [settings]
+# default_backend = \"nix\"
+# auto_build = false
+
+[tools]
+# ripgrep = \"15.2\"
+# node = \"22\"
+
+[libraries]
+# openssl = \"3.6\"
+# pkg-config = \"latest\"
+
+[env]
+# RUST_LOG = \"info\"
+";
+    fs::write(&dest, template)?;
+    println!("created {}", dest.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_use(
+    engine: &Engine,
+    cwd: &Path,
+    specs: &[String],
+    pkg_kind: PackageKind,
+    backend: Option<&str>,
+    cfg_target: ConfigTarget,
+) -> Result<ExitCode> {
+    let parsed = parse_specs(specs)?;
+    let cfg_path = resolve_target_config(engine, cwd, cfg_target);
+    let summary = engine.use_packages(&cfg_path, cfg_target, &parsed, pkg_kind, backend)?;
+    print_summary("ready", &summary);
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_remove(
     engine: &Engine,
-    cwd: &std::path::Path,
+    cwd: &Path,
     names: &[String],
-    cfg_scope: ConfigScope,
+    kind_filter: Option<PackageKind>,
+    cfg_target: ConfigTarget,
 ) -> Result<ExitCode> {
-    let target = target_config_path(engine, cwd, cfg_scope);
-    let removed = Engine::remove_packages(&target, names)?;
+    let cfg_path = resolve_target_config(engine, cwd, cfg_target);
+    let removed = engine.remove_packages(&cfg_path, cfg_target, names, kind_filter)?;
     if removed.is_empty() {
         println!("no matching packages found");
     } else {
@@ -299,10 +365,13 @@ fn cmd_ephemeral(
         let (program, args) = command_line
             .split_first()
             .context("missing command after `--`")?;
-        spawn_with_patch(program, args, &patch)
+        spawn_with_patch(program, args, &patch, SpawnMode::OneShot)
     } else {
-        let shell_bin = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
-        spawn_with_patch(&shell_bin, &[], &patch)
+        let shell_bin = env::var("SHELL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_owned());
+        spawn_with_patch(&shell_bin, &[], &patch, SpawnMode::InteractiveShell)
     }
 }
 
@@ -318,55 +387,7 @@ fn cmd_search(engine: &Engine, backend: Option<&str>, query: &str) -> Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
-fn target_config_path(engine: &Engine, cwd: &std::path::Path, scope: ConfigScope) -> PathBuf {
-    match scope {
-        ConfigScope::Global => engine.paths().global_config_file(),
-        ConfigScope::Local => cwd.join(CONFIG_FILENAME),
-    }
-}
-
-fn cmd_init(cwd: &std::path::Path) -> Result<ExitCode> {
-    let target = cwd.join(CONFIG_FILENAME);
-    if target.exists() {
-        bail!("`{}` already exists", target.display());
-    }
-    let template = "\
-[settings]
-default_backend = \"nix\"
-auto_build = false
-
-[tools]
-# ripgrep = \"15.2\"
-# node = \"22\"
-
-[libraries]
-# openssl = \"3.6\"
-# pkg-config = \"latest\"
-
-[env]
-# RUST_LOG = \"info\"
-";
-    fs::write(&target, template)?;
-    println!("created {}", target.display());
-    Ok(ExitCode::SUCCESS)
-}
-
-fn cmd_use(
-    engine: &Engine,
-    cwd: &std::path::Path,
-    specs: &[String],
-    kind: PackageKind,
-    backend: Option<&str>,
-    scope: ConfigScope,
-) -> Result<ExitCode> {
-    let parsed = parse_specs(specs)?;
-    let target = target_config_path(engine, cwd, scope);
-    let summary = engine.use_packages(&target, cwd, &parsed, kind, backend)?;
-    print_summary("ready", &summary);
-    Ok(ExitCode::SUCCESS)
-}
-
-fn cmd_hook_env(engine: &Engine, cwd: &std::path::Path, shell: Shell) -> Result<ExitCode> {
+fn cmd_hook_env(engine: &Engine, cwd: &Path, shell: Shell) -> Result<ExitCode> {
     let current_env = current_env_map();
     let output = engine.hook_env(cwd, shell, &current_env)?;
     if let Some(notice) = output.notice {
@@ -378,7 +399,7 @@ fn cmd_hook_env(engine: &Engine, cwd: &std::path::Path, shell: Shell) -> Result<
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_doctor(engine: &Engine, cwd: &std::path::Path) -> Result<ExitCode> {
+fn cmd_doctor(engine: &Engine, cwd: &Path) -> Result<ExitCode> {
     let current_env = current_env_map();
     let report = engine.doctor(cwd, &current_env)?;
     println!("backends:   {}", report.backends.join(", "));
@@ -423,13 +444,22 @@ fn parse_specs(raw: &[String]) -> Result<Vec<PackageSpec>> {
 }
 
 fn current_env_map() -> BTreeMap<String, String> {
-    env::vars().collect()
+    env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpawnMode {
+    OneShot,
+    InteractiveShell,
 }
 
 fn spawn_with_patch(
     program: &str,
     args: &[String],
-    patch: &malm_core::env::EnvPatch,
+    patch: &EnvPatch,
+    mode: SpawnMode,
 ) -> Result<ExitCode> {
     let mut env_map = current_env_map();
     let (mutations, _) = compute_transition(&env_map, None, Some(patch));
@@ -439,7 +469,24 @@ fn spawn_with_patch(
         program,
         env_map.get("PATH").map(String::as_str),
     ));
-    command.args(args).env_clear().envs(&env_map);
+    command.args(args);
+
+    // Apply only delta mutations so unrelated non-UTF-8 host env vars are preserved intact.
+    for mutation in &mutations {
+        match mutation {
+            EnvMutation::Set { key, value } => {
+                command.env(key, value);
+            }
+            EnvMutation::Unset { key } => {
+                command.env_remove(key);
+            }
+        }
+    }
+
+    if mode == SpawnMode::InteractiveShell {
+        command.env_remove(ENV_HASH_VAR);
+        command.env_remove(ENV_DIFF_VAR);
+    }
 
     let status = command
         .status()
@@ -462,12 +509,23 @@ fn resolve_in_path(program: &str, path_var: Option<&str>) -> PathBuf {
                 continue;
             }
             let candidate = PathBuf::from(dir).join(program);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return candidate;
             }
         }
     }
     PathBuf::from(program)
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
 }
 
 fn short_key(key: &str) -> &str {

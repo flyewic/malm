@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::shell::is_valid_shell_ident;
 use crate::version::{VersionError, VersionReq};
 
 /// Default backend name when none is configured.
@@ -34,11 +35,14 @@ pub enum ConfigError {
         #[source]
         source: VersionError,
     },
+    /// Invalid shell variable name inside `[env]`.
+    #[error("invalid environment variable name `{0}` in [env]")]
+    InvalidEnvKey(String),
 }
 
 /// Optional settings block in `malm.toml` or `~/.config/malm/config.toml`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Settings {
     /// Default backend used for packages without an explicit backend.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,21 +62,31 @@ pub enum ToolSpec {
     /// Shorthand version string using the default backend.
     Simple(String),
     /// Full table with optional per-tool backend override.
-    Detailed {
-        /// Version requirement string.
-        version: String,
-        /// Optional backend override.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        backend: Option<String>,
-    },
+    Detailed(DetailedToolSpec),
+}
+
+/// Table form of a tool or library entry with strict unknown-field checking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetailedToolSpec {
+    /// Version requirement string.
+    pub version: String,
+    /// Optional backend override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
 }
 
 impl ToolSpec {
+    /// Builds a detailed table entry with an explicit backend override.
+    pub fn detailed(version: String, backend: Option<String>) -> Self {
+        Self::Detailed(DetailedToolSpec { version, backend })
+    }
+
     /// Returns the raw version requirement string.
     pub fn version_str(&self) -> &str {
         match self {
             Self::Simple(v) => v.as_str(),
-            Self::Detailed { version, .. } => version.as_str(),
+            Self::Detailed(d) => d.version.as_str(),
         }
     }
 
@@ -80,14 +94,14 @@ impl ToolSpec {
     pub fn backend(&self) -> Option<&str> {
         match self {
             Self::Simple(_) => None,
-            Self::Detailed { backend, .. } => backend.as_deref(),
+            Self::Detailed(d) => d.backend.as_deref(),
         }
     }
 }
 
 /// Raw representation of a single `malm.toml` or global `config.toml` file.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ConfigFile {
     /// Global or project settings.
     #[serde(skip_serializing_if = "is_default_settings")]
@@ -112,7 +126,7 @@ impl ConfigFile {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::TomlParse`] if the TOML is invalid.
+    /// Returns [`ConfigError::TomlParse`] if the TOML is invalid or contains unknown fields.
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
         Ok(toml::from_str(input)?)
     }
@@ -130,7 +144,7 @@ impl ConfigFile {
 /// A validated tool or library specification after merging config layers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedToolSpec {
-    /// Concrete backend name (resolved from explicit override or `default_backend`).
+    /// Concrete backend name (resolved from explicit override or layer `default_backend`).
     pub backend: String,
     /// Parsed version requirement.
     pub version: VersionReq,
@@ -154,14 +168,17 @@ pub struct ResolvedConfig {
 impl ResolvedConfig {
     /// Merges config layers in order from lowest precedence (global) to highest (closest project).
     ///
+    /// Each layer's shorthand specs bind to that layer's active `default_backend` so a child
+    /// `default_backend` never retroactively rebinds inherited parent/global tools.
+    ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::InvalidVersion`] if any version string is malformed.
+    /// Returns [`ConfigError`] if any version string or env variable name is invalid.
     pub fn merge(layers: &[ConfigFile]) -> Result<Self, ConfigError> {
         let mut default_backend = DEFAULT_BACKEND.to_owned();
         let mut auto_build = false;
-        let mut raw_tools: BTreeMap<String, ToolSpec> = BTreeMap::new();
-        let mut raw_libraries: BTreeMap<String, ToolSpec> = BTreeMap::new();
+        let mut tools: BTreeMap<String, ResolvedToolSpec> = BTreeMap::new();
+        let mut libraries: BTreeMap<String, ResolvedToolSpec> = BTreeMap::new();
         let mut env: BTreeMap<String, String> = BTreeMap::new();
 
         for layer in layers {
@@ -172,18 +189,18 @@ impl ResolvedConfig {
                 auto_build = ab;
             }
             for (name, spec) in &layer.tools {
-                raw_tools.insert(name.clone(), spec.clone());
+                tools.insert(name.clone(), resolve_one(name, spec, &default_backend)?);
             }
             for (name, spec) in &layer.libraries {
-                raw_libraries.insert(name.clone(), spec.clone());
+                libraries.insert(name.clone(), resolve_one(name, spec, &default_backend)?);
             }
             for (k, v) in &layer.env {
+                if !is_valid_shell_ident(k) {
+                    return Err(ConfigError::InvalidEnvKey(k.clone()));
+                }
                 env.insert(k.clone(), v.clone());
             }
         }
-
-        let tools = resolve_tool_map(&raw_tools, &default_backend)?;
-        let libraries = resolve_tool_map(&raw_libraries, &default_backend)?;
 
         Ok(Self {
             default_backend,
@@ -200,22 +217,18 @@ impl ResolvedConfig {
     }
 }
 
-fn resolve_tool_map(
-    raw: &BTreeMap<String, ToolSpec>,
+fn resolve_one(
+    name: &str,
+    spec: &ToolSpec,
     default_backend: &str,
-) -> Result<BTreeMap<String, ResolvedToolSpec>, ConfigError> {
-    let mut out = BTreeMap::new();
-    for (name, spec) in raw {
-        let version = VersionReq::parse(spec.version_str()).map_err(|source| {
-            ConfigError::InvalidVersion {
-                package: name.clone(),
-                source,
-            }
+) -> Result<ResolvedToolSpec, ConfigError> {
+    let version =
+        VersionReq::parse(spec.version_str()).map_err(|source| ConfigError::InvalidVersion {
+            package: name.to_owned(),
+            source,
         })?;
-        let backend = spec.backend().unwrap_or(default_backend).to_owned();
-        out.insert(name.clone(), ResolvedToolSpec { backend, version });
-    }
-    Ok(out)
+    let backend = spec.backend().unwrap_or(default_backend).to_owned();
+    Ok(ResolvedToolSpec { backend, version })
 }
 
 #[cfg(test)]
@@ -224,7 +237,7 @@ mod tests {
     use crate::version::VersionReq;
 
     #[test]
-    fn merges_layers_with_closest_winning() {
+    fn merges_layers_without_retroactively_rebinding_parent_backends() {
         let global = ConfigFile::from_toml_str(
             r#"
 [settings]
@@ -245,10 +258,11 @@ FOO = "global"
         let project = ConfigFile::from_toml_str(
             r#"
 [settings]
+default_backend = "custom"
 auto_build = true
 
 [tools]
-ripgrep = { version = "15.2.0", backend = "custom" }
+ripgrep = "15.2.0"
 
 [libraries]
 openssl = "3.6"
@@ -261,7 +275,7 @@ FOO = "project"
 
         let merged = ResolvedConfig::merge(&[global, project]).unwrap();
         assert!(merged.auto_build);
-        assert_eq!(merged.default_backend, "nix");
+        assert_eq!(merged.default_backend, "custom");
         assert_eq!(merged.tools["ripgrep"].backend, "custom");
         assert_eq!(
             merged.tools["ripgrep"].version,
@@ -269,9 +283,17 @@ FOO = "project"
                 version: "15.2.0".to_owned()
             }
         );
+        // Inherited from global: keeps "nix" instead of being rebound to "custom".
         assert_eq!(merged.tools["fd"].backend, "nix");
-        assert_eq!(merged.libraries["openssl"].backend, "nix");
+        assert_eq!(merged.libraries["openssl"].backend, "custom");
         assert_eq!(merged.env["EDITOR"], "nvim");
         assert_eq!(merged.env["FOO"], "project");
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_invalid_env_keys() {
+        assert!(ConfigFile::from_toml_str("[settings]\nautobuild = true\n").is_err());
+        let bad_env = ConfigFile::from_toml_str("[env]\n\"FOO;id\" = \"x\"\n").unwrap();
+        assert!(ResolvedConfig::merge(&[bad_env]).is_err());
     }
 }

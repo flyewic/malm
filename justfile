@@ -1,6 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-prefix := env("PREFIX", env("HOME") + "/.local")
+prefix := env("PREFIX", env("HOME", "") + "/.local")
 bindir := env("BINDIR", prefix + "/bin")
 
 default: check
@@ -24,19 +24,22 @@ install: build
     install -d "{{ bindir }}"
     install -m 755 target/release/malm "{{ bindir }}/malm"
 
-install-shell shell="":
+install-shell $shell="":
     #!/usr/bin/env bash
     set -euo pipefail
-    target_shell="{{ shell }}"
+    malm_bin="{{ bindir }}/malm"
+    target_shell="${shell:-}"
     if [[ -z "$target_shell" ]]; then
       target_shell="$(basename "${SHELL:-}")"
     fi
     case "$target_shell" in
       zsh)
-        rc="${ZDOTDIR:-$HOME}/.zshrc"
-        line='eval "$(malm activate zsh)"'
+        rc_dir="${ZDOTDIR:-$HOME}"
+        rc="$rc_dir/.zshrc"
+        line="[[ -x \"$malm_bin\" ]] && eval \"\$(\"$malm_bin\" activate zsh)\""
+        mkdir -p "$rc_dir"
         touch "$rc"
-        if grep -Fq "$line" "$rc"; then
+        if grep -Eq '^[[:space:]]*[^#]*malm["'\'']?[[:space:]]+activate[[:space:]]+zsh' "$rc"; then
           echo "malm zsh hook already present in $rc"
         else
           printf '\n# malm\n%s\n' "$line" >> "$rc"
@@ -45,9 +48,9 @@ install-shell shell="":
         ;;
       bash)
         rc="$HOME/.bashrc"
-        line='eval "$(malm activate bash)"'
+        line="[[ -x \"$malm_bin\" ]] && eval \"\$(\"$malm_bin\" activate bash)\""
         touch "$rc"
-        if grep -Fq "$line" "$rc"; then
+        if grep -Eq '^[[:space:]]*[^#]*malm["'\'']?[[:space:]]+activate[[:space:]]+bash' "$rc"; then
           echo "malm bash hook already present in $rc"
         else
           printf '\n# malm\n%s\n' "$line" >> "$rc"
@@ -58,7 +61,7 @@ install-shell shell="":
         conf_dir="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d"
         conf="$conf_dir/malm.fish"
         mkdir -p "$conf_dir"
-        printf 'malm activate fish | source\n' > "$conf"
+        printf 'if test -x "%s"\n  "%s" activate fish | source\nend\n' "$malm_bin" "$malm_bin" > "$conf"
         echo "wrote malm fish hook to $conf (restart your shell or run: source $conf)"
         ;;
       *)

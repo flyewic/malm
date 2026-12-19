@@ -1,12 +1,18 @@
-//! Nixhub v2 version index client with local disk caching.
+//! Nixhub v2 version index client with local atomic disk caching.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use malm_backend::{BackendError, SearchResult};
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing::debug;
+
+const DEFAULT_BASE_URL: &str = "https://search.devbox.sh/v2";
+const CACHE_TTL: Duration = Duration::from_hours(6);
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -15,9 +21,6 @@ where
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
-
-const DEFAULT_BASE_URL: &str = "https://search.devbox.sh/v2";
-const CACHE_TTL: Duration = Duration::from_hours(6);
 
 /// Pluggable version index backing [`crate::NixBackend`].
 pub trait VersionIndex: Send + Sync {
@@ -122,17 +125,8 @@ impl NixhubClient {
     }
 
     fn cache_path(&self, name: &str) -> PathBuf {
-        let sanitized: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        self.cache_dir.join(format!("{sanitized}.json"))
+        // Percent-encoding is injective and filesystem-safe, avoiding collisions like `a+b` vs `a_b`.
+        self.cache_dir.join(format!("{}.json", url_encode(name)))
     }
 
     fn read_fresh_cache(path: &Path) -> Option<PackageRecord> {
@@ -152,14 +146,22 @@ impl NixhubClient {
     }
 
     fn write_cache(path: &Path, body: &[u8]) {
-        if let Some(parent) = path.parent()
-            && let Err(err) = fs::create_dir_all(parent)
-        {
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if let Err(err) = fs::create_dir_all(parent) {
             debug!(error = %err, "failed creating nixhub cache dir");
             return;
         }
-        if let Err(err) = fs::write(path, body) {
-            debug!(error = %err, "failed writing nixhub cache file");
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".nixhub-{}-{seq}.tmp", process::id()));
+        if let Err(err) = fs::write(&tmp, body) {
+            debug!(error = %err, "failed writing nixhub cache temp file");
+            return;
+        }
+        if let Err(err) = fs::rename(&tmp, path) {
+            debug!(error = %err, "failed renaming nixhub cache file");
+            drop(fs::remove_file(&tmp));
         }
     }
 }
@@ -193,16 +195,36 @@ impl VersionIndex for NixhubClient {
                 name: name.to_owned(),
             });
         }
+        if status == 429 || status >= 500 {
+            if let Some(stale) = Self::read_stale_cache(&cache_file) {
+                debug!(
+                    package = name,
+                    status, "nixhub transient error, using stale cache"
+                );
+                return Ok(stale);
+            }
+            return Err(BackendError::Index(format!(
+                "nixhub returned HTTP {status} for `{name}`"
+            )));
+        }
         if status >= 400 {
             return Err(BackendError::Index(format!(
                 "nixhub returned HTTP {status} for `{name}`"
             )));
         }
 
-        let body = response
-            .into_body()
-            .read_to_vec()
-            .map_err(|e| BackendError::Index(format!("failed reading nixhub response: {e}")))?;
+        let body = match response.into_body().read_to_vec() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if let Some(stale) = Self::read_stale_cache(&cache_file) {
+                    debug!(package = name, "nixhub read error, using stale cache");
+                    return Ok(stale);
+                }
+                return Err(BackendError::Index(format!(
+                    "failed reading nixhub response: {err}"
+                )));
+            }
+        };
 
         let record: PackageRecord = serde_json::from_slice(&body)
             .map_err(|e| BackendError::Index(format!("failed parsing nixhub JSON: {e}")))?;
@@ -271,16 +293,17 @@ mod tests {
     use super::{PackageRecord, url_encode};
 
     #[test]
-    fn encodes_query_strings() {
+    fn encodes_query_strings_injectively() {
         assert_eq!(url_encode("ripgrep"), "ripgrep");
         assert_eq!(url_encode("c++ pkg"), "c%2B%2B%20pkg");
+        assert_ne!(url_encode("foo+bar"), url_encode("foo_bar"));
     }
 
     #[test]
-    fn parses_nixhub_v2_package_json() {
+    fn parses_nixhub_v2_package_json_with_nulls() {
         let sample = r#"{
             "name": "ripgrep",
-            "summary": "Fast search tool",
+            "summary": null,
             "releases": [{
                 "version": "15.2.0",
                 "platforms": [{
@@ -293,6 +316,7 @@ mod tests {
         }"#;
         let parsed: PackageRecord = serde_json::from_str(sample).unwrap();
         assert_eq!(parsed.name, "ripgrep");
+        assert_eq!(parsed.summary, "");
         assert_eq!(parsed.releases.len(), 1);
         assert_eq!(parsed.releases[0].platforms[0].outputs[0].name, "out");
     }

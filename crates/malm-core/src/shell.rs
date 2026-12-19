@@ -7,6 +7,18 @@ use thiserror::Error;
 
 use crate::env::{ENV_DIFF_VAR, ENV_HASH_VAR, EnvMutation};
 
+/// Returns `true` if `key` is a valid POSIX/Fish shell variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn is_valid_shell_ident(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Supported interactive shells for `malm activate` and `malm hook-env`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shell {
@@ -56,13 +68,13 @@ pub fn render_activate(shell: Shell, exe: &str) -> String {
 
     match shell {
         Shell::Zsh => format!(
-            "_malm_hook() {{\n  eval \"$({quoted_exe} hook-env --shell zsh)\"\n}}\ntypeset -ag precmd_functions\nif [[ -z \"${{precmd_functions[(r)_malm_hook]}}\" ]]; then\n  precmd_functions=(_malm_hook $precmd_functions)\nfi\ntypeset -ag chpwd_functions\nif [[ -z \"${{chpwd_functions[(r)_malm_hook]}}\" ]]; then\n  chpwd_functions=(_malm_hook $chpwd_functions)\nfi\n_malm_hook\n"
+            "_malm_hook() {{\n  eval \"$({quoted_exe} hook-env --shell zsh)\"\n}}\ntypeset -ag precmd_functions\nif [[ -z \"${{precmd_functions[(r)_malm_hook]}}\" ]]; then\n  precmd_functions=(_malm_hook $precmd_functions)\nfi\n_malm_hook\n"
         ),
         Shell::Bash => format!(
-            "_malm_hook() {{\n  local previous_exit_status=$?\n  eval \"$({quoted_exe} hook-env --shell bash)\"\n  return $previous_exit_status\n}}\nif [[ \";${{PROMPT_COMMAND:-}};\" != *\";_malm_hook;\"* ]]; then\n  PROMPT_COMMAND=\"_malm_hook${{PROMPT_COMMAND:+;$PROMPT_COMMAND}}\"\nfi\n_malm_hook\n"
+            "_malm_hook() {{\n  local previous_exit_status=$?\n  eval \"$({quoted_exe} hook-env --shell bash)\"\n  return $previous_exit_status\n}}\nif [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then\n  if [[ \" ${{PROMPT_COMMAND[*]}} \" != *\" _malm_hook \"* ]]; then\n    PROMPT_COMMAND=(_malm_hook \"${{PROMPT_COMMAND[@]}}\")\n  fi\nelse\n  if [[ \";${{PROMPT_COMMAND:-}};\" != *\";_malm_hook;\"* ]]; then\n    local_pc=\"${{PROMPT_COMMAND#;}}\"\n    PROMPT_COMMAND=\"_malm_hook${{local_pc:+;$local_pc}}\"\n    unset local_pc\n  fi\nfi\n_malm_hook\n"
         ),
         Shell::Fish => format!(
-            "function _malm_hook --on-variable PWD --description 'malm directory hook'\n  {quoted_exe} hook-env --shell fish | source\nend\n_malm_hook\n"
+            "function _malm_hook --on-variable PWD --on-event fish_prompt --description 'malm directory hook'\n  {quoted_exe} hook-env --shell fish | source\nend\n_malm_hook\n"
         ),
     }
 }
@@ -98,6 +110,9 @@ pub fn render_mutations(
 }
 
 fn emit_set(out: &mut String, shell: Shell, key: &str, value: &str) {
+    if !is_valid_shell_ident(key) {
+        return;
+    }
     match shell {
         Shell::Bash | Shell::Zsh => {
             let quoted = posix_quote(value);
@@ -105,8 +120,12 @@ fn emit_set(out: &mut String, shell: Shell, key: &str, value: &str) {
         }
         Shell::Fish => {
             if key == "PATH" {
-                let parts: Vec<String> = value.split(':').map(fish_quote).collect();
-                write_line(out, format_args!("set -gx PATH {}", parts.join(" ")));
+                if value.is_empty() {
+                    write_line(out, format_args!("set -gx PATH"));
+                } else {
+                    let parts: Vec<String> = value.split(':').map(fish_quote).collect();
+                    write_line(out, format_args!("set -gx PATH {}", parts.join(" ")));
+                }
             } else {
                 let quoted = fish_quote(value);
                 write_line(out, format_args!("set -gx {key} {quoted}"));
@@ -116,12 +135,15 @@ fn emit_set(out: &mut String, shell: Shell, key: &str, value: &str) {
 }
 
 fn emit_unset(out: &mut String, shell: Shell, key: &str) {
+    if !is_valid_shell_ident(key) {
+        return;
+    }
     match shell {
         Shell::Bash | Shell::Zsh => {
             write_line(out, format_args!("unset {key}"));
         }
         Shell::Fish => {
-            write_line(out, format_args!("set -e {key}"));
+            write_line(out, format_args!("set -ge {key}"));
         }
     }
 }
@@ -162,7 +184,7 @@ fn fish_quote(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Shell, render_activate, render_mutations};
+    use super::{Shell, is_valid_shell_ident, render_activate, render_mutations};
     use crate::env::EnvMutation;
 
     #[test]
@@ -172,6 +194,10 @@ mod tests {
                 key: "GREETING".to_owned(),
                 value: "it's working".to_owned(),
             },
+            EnvMutation::Set {
+                key: "BAD;id".to_owned(),
+                value: "nope".to_owned(),
+            },
             EnvMutation::Unset {
                 key: "OLD_VAR".to_owned(),
             },
@@ -179,19 +205,45 @@ mod tests {
 
         let zsh = render_mutations(Shell::Zsh, &muts, Some("abc"), Some("diff"));
         assert!(zsh.contains("export GREETING='it'\\''s working'\n"));
+        assert!(!zsh.contains("BAD;id"));
         assert!(zsh.contains("unset OLD_VAR\n"));
         assert!(zsh.contains("export __MALM_HASH='abc'\n"));
 
         let fish = render_mutations(Shell::Fish, &muts, None, None);
         assert!(fish.contains("set -gx GREETING 'it\\'s working'\n"));
-        assert!(fish.contains("set -e OLD_VAR\n"));
-        assert!(fish.contains("set -e __MALM_HASH\n"));
+        assert!(fish.contains("set -ge OLD_VAR\n"));
+        assert!(fish.contains("set -ge __MALM_HASH\n"));
+    }
+
+    #[test]
+    fn fish_empty_path_does_not_add_cwd() {
+        let muts = vec![EnvMutation::Set {
+            key: "PATH".to_owned(),
+            value: String::new(),
+        }];
+        let fish = render_mutations(Shell::Fish, &muts, None, None);
+        assert!(fish.contains("set -gx PATH\n"));
+        assert!(!fish.contains("set -gx PATH ''"));
     }
 
     #[test]
     fn renders_activate_hooks() {
-        assert!(render_activate(Shell::Zsh, "malm").contains("chpwd_functions"));
+        let zsh = render_activate(Shell::Zsh, "malm");
+        assert!(zsh.contains("precmd_functions"));
+        assert!(!zsh.contains("chpwd_functions"));
         assert!(render_activate(Shell::Bash, "malm").contains("PROMPT_COMMAND"));
-        assert!(render_activate(Shell::Fish, "malm").contains("--on-variable PWD"));
+        let fish = render_activate(Shell::Fish, "malm");
+        assert!(fish.contains("--on-variable PWD"));
+        assert!(fish.contains("--on-event fish_prompt"));
+    }
+
+    #[test]
+    fn validates_shell_identifiers() {
+        assert!(is_valid_shell_ident("FOO_1"));
+        assert!(is_valid_shell_ident("_BAR"));
+        assert!(!is_valid_shell_ident(""));
+        assert!(!is_valid_shell_ident("1FOO"));
+        assert!(!is_valid_shell_ident("FOO-BAR"));
+        assert!(!is_valid_shell_ident("FOO;id"));
     }
 }
