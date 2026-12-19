@@ -1,0 +1,61 @@
+//! XDG path resolution for `malm` config and cache directories.
+
+use std::env;
+use std::path::PathBuf;
+
+/// Root directories used by `malm` for global config and local caches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MalmPaths {
+    /// Directory containing global `config.toml` (e.g. `~/.config/malm`).
+    pub config_dir: PathBuf,
+    /// Directory containing env caches, index caches, and GC roots (e.g. `~/.cache/malm`).
+    pub cache_dir: PathBuf,
+}
+
+impl MalmPaths {
+    /// Resolves paths from `MALM_CONFIG_DIR` / `MALM_CACHE_DIR` or standard XDG defaults.
+    pub fn discover() -> Self {
+        let config_dir = env::var_os("MALM_CONFIG_DIR").map_or_else(
+            || {
+                dirs::config_dir()
+                    .unwrap_or_else(|| PathBuf::from(".config"))
+                    .join("malm")
+            },
+            PathBuf::from,
+        );
+
+        let cache_dir = env::var_os("MALM_CACHE_DIR").map_or_else(
+            || {
+                dirs::cache_dir()
+                    .unwrap_or_else(|| PathBuf::from(".cache"))
+                    .join("malm")
+            },
+            PathBuf::from,
+        );
+
+        Self {
+            config_dir,
+            cache_dir,
+        }
+    }
+
+    /// Path to the global `config.toml` file.
+    pub fn global_config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    /// Path to the global `malm.lock` file.
+    pub fn global_lock_file(&self) -> PathBuf {
+        self.config_dir.join("malm.lock")
+    }
+
+    /// Directory storing precomputed environment patch files.
+    pub fn envs_dir(&self) -> PathBuf {
+        self.cache_dir.join("envs")
+    }
+
+    /// Directory storing Nix GC root symlinks.
+    pub fn gcroots_dir(&self) -> PathBuf {
+        self.cache_dir.join("gcroots")
+    }
+}

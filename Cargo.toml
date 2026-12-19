@@ -1,0 +1,129 @@
+[workspace]
+resolver = "3"
+members = [
+  "apps/malm",
+  "crates/malm-backend",
+  "crates/malm-backend-nix",
+  "crates/malm-core",
+  "crates/malm-engine",
+  "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/flyewic/malm"
+
+[workspace.dependencies]
+malm-backend = { path = "crates/malm-backend" }
+malm-backend-nix = { path = "crates/malm-backend-nix" }
+malm-core = { path = "crates/malm-core" }
+malm-engine = { path = "crates/malm-engine" }
+
+anyhow = "1.0"
+base64 = "0.22"
+blake3 = "1.8"
+cargo_metadata = "0.23"
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6.0"
+proptest = { version = "1", default-features = false, features = ["std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3"
+thiserror = "2.0"
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3", features = ["json"] }
+
+# Suppress with `#[expect(lint, reason = "...")]` on the smallest item;
+# warnings fail `cargo run -p xtask -- check` (clippy runs with -D warnings).
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+elided_lifetimes_in_paths = "warn"
+redundant_lifetimes = "warn"
+unused_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unit_bindings = "warn"
+let_underscore_drop = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+# Clone and allocation discipline
+clone_on_ref_ptr = "deny"
+redundant_clone = "warn"
+rc_buffer = "deny"
+rc_mutex = "deny"
+needless_collect = "warn"
+
+# Panics and silent failures
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "warn"
+string_slice = "warn"
+panic_in_result_fn = "warn"
+map_err_ignore = "warn"
+let_underscore_must_use = "warn"
+unused_result_ok = "warn"
+mem_forget = "warn"
+exit = "warn"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+# Async and concurrency
+await_holding_lock = "deny"
+future_not_send = "warn"
+large_futures = "warn"
+
+# API hygiene
+must_use_candidate = "allow"
+doc_markdown = "allow"
+fn_params_excessive_bools = "warn"
+unnecessary_wraps = "warn"
+error_impl_error = "warn"
+ref_option = "warn"
+
+# Restriction lints
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+self_named_module_files = "warn"
+tests_outside_test_module = "warn"
+renamed_function_params = "warn"
+wildcard_enum_match_arm = "warn"
+as_conversions = "warn"
+shadow_unrelated = "warn"
+unused_trait_names = "warn"
+string_add = "warn"
+format_push_string = "warn"
+verbose_file_reads = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+try_err = "warn"
+unnecessary_self_imports = "warn"
+fn_to_numeric_cast_any = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

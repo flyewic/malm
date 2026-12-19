@@ -1,0 +1,387 @@
+//! Environment patch and reversible shell transition state machine.
+
+use std::collections::BTreeMap;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Environment variable storing the active `blake3` environment key.
+pub const ENV_HASH_VAR: &str = "__MALM_HASH";
+
+/// Environment variable storing the base64-encoded previous [`EnvState`].
+pub const ENV_DIFF_VAR: &str = "__MALM_DIFF";
+
+/// Errors returned when encoding or decoding [`EnvState`].
+#[derive(Debug, Error)]
+pub enum EnvStateError {
+    /// Invalid base64 in `__MALM_DIFF`.
+    #[error("failed to decode env diff base64: {0}")]
+    Base64(#[from] base64::DecodeError),
+    /// Invalid JSON payload in `__MALM_DIFF`.
+    #[error("failed to decode env diff JSON: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Declarative environment modifications produced by backends and `malm.toml`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvPatch {
+    /// Directories to prepend to `PATH` (in priority order).
+    #[serde(default)]
+    pub path_prepend: Vec<String>,
+    /// Variables to set to exact values.
+    #[serde(default)]
+    pub env_set: BTreeMap<String, String>,
+    /// Colon-separated variables (e.g. `PKG_CONFIG_PATH`, `CPATH`) to prepend entries to.
+    #[serde(default)]
+    pub env_prepend: BTreeMap<String, Vec<String>>,
+    /// Variables to unset.
+    #[serde(default)]
+    pub env_unset: Vec<String>,
+}
+
+impl EnvPatch {
+    /// Returns `true` if this patch performs no modifications.
+    pub fn is_empty(&self) -> bool {
+        self.path_prepend.is_empty()
+            && self.env_set.is_empty()
+            && self.env_prepend.is_empty()
+            && self.env_unset.is_empty()
+    }
+
+    /// Merges `other` into `self` (values in `other` take precedence).
+    pub fn merge(&mut self, other: Self) {
+        for p in other.path_prepend {
+            if !self.path_prepend.contains(&p) {
+                self.path_prepend.push(p);
+            }
+        }
+        for (k, v) in other.env_set {
+            self.env_set.insert(k, v);
+        }
+        for (k, entries) in other.env_prepend {
+            let slot = self.env_prepend.entry(k).or_default();
+            for entry in entries {
+                if !slot.contains(&entry) {
+                    slot.push(entry);
+                }
+            }
+        }
+        for k in other.env_unset {
+            if !self.env_unset.contains(&k) {
+                self.env_unset.push(k);
+            }
+        }
+    }
+}
+
+/// Persisted diff of changes applied by `malm` so leaving a directory reverts cleanly.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvState {
+    /// Original values for variables overwritten or unset by `env_set` / `env_unset`.
+    #[serde(default)]
+    pub original_env: BTreeMap<String, Option<String>>,
+    /// Entries prepended to colon-separated variables (including `PATH`).
+    #[serde(default)]
+    pub prepended: BTreeMap<String, Vec<String>>,
+    /// Colon-separated variables that were unset before `malm` prepended to them.
+    #[serde(default)]
+    pub created_list_vars: Vec<String>,
+}
+
+impl EnvState {
+    /// Encodes this state as compact unpadded base64 JSON for `__MALM_DIFF`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvStateError::Json`] if serialization fails.
+    pub fn encode(&self) -> Result<String, EnvStateError> {
+        let json = serde_json::to_vec(self)?;
+        Ok(STANDARD_NO_PAD.encode(json))
+    }
+
+    /// Decodes a base64 JSON [`EnvState`] from `__MALM_DIFF`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvStateError`] if base64 or JSON decoding fails.
+    pub fn decode(encoded: &str) -> Result<Self, EnvStateError> {
+        let bytes = STANDARD_NO_PAD.decode(encoded)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+/// A single shell environment mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvMutation {
+    /// Export `key=value`.
+    Set {
+        /// Environment variable name.
+        key: String,
+        /// Environment variable value.
+        value: String,
+    },
+    /// Unset `key`.
+    Unset {
+        /// Environment variable name.
+        key: String,
+    },
+}
+
+/// Computes the minimal shell mutations to transition from `prev_state` to `next_patch`.
+///
+/// Reverts `prev_state` against `current_env`, applies `next_patch` on top, and returns
+/// only the net mutations plus the new [`EnvState`] to store in `__MALM_DIFF`.
+pub fn compute_transition(
+    current_env: &BTreeMap<String, String>,
+    prev_state: Option<&EnvState>,
+    next_patch: Option<&EnvPatch>,
+) -> (Vec<EnvMutation>, Option<EnvState>) {
+    let mut working = current_env.clone();
+
+    // 1. Revert previous state.
+    if let Some(prev) = prev_state {
+        for (var, added) in &prev.prepended {
+            if let Some(current_val) = working.get(var).cloned() {
+                let remaining: Vec<&str> = remove_prepended(&current_val, added);
+                if remaining.is_empty() && prev.created_list_vars.contains(var) {
+                    working.remove(var);
+                } else {
+                    working.insert(var.clone(), remaining.join(":"));
+                }
+            }
+        }
+
+        for (key, orig) in &prev.original_env {
+            match orig {
+                Some(val) => {
+                    working.insert(key.clone(), val.clone());
+                }
+                None => {
+                    working.remove(key);
+                }
+            }
+        }
+    }
+
+    // 2. Apply next patch and record the new EnvState.
+    let new_state = next_patch.filter(|p| !p.is_empty()).map(|patch| {
+        let mut state = EnvState::default();
+
+        // Prepend PATH entries.
+        if !patch.path_prepend.is_empty() {
+            apply_prepend(&mut working, &mut state, "PATH", &patch.path_prepend);
+        }
+
+        // Prepend other colon-separated variables.
+        for (var, entries) in &patch.env_prepend {
+            if !entries.is_empty() {
+                apply_prepend(&mut working, &mut state, var, entries);
+            }
+        }
+
+        // Unset variables.
+        for key in &patch.env_unset {
+            if !state.original_env.contains_key(key) {
+                state
+                    .original_env
+                    .insert(key.clone(), working.get(key).cloned());
+            }
+            working.remove(key);
+        }
+
+        // Set exact variables.
+        for (key, value) in &patch.env_set {
+            if !state.original_env.contains_key(key) {
+                state
+                    .original_env
+                    .insert(key.clone(), working.get(key).cloned());
+            }
+            working.insert(key.clone(), value.clone());
+        }
+
+        state
+    });
+
+    // 3. Diff `current_env` -> `working` into deterministic mutations.
+    let mut mutations = Vec::new();
+    for (key, new_val) in &working {
+        if current_env.get(key) != Some(new_val) {
+            mutations.push(EnvMutation::Set {
+                key: key.clone(),
+                value: new_val.clone(),
+            });
+        }
+    }
+    for key in current_env.keys() {
+        if !working.contains_key(key) {
+            mutations.push(EnvMutation::Unset { key: key.clone() });
+        }
+    }
+
+    (mutations, new_state)
+}
+
+fn apply_prepend(
+    working: &mut BTreeMap<String, String>,
+    state: &mut EnvState,
+    var: &str,
+    entries: &[String],
+) {
+    let existed = working.contains_key(var);
+    if !existed {
+        state.created_list_vars.push(var.to_owned());
+    }
+
+    let existing: Vec<String> = working.get(var).map_or_default(|s| {
+        if s.is_empty() {
+            Vec::new()
+        } else {
+            s.split(':').map(ToOwned::to_owned).collect()
+        }
+    });
+
+    let mut added = Vec::new();
+    let mut combined = Vec::new();
+    for entry in entries {
+        if !entry.is_empty() && !combined.contains(entry) {
+            combined.push(entry.clone());
+            added.push(entry.clone());
+        }
+    }
+    for entry in existing {
+        combined.push(entry);
+    }
+
+    working.insert(var.to_owned(), combined.join(":"));
+    state.prepended.insert(var.to_owned(), added);
+}
+
+fn remove_prepended<'a>(current: &'a str, added: &[String]) -> Vec<&'a str> {
+    let mut to_remove: Vec<&str> = added.iter().map(String::as_str).collect();
+    let mut out = Vec::new();
+    for segment in current.split(':') {
+        if let Some(pos) = to_remove.iter().position(|r| *r == segment) {
+            to_remove.remove(pos);
+        } else {
+            out.push(segment);
+        }
+    }
+    out
+}
+
+/// Applies `mutations` to a map (useful for testing and spawning subshells).
+pub fn apply_mutations(env: &mut BTreeMap<String, String>, mutations: &[EnvMutation]) {
+    for mutation in mutations {
+        match mutation {
+            EnvMutation::Set { key, value } => {
+                env.insert(key.clone(), value.clone());
+            }
+            EnvMutation::Unset { key } => {
+                env.remove(key);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use proptest::prelude::*;
+
+    use super::{EnvPatch, EnvState, apply_mutations, compute_transition};
+
+    #[test]
+    fn roundtrips_env_state_encoding() {
+        let mut state = EnvState::default();
+        state
+            .original_env
+            .insert("FOO".to_owned(), Some("bar".to_owned()));
+        state.original_env.insert("NEW".to_owned(), None);
+        state
+            .prepended
+            .insert("PATH".to_owned(), vec!["/nix/store/abc/bin".to_owned()]);
+        let encoded = state.encode().unwrap();
+        let decoded = EnvState::decode(&encoded).unwrap();
+        assert_eq!(decoded, state);
+    }
+
+    #[test]
+    fn apply_then_leave_restores_exact_original_env() {
+        let original = BTreeMap::from([
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("FOO".to_owned(), "orig".to_owned()),
+        ]);
+
+        let patch = EnvPatch {
+            path_prepend: vec!["/nix/store/a/bin".to_owned(), "/nix/store/b/bin".to_owned()],
+            env_set: BTreeMap::from([
+                ("FOO".to_owned(), "overridden".to_owned()),
+                ("BAR".to_owned(), "added".to_owned()),
+            ]),
+            env_prepend: BTreeMap::from([(
+                "PKG_CONFIG_PATH".to_owned(),
+                vec!["/nix/store/ssl/lib/pkgconfig".to_owned()],
+            )]),
+            env_unset: Vec::new(),
+        };
+
+        let mut env = original.clone();
+        let (enter_muts, state) = compute_transition(&env, None, Some(&patch));
+        apply_mutations(&mut env, &enter_muts);
+
+        assert_eq!(
+            env["PATH"],
+            "/nix/store/a/bin:/nix/store/b/bin:/usr/bin:/bin"
+        );
+        assert_eq!(env["FOO"], "overridden");
+        assert_eq!(env["BAR"], "added");
+        assert_eq!(env["PKG_CONFIG_PATH"], "/nix/store/ssl/lib/pkgconfig");
+
+        let (leave_muts, next_state) = compute_transition(&env, state.as_ref(), None);
+        apply_mutations(&mut env, &leave_muts);
+
+        assert!(next_state.is_none());
+        assert_eq!(env, original);
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_enter_then_leave_is_identity(
+            orig_path in "[a-z/]{1,12}(:[a-z/]{1,12}){0,3}",
+            orig_foo in proptest::option::of("[a-z0-9]{0,12}"),
+            add_path in "[a-z/]{1,12}",
+            set_foo in "[a-z0-9]{1,12}",
+            set_bar in "[a-z0-9]{1,12}",
+            pkg_cfg in "[a-z/]{1,12}",
+        ) {
+            let mut original = BTreeMap::new();
+            original.insert("PATH".to_owned(), orig_path);
+            if let Some(foo) = orig_foo {
+                original.insert("FOO".to_owned(), foo);
+            }
+
+            let patch = EnvPatch {
+                path_prepend: vec![add_path],
+                env_set: BTreeMap::from([
+                    ("FOO".to_owned(), set_foo),
+                    ("BAR".to_owned(), set_bar),
+                ]),
+                env_prepend: BTreeMap::from([("PKG_CONFIG_PATH".to_owned(), vec![pkg_cfg])]),
+                env_unset: Vec::new(),
+            };
+
+            let mut env = original.clone();
+            let (m1, s1) = compute_transition(&env, None, Some(&patch));
+            apply_mutations(&mut env, &m1);
+
+            let (m2, s2) = compute_transition(&env, s1.as_ref(), None);
+            apply_mutations(&mut env, &m2);
+
+            prop_assert!(s2.is_none());
+            prop_assert_eq!(env, original);
+        }
+    }
+}

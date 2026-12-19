@@ -1,0 +1,19 @@
+[package]
+name = "malm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+malm-backend.workspace = true
+malm-backend-nix.workspace = true
+malm-core.workspace = true
+malm-engine.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,478 @@
+//! Nix backend implementation for `malm`.
+
+#![forbid(unsafe_code)]
+
+pub mod nix_expr;
+pub mod nixhub;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use malm_backend::{
+    Backend, BackendError, RealizeRequest, RealizedEnv, ResolveContext, SearchResult,
+};
+use malm_core::env::EnvPatch;
+use malm_core::lockfile::{LockedPackage, PackageKind};
+use malm_core::version::VersionReq;
+use tracing::{debug, warn};
+
+use crate::nix_expr::{
+    NixLockedRef, extract_dev_env_patch, generate_mk_shell_expr, generate_symlink_join_expr,
+};
+use crate::nixhub::{NixhubClient, OutputRecord, PlatformRecord, VersionIndex};
+
+/// Nix backend backed by a [`VersionIndex`] (default: Nixhub v2 + local cache).
+pub struct NixBackend {
+    system: String,
+    index: Box<dyn VersionIndex>,
+}
+
+impl fmt::Debug for NixBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NixBackend")
+            .field("system", &self.system)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NixBackend {
+    /// Creates a [`NixBackend`] using the current host Nix system tuple and Nixhub client.
+    pub fn with_nixhub(cache_dir: &Path) -> Self {
+        Self {
+            system: detect_nix_system().to_owned(),
+            index: Box::new(NixhubClient::new(cache_dir)),
+        }
+    }
+
+    /// Creates a [`NixBackend`] with a custom system tuple and [`VersionIndex`] (for testing).
+    pub fn new(system: String, index: Box<dyn VersionIndex>) -> Self {
+        Self { system, index }
+    }
+
+    /// Returns the Nix system tuple used by this backend (e.g. `x86_64-linux`).
+    pub fn system(&self) -> &str {
+        &self.system
+    }
+}
+
+/// Detects the current Nix system tuple (e.g. `x86_64-linux`, `aarch64-darwin`).
+pub fn detect_nix_system() -> &'static str {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("aarch64", "linux") => "aarch64-linux",
+        ("x86_64", "macos") => "x86_64-darwin",
+        ("aarch64", "macos") => "aarch64-darwin",
+        _ => "x86_64-linux",
+    }
+}
+
+impl Backend for NixBackend {
+    fn name(&self) -> &'static str {
+        "nix"
+    }
+
+    fn resolve(
+        &self,
+        name: &str,
+        kind: PackageKind,
+        req: &VersionReq,
+        ctx: &ResolveContext<'_>,
+    ) -> Result<LockedPackage, BackendError> {
+        let record = self.index.fetch_package(name)?;
+
+        let existing_commits: BTreeSet<String> = ctx.existing_lock.map_or_default(|lock| {
+            lock.packages
+                .values()
+                .filter(|p| p.backend == "nix")
+                .filter_map(|p| p.backend_data.get("commit").and_then(toml::Value::as_str))
+                .map(ToOwned::to_owned)
+                .collect()
+        });
+
+        let versions: Vec<String> = record
+            .releases
+            .iter()
+            .filter(|rel| rel.platforms.iter().any(|p| p.system == self.system))
+            .map(|rel| rel.version.clone())
+            .collect();
+
+        let Some(chosen_version) = req.select_best(&versions) else {
+            let sample = versions
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(BackendError::NoMatchingVersion {
+                name: name.to_owned(),
+                requested: req.to_string(),
+                available: if sample.is_empty() {
+                    "none for this system".to_owned()
+                } else {
+                    sample
+                },
+            });
+        };
+
+        let matching_releases: Vec<_> = record
+            .releases
+            .iter()
+            .filter(|r| r.version == chosen_version)
+            .collect();
+
+        // Prefer a release whose commit is already pinned in `malm.lock`.
+        let chosen_release = matching_releases
+            .iter()
+            .find(|rel| {
+                rel.platforms
+                    .iter()
+                    .any(|p| p.system == self.system && existing_commits.contains(&p.commit_hash))
+            })
+            .or_else(|| matching_releases.first())
+            .copied()
+            .ok_or_else(|| BackendError::UnsupportedPlatform {
+                name: name.to_owned(),
+                version: chosen_version.to_owned(),
+                system: self.system.clone(),
+            })?;
+
+        let host_platform = chosen_release
+            .platforms
+            .iter()
+            .find(|p| p.system == self.system)
+            .ok_or_else(|| BackendError::UnsupportedPlatform {
+                name: name.to_owned(),
+                version: chosen_version.to_owned(),
+                system: self.system.clone(),
+            })?;
+
+        let mut store_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for plat in &chosen_release.platforms {
+            let paths = select_output_paths(plat, kind);
+            if !paths.is_empty() {
+                store_paths.insert(plat.system.clone(), paths);
+            }
+        }
+
+        let locked_ref = NixLockedRef {
+            name: name.to_owned(),
+            kind,
+            commit: host_platform.commit_hash.clone(),
+            attr: host_platform.attribute_path.clone(),
+            store_paths,
+        };
+
+        Ok(LockedPackage {
+            name: name.to_owned(),
+            kind,
+            backend: "nix".to_owned(),
+            requested: req.to_string(),
+            resolved_version: chosen_version.to_owned(),
+            backend_data: locked_ref.to_backend_data(),
+        })
+    }
+
+    fn list_versions(&self, name: &str) -> Result<Vec<String>, BackendError> {
+        let record = self.index.fetch_package(name)?;
+        Ok(record
+            .releases
+            .into_iter()
+            .filter(|rel| rel.platforms.iter().any(|p| p.system == self.system))
+            .map(|rel| rel.version)
+            .collect())
+    }
+
+    fn search(&self, query: &str) -> Result<Vec<SearchResult>, BackendError> {
+        self.index.search(query)
+    }
+
+    fn realize(&self, req: &RealizeRequest<'_>) -> Result<RealizedEnv, BackendError> {
+        if req.packages.is_empty() {
+            return Ok(RealizedEnv::default());
+        }
+
+        let refs: Vec<NixLockedRef> = req
+            .packages
+            .iter()
+            .map(NixLockedRef::from_locked)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let has_libraries = refs.iter().any(|r| r.kind == PackageKind::Library);
+        let gcroot_dir = req.cache_dir.join("gcroots").join(req.env_key);
+        fs::create_dir_all(&gcroot_dir)?;
+
+        if !has_libraries {
+            // Fast path: realize precomputed `/nix/store/...` paths directly from binary cache.
+            let direct_paths: Option<Vec<String>> = refs
+                .iter()
+                .map(|r| r.store_paths.get(&self.system).cloned())
+                .collect::<Option<Vec<_>>>()
+                .map(|nested| nested.into_iter().flatten().collect());
+
+            if let Some(paths) = direct_paths
+                && !paths.is_empty()
+            {
+                match realize_store_paths(&paths, &gcroot_dir) {
+                    Ok(realized) => return Ok(realized),
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "direct store-path realization failed, falling back to nix build"
+                        );
+                    }
+                }
+            }
+
+            // Fallback: evaluate symlinkJoin via `nix build`.
+            let expr = generate_symlink_join_expr(&self.system, &refs);
+            let out_link = gcroot_dir.join("profile");
+            run_nix_build_expr(&expr, &out_link)?;
+
+            let mut patch = EnvPatch::default();
+            let bin_dir = out_link.join("bin");
+            if bin_dir.is_dir() {
+                patch.path_prepend.push(bin_dir.display().to_string());
+            }
+
+            return Ok(RealizedEnv {
+                patch,
+                gc_roots: vec![out_link],
+            });
+        }
+
+        // Library-aware path: capture `mkShellNoCC` env diff via `nix print-dev-env --json`
+        // and pin all inputs with a GC root.
+        let shell_expr = generate_mk_shell_expr(&self.system, &refs);
+        let dev_env_json = run_nix_print_dev_env(&shell_expr)?;
+        let patch = extract_dev_env_patch(&dev_env_json)?;
+
+        let join_expr = generate_symlink_join_expr(&self.system, &refs);
+        let out_link = gcroot_dir.join("inputs");
+        run_nix_build_expr(&join_expr, &out_link)?;
+
+        Ok(RealizedEnv {
+            patch,
+            gc_roots: vec![out_link],
+        })
+    }
+}
+
+fn select_output_paths(plat: &PlatformRecord, kind: PackageKind) -> Vec<String> {
+    let mut paths = Vec::new();
+    let preferred: &[&str] = match kind {
+        PackageKind::Tool => &["bin", "out"],
+        PackageKind::Library => &["dev", "out", "lib", "bin"],
+    };
+
+    for &want in preferred {
+        for out in &plat.outputs {
+            if out.name == want && !paths.contains(&out.path) {
+                paths.push(out.path.clone());
+            }
+        }
+    }
+
+    if paths.is_empty() {
+        for out in &plat.outputs {
+            if is_useful_default(out) && !paths.contains(&out.path) {
+                paths.push(out.path.clone());
+            }
+        }
+    }
+
+    paths
+}
+
+fn is_useful_default(out: &OutputRecord) -> bool {
+    out.default && out.name != "man" && out.name != "doc"
+}
+
+fn realize_store_paths(paths: &[String], gcroot_dir: &Path) -> Result<RealizedEnv, BackendError> {
+    debug!(count = paths.len(), "realizing nix store paths directly");
+
+    // Batched realization of all paths in a single nix-store call.
+    let output = Command::new("nix-store")
+        .arg("--realise")
+        .args(paths)
+        .output()
+        .map_err(|e| BackendError::Realize(format!("failed to spawn nix-store: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(BackendError::Realize(format!(
+            "nix-store --realise failed: {}",
+            stderr.trim()
+        )));
+    }
+
+    let mut patch = EnvPatch::default();
+    let mut gc_roots = Vec::new();
+
+    for (idx, store_path) in paths.iter().enumerate() {
+        let root_link = gcroot_dir.join(format!("item-{idx}"));
+        let root_out = Command::new("nix-store")
+            .args(["--realise", store_path, "--add-root"])
+            .arg(&root_link)
+            .output()
+            .map_err(|e| BackendError::Realize(format!("failed creating GC root: {e}")))?;
+
+        if !root_out.status.success() {
+            let stderr = String::from_utf8_lossy(&root_out.stderr);
+            return Err(BackendError::Realize(format!(
+                "failed adding GC root for `{store_path}`: {}",
+                stderr.trim()
+            )));
+        }
+
+        let bin_dir = PathBuf::from(store_path).join("bin");
+        if bin_dir.is_dir() {
+            let bin_str = bin_dir.display().to_string();
+            if !patch.path_prepend.contains(&bin_str) {
+                patch.path_prepend.push(bin_str);
+            }
+        }
+
+        gc_roots.push(root_link);
+    }
+
+    Ok(RealizedEnv { patch, gc_roots })
+}
+
+fn run_nix_build_expr(expr: &str, out_link: &Path) -> Result<(), BackendError> {
+    debug!(out_link = %out_link.display(), "running nix build");
+    let output = Command::new("nix")
+        .args([
+            "build",
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "--impure",
+            "--out-link",
+        ])
+        .arg(out_link)
+        .args(["--expr", expr])
+        .output()
+        .map_err(|e| BackendError::Realize(format!("failed to spawn nix build: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(BackendError::Realize(format!(
+            "nix build failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+fn run_nix_print_dev_env(expr: &str) -> Result<Vec<u8>, BackendError> {
+    debug!("running nix print-dev-env --json");
+    let output = Command::new("nix")
+        .args([
+            "print-dev-env",
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "--impure",
+            "--json",
+            "--expr",
+            expr,
+        ])
+        .output()
+        .map_err(|e| BackendError::Realize(format!("failed to spawn nix print-dev-env: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(BackendError::Realize(format!(
+            "nix print-dev-env failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use malm_backend::{Backend as _, BackendError, ResolveContext, SearchResult};
+    use malm_core::lockfile::{Lockfile, PackageKind};
+    use malm_core::version::VersionReq;
+
+    use super::NixBackend;
+    use crate::nixhub::{OutputRecord, PackageRecord, PlatformRecord, ReleaseRecord, VersionIndex};
+
+    struct FakeIndex {
+        record: PackageRecord,
+    }
+
+    impl VersionIndex for FakeIndex {
+        fn fetch_package(&self, name: &str) -> Result<PackageRecord, BackendError> {
+            if name == self.record.name {
+                Ok(self.record.clone())
+            } else {
+                Err(BackendError::PackageNotFound {
+                    backend: "nix".to_owned(),
+                    name: name.to_owned(),
+                })
+            }
+        }
+
+        fn search(&self, _query: &str) -> Result<Vec<SearchResult>, BackendError> {
+            Ok(vec![SearchResult {
+                name: self.record.name.clone(),
+                summary: self.record.summary.clone(),
+            }])
+        }
+    }
+
+    #[test]
+    fn resolves_minor_prefix_to_latest_patch_and_stores_paths() {
+        let index = FakeIndex {
+            record: PackageRecord {
+                name: "ripgrep".to_owned(),
+                summary: "grep".to_owned(),
+                releases: vec![
+                    ReleaseRecord {
+                        version: "15.1.0".to_owned(),
+                        platforms: vec![PlatformRecord {
+                            system: "x86_64-linux".to_owned(),
+                            attribute_path: "ripgrep".to_owned(),
+                            commit_hash: "commit1".to_owned(),
+                            outputs: vec![OutputRecord {
+                                name: "out".to_owned(),
+                                path: "/nix/store/111-rg-15.1.0".to_owned(),
+                                default: true,
+                            }],
+                        }],
+                    },
+                    ReleaseRecord {
+                        version: "15.1.4".to_owned(),
+                        platforms: vec![PlatformRecord {
+                            system: "x86_64-linux".to_owned(),
+                            attribute_path: "ripgrep".to_owned(),
+                            commit_hash: "commit2".to_owned(),
+                            outputs: vec![OutputRecord {
+                                name: "out".to_owned(),
+                                path: "/nix/store/222-rg-15.1.4".to_owned(),
+                                default: true,
+                            }],
+                        }],
+                    },
+                ],
+            },
+        };
+
+        let backend = NixBackend::new("x86_64-linux".to_owned(), Box::new(index));
+        let locked = backend
+            .resolve(
+                "ripgrep",
+                PackageKind::Tool,
+                &VersionReq::parse("15.1").unwrap(),
+                &ResolveContext {
+                    existing_lock: Some(&Lockfile::default()),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(locked.resolved_version, "15.1.4");
+        assert_eq!(locked.backend_data["commit"].as_str(), Some("commit2"));
+    }
+}

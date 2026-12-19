@@ -1,0 +1,197 @@
+//! Shell activation hook templates and escaped env mutation rendering.
+
+use std::fmt::Write as _;
+use std::str::FromStr;
+
+use thiserror::Error;
+
+use crate::env::{ENV_DIFF_VAR, ENV_HASH_VAR, EnvMutation};
+
+/// Supported interactive shells for `malm activate` and `malm hook-env`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    /// GNU Bash.
+    Bash,
+    /// Z shell.
+    Zsh,
+    /// Friendly Interactive Shell.
+    Fish,
+}
+
+/// Error returned when parsing an unknown shell name.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[error("unsupported shell `{0}` (expected bash, zsh, or fish)")]
+pub struct ShellParseError(pub String);
+
+impl FromStr for Shell {
+    type Err = ShellParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bash" => Ok(Self::Bash),
+            "zsh" => Ok(Self::Zsh),
+            "fish" => Ok(Self::Fish),
+            other => Err(ShellParseError(other.to_owned())),
+        }
+    }
+}
+
+impl Shell {
+    /// Canonical lowercase CLI name for this shell.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
+        }
+    }
+}
+
+/// Renders the shell activation snippet printed by `malm activate <shell>`.
+pub fn render_activate(shell: Shell, exe: &str) -> String {
+    let quoted_exe = match shell {
+        Shell::Bash | Shell::Zsh => posix_quote(exe),
+        Shell::Fish => fish_quote(exe),
+    };
+
+    match shell {
+        Shell::Zsh => format!(
+            "_malm_hook() {{\n  eval \"$({quoted_exe} hook-env --shell zsh)\"\n}}\ntypeset -ag precmd_functions\nif [[ -z \"${{precmd_functions[(r)_malm_hook]}}\" ]]; then\n  precmd_functions=(_malm_hook $precmd_functions)\nfi\ntypeset -ag chpwd_functions\nif [[ -z \"${{chpwd_functions[(r)_malm_hook]}}\" ]]; then\n  chpwd_functions=(_malm_hook $chpwd_functions)\nfi\n_malm_hook\n"
+        ),
+        Shell::Bash => format!(
+            "_malm_hook() {{\n  local previous_exit_status=$?\n  eval \"$({quoted_exe} hook-env --shell bash)\"\n  return $previous_exit_status\n}}\nif [[ \";${{PROMPT_COMMAND:-}};\" != *\";_malm_hook;\"* ]]; then\n  PROMPT_COMMAND=\"_malm_hook${{PROMPT_COMMAND:+;$PROMPT_COMMAND}}\"\nfi\n_malm_hook\n"
+        ),
+        Shell::Fish => format!(
+            "function _malm_hook --on-variable PWD --description 'malm directory hook'\n  {quoted_exe} hook-env --shell fish | source\nend\n_malm_hook\n"
+        ),
+    }
+}
+
+/// Renders environment mutations plus internal state variables (`__MALM_HASH`, `__MALM_DIFF`)
+/// into shell commands ready for `eval` / `source`.
+pub fn render_mutations(
+    shell: Shell,
+    mutations: &[EnvMutation],
+    active_hash: Option<&str>,
+    diff_b64: Option<&str>,
+) -> String {
+    let mut out = String::new();
+
+    for mutation in mutations {
+        match mutation {
+            EnvMutation::Set { key, value } => emit_set(&mut out, shell, key, value),
+            EnvMutation::Unset { key } => emit_unset(&mut out, shell, key),
+        }
+    }
+
+    match active_hash {
+        Some(hash) => emit_set(&mut out, shell, ENV_HASH_VAR, hash),
+        None => emit_unset(&mut out, shell, ENV_HASH_VAR),
+    }
+
+    match diff_b64 {
+        Some(diff) => emit_set(&mut out, shell, ENV_DIFF_VAR, diff),
+        None => emit_unset(&mut out, shell, ENV_DIFF_VAR),
+    }
+
+    out
+}
+
+fn emit_set(out: &mut String, shell: Shell, key: &str, value: &str) {
+    match shell {
+        Shell::Bash | Shell::Zsh => {
+            let quoted = posix_quote(value);
+            write_line(out, format_args!("export {key}={quoted}"));
+        }
+        Shell::Fish => {
+            if key == "PATH" {
+                let parts: Vec<String> = value.split(':').map(fish_quote).collect();
+                write_line(out, format_args!("set -gx PATH {}", parts.join(" ")));
+            } else {
+                let quoted = fish_quote(value);
+                write_line(out, format_args!("set -gx {key} {quoted}"));
+            }
+        }
+    }
+}
+
+fn emit_unset(out: &mut String, shell: Shell, key: &str) {
+    match shell {
+        Shell::Bash | Shell::Zsh => {
+            write_line(out, format_args!("unset {key}"));
+        }
+        Shell::Fish => {
+            write_line(out, format_args!("set -e {key}"));
+        }
+    }
+}
+
+fn write_line(out: &mut String, args: std::fmt::Arguments<'_>) {
+    if out.write_fmt(args).is_ok() {
+        out.push('\n');
+    }
+}
+
+fn posix_quote(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('\'');
+    for ch in input.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn fish_quote(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('\'');
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Shell, render_activate, render_mutations};
+    use crate::env::EnvMutation;
+
+    #[test]
+    fn renders_posix_and_fish_mutations() {
+        let muts = vec![
+            EnvMutation::Set {
+                key: "GREETING".to_owned(),
+                value: "it's working".to_owned(),
+            },
+            EnvMutation::Unset {
+                key: "OLD_VAR".to_owned(),
+            },
+        ];
+
+        let zsh = render_mutations(Shell::Zsh, &muts, Some("abc"), Some("diff"));
+        assert!(zsh.contains("export GREETING='it'\\''s working'\n"));
+        assert!(zsh.contains("unset OLD_VAR\n"));
+        assert!(zsh.contains("export __MALM_HASH='abc'\n"));
+
+        let fish = render_mutations(Shell::Fish, &muts, None, None);
+        assert!(fish.contains("set -gx GREETING 'it\\'s working'\n"));
+        assert!(fish.contains("set -e OLD_VAR\n"));
+        assert!(fish.contains("set -e __MALM_HASH\n"));
+    }
+
+    #[test]
+    fn renders_activate_hooks() {
+        assert!(render_activate(Shell::Zsh, "malm").contains("chpwd_functions"));
+        assert!(render_activate(Shell::Bash, "malm").contains("PROMPT_COMMAND"));
+        assert!(render_activate(Shell::Fish, "malm").contains("--on-variable PWD"));
+    }
+}
