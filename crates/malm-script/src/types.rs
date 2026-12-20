@@ -6,6 +6,8 @@ const MALM_SHARED_TYPES: &str = r#"--- Project settings table for declarative `m
 export type SettingsSpec = {
     --- Default backend name for packages without an explicit backend (default: `nix`).
     default_backend: string?,
+    --- Task run when `malm run` is invoked without a task name.
+    default_task: string?,
 }
 
 --- Package version string (`15.2`, `latest`) or table with explicit backend override.
@@ -184,6 +186,8 @@ export type MalmApi = {
     is_arch: (arch: string) -> boolean,
     --- Set the default backend for this file (e.g. `nix`).
     set_backend: (name: string) -> (),
+    --- Select the task run by bare `malm run` (equivalent to `settings.default_task`).
+    set_default_task: (name: string) -> (),
     --- Declare a single tool (`add_tool("ripgrep", "15.2")` or `add_tool("ripgrep@15.2")`).
     add_tool: (name: string, version: string?, opts: ToolOpts?) -> (),
     --- Declare multiple tools via list (`{ "rg@15.2" }`) or map (`{ rg = "15.2" }`).

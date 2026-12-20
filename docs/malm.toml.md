@@ -8,6 +8,7 @@ Declarative project (`malm.toml`) and global (`~/.config/malm/config.toml`) conf
 | Field | Type | Description |
 | --- | --- | --- |
 | `[settings].default_backend` | `string` | Default backend for packages without an explicit backend (default: `"nix"`) |
+| `[settings].default_task` | `string` | Task run when `malm run` is invoked without a task name; must be declared in `[tasks]` or `malm.luau` |
 | `[settings].auto_build` | `boolean` | Auto-build environments on `cd` (honored only in `~/.config/malm/config.toml`) |
 | `[tools]` | `table` | CLI tools added to `PATH`, e.g. `ripgrep = "15.2"` or `{ version = "15.2", backend = "nix" }` |
 | `[libraries]` | `table` | Native libraries exposed via `PKG_CONFIG_PATH`, headers, and link flags |
@@ -20,6 +21,7 @@ Declarative project (`malm.toml`) and global (`~/.config/malm/config.toml`) conf
 ```toml
 [settings]
 default_backend = "nix"
+default_task = "test"
 
 [tools]
 ripgrep = "15.2"

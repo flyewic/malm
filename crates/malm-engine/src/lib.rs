@@ -6,7 +6,7 @@ pub mod cache;
 pub mod discovery;
 pub mod paths;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write as _};
@@ -15,7 +15,10 @@ use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use log::{debug, warn};
-use malm_backend::{BackendError, BackendRegistry, RealizeRequest, ResolveContext, SearchResult};
+use malm_backend::{
+    BackendDiagnostic, BackendError, BackendRegistry, DiagnosticSeverity, RealizeRequest,
+    ResolveContext, SearchResult,
+};
 use malm_core::config::{
     CONFIG_FILENAME, ConfigError, ConfigFile, LOCKFILE_FILENAME, ResolvedToolSpec, SCRIPT_FILENAME,
     ToolSpec,
@@ -227,6 +230,8 @@ pub struct TaskInfo {
     pub confirm: bool,
     /// Whether the task is hidden from default listing.
     pub private: bool,
+    /// Whether this task is selected by `[settings].default_task`.
+    pub default: bool,
     /// Path to the config (`malm.toml` or `malm.luau`) that declared this task.
     pub source: PathBuf,
 }
@@ -244,6 +249,25 @@ pub struct CheckReport {
     pub tasks: usize,
     /// Deterministic environment key covering all discovered configs and lockfiles.
     pub env_key: String,
+}
+
+/// Full backend compatibility and integrity report returned by [`Engine::validate_project`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ValidateReport {
+    /// True when no error-severity diagnostics were produced.
+    pub ok: bool,
+    /// Discovered config files that were validated.
+    pub config_files: Vec<PathBuf>,
+    /// Backends referenced by the project (or checked via `--backend`).
+    pub backends: Vec<String>,
+    /// Number of resolved tools.
+    pub tools: usize,
+    /// Number of resolved libraries.
+    pub libraries: usize,
+    /// Number of validated tasks.
+    pub tasks: usize,
+    /// Backend compatibility, host-readiness, and lockfile checksum diagnostics.
+    pub diagnostics: Vec<BackendDiagnostic>,
 }
 
 /// A single rendered task step ready for execution by the CLI.
@@ -1003,6 +1027,7 @@ impl Engine {
                 args: spec.args.clone(),
                 confirm: spec.confirm,
                 private: spec.private,
+                default: discovered.resolved.default_task.as_deref() == Some(name.as_str()),
                 source: sources
                     .get(name)
                     .cloned()
@@ -1038,8 +1063,173 @@ impl Engine {
         })
     }
 
+    /// Validates config syntax, Luau types, task DAG, backend compatibility (`[tools]` vs
+    /// `[libraries]`), host readiness, and lockfile checksum integrity.
+    ///
+    /// Pass `backend_override` (e.g. `Some("aqua")`) to test compatibility against a specific
+    /// backend without editing `malm.toml`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if no config is found or any config/script/task fails to parse.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "aggregates config, backend, lockfile, and host diagnostics into one report"
+    )]
+    pub fn validate_project(
+        &self,
+        cwd: &Path,
+        backend_override: Option<&str>,
+    ) -> Result<ValidateReport, EngineError> {
+        let raw = discover_raw(&self.paths, cwd)?;
+        if raw.layers.is_empty() {
+            return Err(EngineError::NoConfigFound(cwd.to_path_buf()));
+        }
+        let discovered = raw.parse()?;
+        validate_task_graph(&discovered.resolved.tasks)?;
+
+        let registry = self.registry();
+        let mut diagnostics = Vec::new();
+        let mut used_backends = BTreeSet::new();
+
+        for (kind, map) in [
+            (PackageKind::Tool, &discovered.resolved.tools),
+            (PackageKind::Library, &discovered.resolved.libraries),
+        ] {
+            for (name, spec) in map {
+                let target_backend = backend_override.unwrap_or(spec.backend.as_str());
+                used_backends.insert(target_backend.to_owned());
+
+                let Ok(backend) = registry.get(target_backend) else {
+                    diagnostics.push(BackendDiagnostic::error(
+                        "unknown_backend",
+                        format!(
+                            "`{name}` targets unknown backend `{target_backend}` (available: {})",
+                            registry.names().join(", ")
+                        ),
+                    ));
+                    continue;
+                };
+
+                if !backend.supports_kind(kind) {
+                    let kind_label = match kind {
+                        PackageKind::Tool => "[tools]",
+                        PackageKind::Library => "[libraries]",
+                    };
+                    diagnostics.push(BackendDiagnostic::error(
+                        "unsupported_kind",
+                        format!(
+                            "`{name}` is declared under {kind_label}, which backend `{target_backend}` does not support"
+                        ),
+                    ));
+                    continue;
+                }
+
+                let locked_entry = discovered
+                    .layers
+                    .iter()
+                    .rev()
+                    .find(|layer| layer.declares(kind, name))
+                    .and_then(|layer| {
+                        layer
+                            .lockfile
+                            .as_ref()
+                            .and_then(|lockfile| lockfile.get(kind, name))
+                    });
+                if let Some(entry) = locked_entry {
+                    if entry.backend == target_backend {
+                        let requested = spec.version.to_string();
+                        if entry.requested != requested
+                            || !spec.version.matches(&entry.resolved_version)
+                        {
+                            diagnostics.push(BackendDiagnostic::warning(
+                                "stale_lock",
+                                format!(
+                                    "`{name}` is locked at `{}` as `{}@{}` but config requests `{requested}` (run `malm install`)",
+                                    entry.backend, entry.name, entry.resolved_version
+                                ),
+                            ));
+                        } else {
+                            diagnostics.extend(backend.validate_locked(entry));
+                        }
+                    } else {
+                        diagnostics.push(BackendDiagnostic::warning(
+                            "backend_mismatch",
+                            format!(
+                                "`{name}` is locked for backend `{}` but targets `{target_backend}` (run `malm install` or `malm update {name}`)",
+                                entry.backend
+                            ),
+                        ));
+                    }
+                } else {
+                    diagnostics.push(BackendDiagnostic::warning(
+                        "unlocked_package",
+                        format!("`{name}` is not pinned in malm.lock (run `malm install`)"),
+                    ));
+                }
+            }
+        }
+
+        collect_host_diagnostics(
+            registry,
+            &discovered.resolved,
+            backend_override,
+            &mut used_backends,
+            &mut diagnostics,
+        );
+
+        let ok = !diagnostics
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error);
+
+        Ok(ValidateReport {
+            ok,
+            config_files: discovered
+                .layers
+                .iter()
+                .map(|l| l.config_path.clone())
+                .collect(),
+            backends: used_backends.into_iter().collect(),
+            tools: discovered.resolved.tools.len(),
+            libraries: discovered.resolved.libraries.len(),
+            tasks: discovered.resolved.tasks.len(),
+            diagnostics,
+        })
+    }
+}
+
+fn collect_host_diagnostics(
+    registry: &BackendRegistry,
+    resolved: &malm_core::config::ResolvedConfig,
+    backend_override: Option<&str>,
+    used_backends: &mut BTreeSet<String>,
+    diagnostics: &mut Vec<BackendDiagnostic>,
+) {
+    if used_backends.is_empty() {
+        let fallback = backend_override.unwrap_or(&resolved.default_backend);
+        used_backends.insert(fallback.to_owned());
+    }
+
+    for backend_name in &*used_backends {
+        if let Ok(backend) = registry.get(backend_name) {
+            diagnostics.extend(backend.check_host());
+        } else if resolved.tools.is_empty() && resolved.libraries.is_empty() {
+            diagnostics.push(BackendDiagnostic::error(
+                "unknown_backend",
+                format!(
+                    "configured backend `{backend_name}` is unknown (available: {})",
+                    registry.names().join(", ")
+                ),
+            ));
+        }
+    }
+}
+
+impl Engine {
     /// Plans a task (and optionally its DAG dependencies) without realizing or mutating the
     /// environment or lockfiles. Safe for `--dry-run` and pre-confirmation checks.
+    ///
+    /// When `task_name` is `None`, runs `[settings].default_task`.
     ///
     /// # Errors
     ///
@@ -1048,7 +1238,7 @@ impl Engine {
     pub fn plan_task_run(
         &self,
         cwd: &Path,
-        task_name: &str,
+        task_name: Option<&str>,
         raw_args: &[String],
         deps_mode: TaskDepsMode,
     ) -> Result<TaskPlan, EngineError> {
@@ -1059,13 +1249,23 @@ impl Engine {
         let discovered = raw.parse()?;
         validate_task_graph(&discovered.resolved.tasks)?;
 
+        let resolved_name = match task_name {
+            Some(name) => name.to_owned(),
+            None => discovered
+                .resolved
+                .default_task
+                .clone()
+                .ok_or(TaskError::NoDefaultTask)?,
+        };
+        let target_name = resolved_name.as_str();
+
         let order: Vec<String> = if deps_mode == TaskDepsMode::SkipDeps {
-            if !discovered.resolved.tasks.contains_key(task_name) {
-                return Err(TaskError::UnknownTask(task_name.to_owned()).into());
+            if !discovered.resolved.tasks.contains_key(target_name) {
+                return Err(TaskError::UnknownTask(target_name.to_owned()).into());
             }
-            vec![task_name.to_owned()]
+            vec![target_name.to_owned()]
         } else {
-            resolve_execution_order(&discovered.resolved.tasks, task_name)?
+            resolve_execution_order(&discovered.resolved.tasks, target_name)?
                 .into_iter()
                 .map(str::to_owned)
                 .collect()
@@ -1092,7 +1292,7 @@ impl Engine {
             let Some(spec) = discovered.resolved.tasks.get(name) else {
                 return Err(TaskError::UnknownTask(name.clone()).into());
             };
-            let provided = if name == task_name { raw_args } else { &[] };
+            let provided = if name == target_name { raw_args } else { &[] };
             let bound = spec.bind_args(name, provided)?;
             let (commands, script_path) = if spec.run.is_script() {
                 (Vec::new(), task_sources.get(name).cloned())
@@ -1884,6 +2084,7 @@ mod tests {
     use malm_core::env::{ENV_DIFF_VAR, ENV_HASH_VAR, EnvPatch};
     use malm_core::lockfile::{LockedPackage, Lockfile, PackageKind};
     use malm_core::shell::Shell;
+    use malm_core::task::TaskError;
     use malm_core::version::{PackageSpec, VersionReq};
     use tempfile::TempDir;
 
@@ -2405,6 +2606,17 @@ mod tests {
     }
 
     #[test]
+    fn bare_run_requires_default_task() {
+        let fx = Fixture::new();
+        let dir = fx.project("p", "[tasks.test]\nrun = \"echo ok\"\n");
+        let err = fx
+            .engine
+            .plan_task_run(&dir, None, &[], TaskDepsMode::IncludeDeps)
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Task(TaskError::NoDefaultTask)));
+    }
+
+    #[test]
     fn luau_overlays_toml_and_prepares_task_dag() {
         let fx = Fixture::new();
         let dir = fx.project(
@@ -2420,6 +2632,7 @@ demo = "1"
 --!strict
 local malm = require("@malm")
 return malm.config({
+    settings = { default_task = "build" },
     env = { MODE = "scripted" },
     tasks = {
         prep = {
@@ -2461,12 +2674,17 @@ return malm.config({
             .list_tasks(&dir, TaskVisibility::IncludePrivate)
             .unwrap();
         assert_eq!(all_tasks.len(), 2);
+        assert!(
+            all_tasks
+                .iter()
+                .any(|task| task.name == "build" && task.default)
+        );
 
         let plan = fx
             .engine
             .plan_task_run(
                 &dir,
-                "build",
+                Some("build"),
                 &["release".into()],
                 TaskDepsMode::IncludeDeps,
             )
@@ -2475,6 +2693,13 @@ return malm.config({
         assert_eq!(plan.steps[0].name, "prep");
         assert_eq!(plan.steps[1].name, "build");
         assert_eq!(plan.steps[1].commands, vec!["echo build 'release'"]);
+
+        let default_plan = fx
+            .engine
+            .plan_task_run(&dir, None, &[], TaskDepsMode::IncludeDeps)
+            .unwrap();
+        assert_eq!(default_plan.steps.len(), 2);
+        assert_eq!(default_plan.steps[1].commands, vec!["echo build 'debug'"]);
         // Planning alone must not write malm.lock.
         assert!(!dir.join("malm.lock").exists());
 

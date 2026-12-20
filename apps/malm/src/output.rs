@@ -90,7 +90,7 @@ pub(crate) fn yellow() -> Style {
     Style::new().fg_color(Some(AnsiColor::Yellow.into()))
 }
 
-fn red_bold() -> Style {
+pub(crate) fn red_bold() -> Style {
     Style::new().fg_color(Some(AnsiColor::Red.into())).bold()
 }
 

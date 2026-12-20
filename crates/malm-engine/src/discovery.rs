@@ -127,6 +127,21 @@ impl RawDiscovered {
             });
         }
 
+        resolved.validate_default_task().map_err(|source| {
+            let path = parsed_layers
+                .iter()
+                .rev()
+                .find(|layer| {
+                    layer.config.settings.default_task.as_deref()
+                        == resolved.default_task.as_deref()
+                })
+                .map_or_else(
+                    || PathBuf::from(CONFIG_FILENAME),
+                    |layer| layer.config_path.clone(),
+                );
+            EngineError::ConfigIn { path, source }
+        })?;
+
         Ok(DiscoveredEnv {
             layers: parsed_layers,
             resolved,

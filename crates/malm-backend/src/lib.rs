@@ -1,6 +1,8 @@
-//! Pluggable backend traits and registry for `malm`.
+//! Pluggable backend traits, registry, and shared supply-chain verification helpers for `malm`.
 
 #![forbid(unsafe_code)]
+
+pub mod artifact;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -95,6 +97,47 @@ pub struct RealizedEnv {
     pub gc_roots: Vec<PathBuf>,
 }
 
+/// Severity of a validation diagnostic returned by a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    /// Hard incompatibility or broken integrity check that prevents realization.
+    Error,
+    /// Non-fatal advisory (e.g., TOFU checksum or optional host helper missing).
+    Warning,
+}
+
+/// Validation diagnostic reported by a backend during `malm validate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendDiagnostic {
+    /// Error or warning severity.
+    pub severity: DiagnosticSeverity,
+    /// Short machine-readable diagnostic code (e.g. `"missing_checksum"`, `"unsupported_kind"`).
+    pub code: String,
+    /// Human-readable explanation and suggested fix.
+    pub message: String,
+}
+
+impl BackendDiagnostic {
+    /// Constructs an error diagnostic.
+    pub fn error(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            severity: DiagnosticSeverity::Error,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Constructs a warning diagnostic.
+    pub fn warning(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            severity: DiagnosticSeverity::Warning,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
 /// Pluggable package backend (e.g. Nix, Cargo, GitHub releases).
 pub trait Backend: Send + Sync {
     /// Unique lowercase identifier for this backend (e.g. `"nix"`).
@@ -133,6 +176,21 @@ pub trait Backend: Send + Sync {
     ///
     /// Returns [`BackendError`] if building or fetching packages fails.
     fn realize(&self, req: &RealizeRequest<'_>) -> Result<RealizedEnv, BackendError>;
+
+    /// Returns whether this backend supports the given package kind (`Tool` or `Library`).
+    fn supports_kind(&self, _kind: PackageKind) -> bool {
+        true
+    }
+
+    /// Checks whether the current host can realize packages from this backend.
+    fn check_host(&self) -> Vec<BackendDiagnostic> {
+        Vec::new()
+    }
+
+    /// Validates a locked package entry's backend metadata (e.g., required checksums/URLs).
+    fn validate_locked(&self, _pkg: &LockedPackage) -> Vec<BackendDiagnostic> {
+        Vec::new()
+    }
 }
 
 /// Registry mapping backend names to concrete [`Backend`] implementations.

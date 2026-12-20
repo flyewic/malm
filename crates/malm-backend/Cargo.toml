@@ -9,6 +9,13 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+flate2.workspace = true
 malm-core.workspace = true
+rustls.workspace = true
 serde.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
+ureq.workspace = true
+zip.workspace = true
