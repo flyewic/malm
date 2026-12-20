@@ -448,7 +448,7 @@ fn install_fs_fns(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
         move |_scope, (src, dst): (String, String)| {
             let src_full = rt_copy.resolve_path(&src);
             let dst_full = rt_copy.resolve_path(&dst);
-            fs::copy(&src_full, &dst_full).map(|_| ()).map_err(|err| {
+            atomic_copy(&src_full, &dst_full).map_err(|err| {
                 RuntimeError::external(format!(
                     "fs.copy(`{}`, `{}`): {err}",
                     src_full.display(),
@@ -515,6 +515,19 @@ fn make_exec_result<'s>(
     tbl.set(scope, "stdout", stdout)?;
     tbl.set(scope, "stderr", stderr)?;
     Ok(tbl)
+}
+
+fn atomic_copy(src: &Path, dst: &Path) -> io::Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = dst
+        .file_name()
+        .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+    let tmp = parent.join(format!(".{file_name}.malm-tmp.{}", std::process::id()));
+    let result = fs::copy(src, &tmp).and_then(|_| fs::rename(&tmp, dst));
+    if result.is_err() {
+        drop(fs::remove_file(&tmp));
+    }
+    result
 }
 
 #[cfg(unix)]
@@ -618,5 +631,5 @@ pub fn run_malm_luau_task(
     let res = vm.exec(&module, CallOptions::new());
     vm.unload(module);
     res.map(|_| ())
-        .map_err(|err| ScriptError::Runtime(err.to_string()))
+        .map_err(|err| crate::classify_exec_error(&err))
 }

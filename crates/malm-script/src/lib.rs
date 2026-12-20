@@ -501,18 +501,22 @@ fn format_typecheck_diagnostics(source: &str, entries: &[(u32, u32, String)]) ->
     out.join("\n")
 }
 
-fn classify_exec_error(err: &ExecError) -> ScriptError {
+pub(crate) fn classify_exec_error(err: &ExecError) -> ScriptError {
     match err {
         ExecError::Stopped(StopReason::Deadline | StopReason::Cancelled) => {
             ScriptError::BudgetExceeded(err.to_string())
         }
         ExecError::Script(script_err) => {
-            let msg = script_err.to_string();
-            let lower = msg.to_ascii_lowercase();
+            let value_msg = script_err.value().display_lua();
+            let full = match script_err.traceback() {
+                Some(tb) if !tb.trim().is_empty() => format!("{value_msg}\n{tb}"),
+                _ => value_msg.clone(),
+            };
+            let lower = value_msg.to_ascii_lowercase();
             if lower.contains("budget") || lower.contains("gas") || lower.contains("memory") {
-                ScriptError::BudgetExceeded(msg)
+                ScriptError::BudgetExceeded(full)
             } else {
-                ScriptError::Runtime(msg)
+                ScriptError::Runtime(full)
             }
         }
         ExecError::PanicPoison | ExecError::Entry { .. } | ExecError::Marshal { .. } => {
