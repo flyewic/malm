@@ -25,53 +25,50 @@ pub enum VersionError {
 pub struct ParsedVersion {
     /// Leading numeric components split on `.`.
     pub numbers: Vec<u64>,
-    /// Optional prerelease tag (e.g. `rc1`, `alpha.1`); excludes `+build` metadata.
+    /// Optional prerelease tag (e.g. `rc1`, `alpha.1`); sorts below the plain version.
     pub prerelease: Option<String>,
+    /// Optional patch-level suffix (e.g. `p2`, `a` in `3.5a`, `31` in `7.1.2-31`); sorts above the
+    /// plain version.
+    pub patch: Option<String>,
     /// Original unparsed version string.
     pub raw: String,
 }
 
 impl ParsedVersion {
-    /// Parses a version string such as `20.11.1`, `3.12.0-rc1`, `1.2.3rc1`, or `1.0.0+git2024`.
+    /// Parses a version string such as `20.11.1`, `3.12.0-rc1`, `9.9p2`, or `1.0.0+git2024`.
     pub fn parse(raw: &str) -> Self {
         let trimmed = raw.trim();
         let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
-        // Strip SemVer `+build` metadata first (build metadata is NOT a prerelease).
-        let without_build = trimmed.split_once('+').map_or(trimmed, |(head, _)| head);
-
-        let (core, mut prerelease) = match without_build.split_once('-') {
-            Some((head, tail)) if !tail.is_empty() => (head, Some(tail.to_owned())),
-            _ => (without_build, None),
-        };
+        // `+build` metadata is neither a prerelease nor a patch level.
+        let mut rest = trimmed.split_once('+').map_or(trimmed, |(head, _)| head);
 
         let mut numbers = Vec::new();
-        for part in core.split('.') {
-            if let Ok(num) = part.parse::<u64>() {
-                numbers.push(num);
-            } else {
-                // Handle attached prerelease tags like `3rc1` or `12a1`.
-                let digit_len = part.bytes().take_while(u8::is_ascii_digit).count();
-                if digit_len > 0
-                    && let Some(num_part) = part.get(..digit_len)
-                    && let Ok(num) = num_part.parse::<u64>()
-                {
-                    numbers.push(num);
-                    if prerelease.is_none()
-                        && let Some(rest) = part.get(digit_len..)
-                        && !rest.is_empty()
-                    {
-                        prerelease = Some(rest.to_owned());
-                    }
-                } else if prerelease.is_none() && !part.is_empty() {
-                    prerelease = Some(part.to_owned());
-                }
+        loop {
+            let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let Some((digits, tail)) = rest.split_at_checked(digit_len) else {
                 break;
+            };
+            let Ok(num) = digits.parse::<u64>() else {
+                break;
+            };
+            numbers.push(num);
+            rest = tail;
+            match tail.strip_prefix('.') {
+                Some(next) if next.starts_with(|c: char| c.is_ascii_digit()) => rest = next,
+                _ => break,
             }
         }
+
+        let (prerelease, patch) = match classify_suffix(rest) {
+            SuffixKind::None => (None, None),
+            SuffixKind::Prerelease => (Some(rest.to_owned()), None),
+            SuffixKind::Patch => (None, Some(rest.to_owned())),
+        };
 
         Self {
             numbers,
             prerelease,
+            patch,
             raw: raw.to_owned(),
         }
     }
@@ -80,6 +77,43 @@ impl ParsedVersion {
     pub fn is_prerelease(&self) -> bool {
         self.prerelease.is_some()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuffixKind {
+    None,
+    Prerelease,
+    Patch,
+}
+
+/// Decides whether the text after the numeric components marks a prerelease or a patch level.
+fn classify_suffix(suffix: &str) -> SuffixKind {
+    let tokens: Vec<&str> = tokenize_alnum(suffix).collect();
+    if tokens.is_empty() {
+        return SuffixKind::None;
+    }
+
+    let mut kind = SuffixKind::Patch;
+    for (idx, token) in tokens.iter().enumerate() {
+        if token.starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
+        let numbered = tokens
+            .get(idx + 1)
+            .is_some_and(|next| next.starts_with(|c: char| c.is_ascii_digit()));
+        match token.to_ascii_lowercase().as_str() {
+            "p" | "pl" | "patch" | "post" | "r" | "rev" | "sp" => {}
+            "final" | "ga" | "lts" | "release" | "stable" => {
+                if tokens.len() == 1 {
+                    kind = SuffixKind::None;
+                }
+            }
+            // A bare letter is a patch release (`3.5a`, `1.1.1w`), a numbered one is not (`1.2a1`).
+            letter if letter.len() == 1 && !numbered => {}
+            _ => return SuffixKind::Prerelease,
+        }
+    }
+    kind
 }
 
 impl Ord for ParsedVersion {
@@ -94,18 +128,23 @@ impl Ord for ParsedVersion {
             }
         }
 
-        // Stable releases sort higher than prereleases for the same numeric version.
+        // Prereleases sort below the plain version, patch levels above it.
         let pre_ord = match (self.prerelease.as_deref(), other.prerelease.as_deref()) {
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
-            (Some(a), Some(b)) => cmp_prerelease(a, b),
+            (Some(a), Some(b)) => cmp_natural(a, b),
             (None, None) => Ordering::Equal,
         };
 
-        match pre_ord {
-            Ordering::Equal => self.raw.cmp(&other.raw),
-            ord @ (Ordering::Less | Ordering::Greater) => ord,
-        }
+        pre_ord
+            .then_with(|| match (self.patch.as_deref(), other.patch.as_deref()) {
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some(a), Some(b)) => cmp_natural(a, b),
+                (None, None) => Ordering::Equal,
+            })
+            .then_with(|| cmp_natural(&self.raw, &other.raw))
+            .then_with(|| self.raw.cmp(&other.raw))
     }
 }
 
@@ -115,7 +154,7 @@ impl PartialOrd for ParsedVersion {
     }
 }
 
-fn cmp_prerelease(a: &str, b: &str) -> Ordering {
+fn cmp_natural(a: &str, b: &str) -> Ordering {
     let mut a_tokens = tokenize_alnum(a);
     let mut b_tokens = tokenize_alnum(b);
     loop {
@@ -395,6 +434,42 @@ mod tests {
         );
 
         assert!(PackageSpec::parse("nix: @15").is_err());
+    }
+
+    #[test]
+    fn patch_suffixes_are_newer_than_the_plain_release() {
+        let best = |req: &str, versions: &[&str]| {
+            let candidates: Vec<String> = versions.iter().map(|v| (*v).to_owned()).collect();
+            VersionReq::parse(req)
+                .unwrap()
+                .select_best(&candidates)
+                .map(ToOwned::to_owned)
+        };
+        assert_eq!(
+            best("latest", &["1.9.17", "1.9.17p2", "1.9.17p1"]).as_deref(),
+            Some("1.9.17p2")
+        );
+        assert_eq!(
+            best("3.5", &["3.5", "3.5a", "3.4"]).as_deref(),
+            Some("3.5a")
+        );
+        assert_eq!(
+            best("7.1", &["7.1.0.43", "7.1.2-9", "7.1.2-31"]).as_deref(),
+            Some("7.1.2-31")
+        );
+        assert_eq!(best("9.9", &["9.8p1", "9.9p2"]).as_deref(), Some("9.9p2"));
+        assert_eq!(
+            best("latest", &["3.14.4", "3.15.0rc2", "3.15.0a1"]).as_deref(),
+            Some("3.14.4")
+        );
+        assert_eq!(
+            best("latest", &["1.0", "1.1-unstable-2024-01-01"]).as_deref(),
+            Some("1.0")
+        );
+        assert_eq!(
+            best("21", &["21.0.9+8", "21.0.9+10"]).as_deref(),
+            Some("21.0.9+10")
+        );
     }
 
     proptest! {

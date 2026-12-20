@@ -19,6 +19,50 @@ pub fn is_valid_shell_ident(key: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Names that bash, zsh, or fish treat specially, or that malm uses itself.
+///
+/// Exporting these either fails (aborting the hook's `eval` in zsh), silently rewrites shell state
+/// (zsh ties `path` to `PATH`), or replaces the hook.
+const RESERVED_ENV_NAMES: &[&str] = &[
+    "_",
+    "BASHOPTS",
+    "BASHPID",
+    "BASH_VERSINFO",
+    "EGID",
+    "EUID",
+    "GID",
+    "PPID",
+    "PROMPT_COMMAND",
+    "PWD",
+    "SHELLOPTS",
+    "SHLVL",
+    "UID",
+    "USERNAME",
+    "argv",
+    "cdpath",
+    "fignore",
+    "fpath",
+    "funcstack",
+    "history",
+    "mailpath",
+    "manpath",
+    "module_path",
+    "path",
+    "pipestatus",
+    "psvar",
+    "signals",
+    "status",
+    "watch",
+    "zsh_eval_context",
+    ENV_HASH_VAR,
+    ENV_DIFF_VAR,
+];
+
+/// Returns `true` if `[env]` must not set `key` because a supported shell or malm owns it.
+pub fn is_reserved_env_name(key: &str) -> bool {
+    RESERVED_ENV_NAMES.contains(&key)
+}
+
 /// Supported interactive shells for `malm activate` and `malm hook-env`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shell {
@@ -89,13 +133,7 @@ pub fn render_mutations(
 ) -> String {
     let mut out = String::new();
 
-    for mutation in mutations {
-        match mutation {
-            EnvMutation::Set { key, value } => emit_set(&mut out, shell, key, value),
-            EnvMutation::Unset { key } => emit_unset(&mut out, shell, key),
-        }
-    }
-
+    // State goes first: if a later assignment aborts the `eval`, the revert record already exists.
     match active_hash {
         Some(hash) => emit_set(&mut out, shell, ENV_HASH_VAR, hash),
         None => emit_unset(&mut out, shell, ENV_HASH_VAR),
@@ -104,6 +142,13 @@ pub fn render_mutations(
     match diff_b64 {
         Some(diff) => emit_set(&mut out, shell, ENV_DIFF_VAR, diff),
         None => emit_unset(&mut out, shell, ENV_DIFF_VAR),
+    }
+
+    for mutation in mutations {
+        match mutation {
+            EnvMutation::Set { key, value } => emit_set(&mut out, shell, key, value),
+            EnvMutation::Unset { key } => emit_unset(&mut out, shell, key),
+        }
     }
 
     out

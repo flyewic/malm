@@ -5,7 +5,7 @@
 mod check;
 mod deps;
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
 
@@ -17,7 +17,11 @@ commands:
   deps     enforce unidirectional crate layering";
 
 fn main() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+    // `cargo run` sets this at run time. The compile-time value can point at another checkout when
+    // worktrees share a target directory and Cargo reuses the binary.
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
+    let root = manifest_dir
         .parent()
         .context("xtask must live one level below the workspace root")?;
     std::env::set_current_dir(root)?;

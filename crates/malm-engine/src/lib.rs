@@ -8,13 +8,16 @@ pub mod paths;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
-use std::io::Write as _;
+use std::fs::{self, File, TryLockError};
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use malm_backend::{BackendError, BackendRegistry, RealizeRequest, ResolveContext, SearchResult};
-use malm_core::config::{CONFIG_FILENAME, ConfigError, ConfigFile, ResolvedToolSpec, ToolSpec};
+use malm_core::config::{
+    CONFIG_FILENAME, ConfigError, ConfigFile, LOCKFILE_FILENAME, ResolvedToolSpec, ToolSpec,
+};
+use malm_core::edit;
 use malm_core::env::{
     ENV_DIFF_VAR, ENV_HASH_VAR, EnvPatch, EnvState, EnvStateError, compute_transition,
 };
@@ -27,15 +30,22 @@ use thiserror::Error;
 use tracing::{debug, warn};
 
 use crate::cache::{CACHE_SCHEMA_VERSION, CachedEnv, EnvCache, GcReport};
-use crate::discovery::{DiscoveredEnv, discover, discover_global, discover_raw};
+use crate::discovery::{
+    DiscoveredEnv, DiscoveredLayer, RawDiscovered, RawLayer, discover_global, discover_raw,
+    find_nearest_config,
+};
 use crate::paths::MalmPaths;
 
 /// Prefix stored in `__MALM_HASH` when `auto_build = false` hits an uncached env,
 /// so the `run 'malm install'` notice is emitted once per directory/config change.
 pub const MISS_HASH_PREFIX: &str = "miss:";
 
-/// Prefix stored in `__MALM_HASH` when a `malm.toml` exists but is empty (e.g. fresh `malm init`),
-/// so `hook-env` stays on the zero-parse fast path.
+/// Prefix stored in `__MALM_HASH` when activation failed, so a broken config or build is reported
+/// once instead of being retried at every prompt.
+pub const FAILED_HASH_PREFIX: &str = "failed:";
+
+/// Prefix stored in `__MALM_HASH` when every `malm.toml` is empty (e.g. fresh `malm init`), so
+/// `hook-env` doesn't parse them again at every prompt.
 pub const EMPTY_HASH_PREFIX: &str = "empty:";
 
 /// Errors returned by [`Engine`] operations.
@@ -47,6 +57,24 @@ pub enum EngineError {
     /// Lockfile parsing or serialization failed.
     #[error(transparent)]
     Lockfile(#[from] LockfileError),
+    /// A specific config file failed to parse or validate.
+    #[error("`{}`: {source}", path.display())]
+    ConfigIn {
+        /// Path to the invalid config.
+        path: PathBuf,
+        /// Underlying config error.
+        #[source]
+        source: ConfigError,
+    },
+    /// A specific lockfile failed to parse or validate.
+    #[error("`{}`: {source}", path.display())]
+    LockfileIn {
+        /// Path to the invalid lockfile.
+        path: PathBuf,
+        /// Underlying lockfile error.
+        #[source]
+        source: LockfileError,
+    },
     /// Backend resolution or realization failed.
     #[error(transparent)]
     Backend(#[from] BackendError),
@@ -62,6 +90,14 @@ pub enum EngineError {
     /// Requested package name in `malm update` is not declared in config.
     #[error("package `{0}` is not declared in `malm.toml`")]
     UnknownPackage(String),
+    /// Requested package is inherited, so its pin lives in another lockfile.
+    #[error("package `{name}` is declared in `{}`, run `malm update` there", path.display())]
+    InheritedPackage {
+        /// Requested package name.
+        name: String,
+        /// Config that declares it.
+        path: PathBuf,
+    },
     /// Config or lockfile contained invalid UTF-8.
     #[error("file `{}` is not valid UTF-8: {source}", path.display())]
     InvalidUtf8 {
@@ -86,11 +122,11 @@ pub enum EngineError {
 }
 
 /// Output of [`Engine::hook_env`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct HookOutput {
     /// Shell code to `eval` / `source` on stdout (empty when nothing changed).
     pub script: String,
-    /// Optional one-line status message for stderr (e.g. when `auto_build = false` on cache miss).
+    /// Optional status message for stderr, only set when something new needs reporting.
     pub notice: Option<String>,
 }
 
@@ -105,12 +141,21 @@ pub struct InstallSummary {
     pub lockfile_updated: bool,
 }
 
+/// Result of [`Engine::remove_packages`].
+#[derive(Debug)]
+pub struct RemoveSummary {
+    /// Names that were declared and have been removed.
+    pub removed: Vec<String>,
+    /// Why the remaining environment couldn't be rebuilt, if it couldn't.
+    pub rebuild_error: Option<EngineError>,
+}
+
 /// Diagnostic snapshot returned by [`Engine::doctor`].
 #[derive(Debug, Clone)]
 pub struct DoctorReport {
     /// Discovered config file paths (in precedence order).
     pub config_files: Vec<PathBuf>,
-    /// Optional config/lockfile parse error if discovery failed.
+    /// Why the configs or lockfiles could not be loaded, if they couldn't.
     pub config_error: Option<String>,
     /// Current deterministic environment key (if any non-empty config was found).
     pub env_key: Option<String>,
@@ -195,132 +240,153 @@ impl Engine {
         })
     }
 
-    /// Hot-path directory hook invoked by the shell on `cd` / prompt.
+    /// Hot-path hook invoked by the shell at every prompt.
     ///
-    /// Hashes raw config/lockfile bytes first so steady-state no-ops and cache hits skip all
-    /// TOML parsing and backend initialization.
+    /// Config and build problems never fail the hook. They revert the previous environment
+    /// and are reported once through [`HookOutput::notice`]. `progress` is called before a build
+    /// starts, since that can block the prompt for a while.
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError`] if config discovery or auto-build fails.
+    /// Returns [`EngineError::EnvState`] if the revert record cannot be encoded.
     pub fn hook_env(
         &self,
         cwd: &Path,
         shell: Shell,
         current_env: &BTreeMap<String, String>,
+        progress: &dyn Fn(&str),
     ) -> Result<HookOutput, EngineError> {
-        let raw = discover_raw(&self.paths, cwd)?;
-        let active_hash = current_env.get(ENV_HASH_VAR).map(String::as_str);
+        let session = HookSession {
+            shell,
+            current_env,
+            active: current_env.get(ENV_HASH_VAR).map(String::as_str),
+        };
 
-        // No config files in global or ancestor dirs: revert any active malm env.
+        let raw = match discover_raw(&self.paths, cwd) {
+            Ok(raw) => raw,
+            Err(err) => {
+                let marker = format!("{FAILED_HASH_PREFIX}discovery");
+                return Ok(session.deactivate(&marker, failure_notice(&err)));
+            }
+        };
         if raw.layers.is_empty() {
-            return Ok(revert_to_clean(shell, current_env, active_hash, None));
+            return Ok(session.idle(None));
         }
 
-        // Ultra-fast no-op: active hash already matches raw config/lock bytes (or empty sentinel).
-        let empty_marker = format!("{EMPTY_HASH_PREFIX}{}", raw.env_key);
-        if active_hash == Some(raw.env_key.as_str()) || active_hash == Some(empty_marker.as_str()) {
-            return Ok(HookOutput {
-                script: String::new(),
-                notice: None,
-            });
+        let marker = raw.env_key.clone();
+        if let Some(env) = self.cache.read_valid(&marker) {
+            if session.active == Some(marker.as_str()) && session.is_still_applied() {
+                return Ok(HookOutput::default());
+            }
+            debug!(env_key = %marker, "hook-env cache hit");
+            return session.activate(&env.patch, &marker);
         }
 
-        // Fast cache hit: skip TOML parsing and backend init completely.
-        if let Some(cached) = self.cache.read_valid(&raw.env_key) {
-            debug!(env_key = %raw.env_key, "hook-env cache hit");
-            let prev_state = decode_prev_state(current_env);
-            return build_apply_output(
-                shell,
-                current_env,
-                prev_state.as_ref(),
-                &cached.patch,
-                &cached.env_key,
-            );
+        // Already handled for exactly these files: stay quiet until they or the cache change.
+        let [miss_marker, failed_marker, empty_marker] =
+            [MISS_HASH_PREFIX, FAILED_HASH_PREFIX, EMPTY_HASH_PREFIX]
+                .map(|prefix| format!("{prefix}{marker}"));
+        if session.active.is_some_and(|active| {
+            [&miss_marker, &failed_marker, &empty_marker].contains(&&active.to_owned())
+        }) {
+            return Ok(HookOutput::default());
         }
 
-        // Check if we already notified about this exact unbuilt env (avoids prompt spam).
-        let miss_marker = format!("{MISS_HASH_PREFIX}{}", raw.env_key);
-        if active_hash == Some(miss_marker.as_str()) {
-            return Ok(HookOutput {
-                script: String::new(),
-                notice: None,
-            });
-        }
-
-        // Cache miss: parse config to check emptiness and `auto_build`.
-        let discovered = raw.parse()?;
+        let discovered = match raw.parse() {
+            Ok(discovered) => discovered,
+            Err(err) => return Ok(session.deactivate(&failed_marker, failure_notice(&err))),
+        };
         if discovered.resolved.is_empty() {
-            return Ok(revert_to_clean(
-                shell,
-                current_env,
-                active_hash,
-                Some(&empty_marker),
-            ));
+            return Ok(session.idle(Some(&empty_marker)));
+        }
+        if !discovered.resolved.auto_build {
+            let notice = "malm: env not built, run 'malm install'".to_owned();
+            return Ok(session.deactivate(&miss_marker, notice));
         }
 
-        let prev_state = decode_prev_state(current_env);
-
-        if discovered.resolved.auto_build {
-            let (cached, _) = self.sync_and_realize(discovered, SyncMode::LockMissing, &[])?;
-            return build_apply_output(
-                shell,
-                current_env,
-                prev_state.as_ref(),
-                &cached.patch,
-                &cached.env_key,
-            );
-        }
-
-        // `auto_build = false`: revert any previous env, record `miss:<key>` so we only warn once.
-        let (mutations, _) = compute_transition(current_env, prev_state.as_ref(), None);
-        let script = render_mutations(shell, &mutations, Some(&miss_marker), None);
-        Ok(HookOutput {
-            script,
-            notice: Some("malm: env not built, run 'malm install'".to_owned()),
-        })
-    }
-
-    /// Resolves unlocked packages, updates `malm.lock`, realizes all backends, and populates the cache.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EngineError`] if no config is found or resolution/realization fails.
-    pub fn install(&self, cwd: &Path) -> Result<InstallSummary, EngineError> {
-        let discovered = discover(&self.paths, cwd)?;
-        if discovered.layers.is_empty() {
-            return Err(EngineError::NoConfigFound(cwd.to_path_buf()));
-        }
-        let (_cached, summary) = self.sync_and_realize(discovered, SyncMode::LockMissing, &[])?;
-        Ok(summary)
-    }
-
-    /// Re-resolves `packages` (or all packages when empty) against backend indexes and rebuilds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EngineError`] if no config is found, a requested package is unknown, or realization fails.
-    pub fn update(&self, cwd: &Path, packages: &[String]) -> Result<InstallSummary, EngineError> {
-        let discovered = discover(&self.paths, cwd)?;
-        if discovered.layers.is_empty() {
-            return Err(EngineError::NoConfigFound(cwd.to_path_buf()));
-        }
-        for name in packages {
-            if !discovered.resolved.tools.contains_key(name)
-                && !discovered.resolved.libraries.contains_key(name)
-            {
-                return Err(EngineError::UnknownPackage(name.clone()));
+        progress("malm: building environment...");
+        match self.auto_build(cwd) {
+            Ok(env) => session.activate(&env.patch, &env.env_key),
+            Err(err) => {
+                let notice = format!(
+                    "{}\nmalm: run 'malm install' to retry",
+                    failure_notice(&err)
+                );
+                Ok(session.deactivate(&failed_marker, notice))
             }
         }
-        let (_, summary) = self.sync_and_realize(discovered, SyncMode::ForceUpdate, packages)?;
-        Ok(summary)
     }
 
-    /// Resolves `specs` first, then updates `target_config`, `malm.lock`, and the env cache.
+    fn auto_build(&self, cwd: &Path) -> Result<CachedEnv, EngineError> {
+        let target = self.nearest_config(cwd)?;
+        let _lock = self.lock_config(&target)?;
+        // Another shell may have finished the same build while this one waited for the lock.
+        let raw = discover_raw(&self.paths, cwd)?;
+        if let Some(cached) = self.cache.read_valid(&raw.env_key) {
+            return Ok(cached);
+        }
+        let (cached, _) =
+            self.commit(raw.parse()?, SyncMode::LockMissing, &[], ConfigWrite::Keep)?;
+        Ok(cached)
+    }
+
+    /// Resolves unlocked packages, realizes all backends, and updates `malm.lock` and the cache.
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError`] if resolution, writing, or realization fails.
+    /// Returns [`EngineError`] if no config is found, or resolution/realization fails. Files are only written once the environment has been built.
+    pub fn install(&self, cwd: &Path) -> Result<InstallSummary, EngineError> {
+        let target = self.nearest_config(cwd)?;
+        let _lock = self.lock_config(&target)?;
+        let raw = discover_raw(&self.paths, cwd)?;
+        let (_, summary) =
+            self.commit(raw.parse()?, SyncMode::LockMissing, &[], ConfigWrite::Keep)?;
+        Ok(summary)
+    }
+
+    /// Re-resolves `packages` (or everything the nearest config declares) and rebuilds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if no config is found, a requested package is unknown or inherited
+    /// from another config, or realization fails.
+    pub fn update(&self, cwd: &Path, packages: &[String]) -> Result<InstallSummary, EngineError> {
+        let target = self.nearest_config(cwd)?;
+        let _lock = self.lock_config(&target)?;
+        let discovered = discover_raw(&self.paths, cwd)?.parse()?;
+        for name in packages {
+            let owner = discovered.layers.iter().rfind(|layer| {
+                layer.declares(PackageKind::Tool, name)
+                    || layer.declares(PackageKind::Library, name)
+            });
+            match owner {
+                None => return Err(EngineError::UnknownPackage(name.clone())),
+                Some(layer) if layer.config_path != target => {
+                    return Err(EngineError::InheritedPackage {
+                        name: name.clone(),
+                        path: layer.config_path.clone(),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        let (_, summary) = self.commit(
+            discovered,
+            SyncMode::ForceUpdate,
+            packages,
+            ConfigWrite::Keep,
+        )?;
+        Ok(summary)
+    }
+
+    /// Adds or updates `specs` in `target_config` and builds the resulting environment.
+    ///
+    /// Comments and formatting in the config are kept. Changing the global config also rebuilds the
+    /// project at `cwd`, if that was built before, so it stays active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if resolution or realization fails. In that case neither the config nor the lockfile has been touched.
     pub fn use_packages(
         &self,
         target_config: &Path,
@@ -330,89 +396,48 @@ impl Engine {
         kind: PackageKind,
         backend_override: Option<&str>,
     ) -> Result<InstallSummary, EngineError> {
-        let mut cfg = if target_config.is_file() {
-            let raw = fs::read_to_string(target_config).map_err(|source| EngineError::IoPath {
-                path: target_config.to_path_buf(),
-                source,
-            })?;
-            ConfigFile::from_toml_str(&raw)?
-        } else {
-            ConfigFile::default()
-        };
-
-        // Determine effective default backend across parent layers before pre-validating specs.
-        let effective_default = cfg.settings.default_backend.clone().unwrap_or_else(|| {
-            if target == ConfigTarget::Project {
-                let dir = config_parent_dir(target_config, cwd);
-                discover(&self.paths, &dir).map_or_else(
-                    |_| self.default_backend_name(),
-                    |d| d.resolved.default_backend,
-                )
-            } else {
-                self.default_backend_name()
-            }
-        });
-
-        let pre_ctx = ResolveContext::default();
-        for spec in specs {
-            let backend_name = spec
-                .backend
-                .as_deref()
-                .or(backend_override)
-                .unwrap_or(&effective_default);
-            let backend = self.registry().get(backend_name)?;
-            drop(backend.resolve(&spec.name, kind, &spec.version, &pre_ctx)?);
+        let inheriting = self.built_project(cwd, target);
+        let guard = self.lock_config(target_config)?;
+        let mut raw = self.discover_target(target_config, target)?;
+        if raw
+            .layers
+            .last()
+            .is_none_or(|layer| layer.config_path != target_config)
+        {
+            raw.layers.push(self.new_layer(target_config, target));
         }
 
-        for spec in specs {
-            let backend = spec
-                .backend
-                .as_deref()
-                .or(backend_override)
-                .map(ToOwned::to_owned);
-            let entry = match backend {
-                Some(b) => ToolSpec::detailed(spec.version.to_string(), Some(b)),
-                None => ToolSpec::Simple(spec.version.to_string()),
-            };
-            match kind {
-                PackageKind::Tool => {
-                    cfg.tools.insert(spec.name.clone(), entry);
-                }
-                PackageKind::Library => {
-                    cfg.libraries.insert(spec.name.clone(), entry);
-                }
-            }
-        }
+        let entries: Vec<(String, ToolSpec)> = specs
+            .iter()
+            .map(|spec| {
+                let version = spec.version.to_string();
+                let entry = match spec.backend.as_deref().or(backend_override) {
+                    Some(backend) => ToolSpec::detailed(version, Some(backend.to_owned())),
+                    None => ToolSpec::Simple(version),
+                };
+                (spec.name.clone(), entry)
+            })
+            .collect();
+        let edited = edit_last_layer(raw, |text| edit::set_packages(text, kind, &entries))?;
 
-        write_atomic(target_config, cfg.to_toml_string()?.as_bytes())?;
-
-        let summary = match target {
-            ConfigTarget::Global => {
-                let global_env = discover_global(&self.paths)?;
-                let (_, summary) = self.sync_and_realize(global_env, SyncMode::LockMissing, &[])?;
-                // Also refresh the active cwd env cache if we're currently inside a project dir.
-                if let Ok(cwd_env) = discover(&self.paths, cwd)
-                    && cwd_env.layers.iter().any(|l| !l.is_global)
-                {
-                    drop(self.sync_and_realize(cwd_env, SyncMode::LockMissing, &[]));
-                }
-                summary
-            }
-            ConfigTarget::Project => {
-                let discover_dir = config_parent_dir(target_config, cwd);
-                let discovered = discover(&self.paths, &discover_dir)?;
-                let (_, summary) = self.sync_and_realize(discovered, SyncMode::LockMissing, &[])?;
-                summary
-            }
-        };
+        let (_, summary) = self.commit(
+            edited.parse()?,
+            SyncMode::LockMissing,
+            &[],
+            ConfigWrite::Replace,
+        )?;
+        drop(guard);
+        self.rebuild_project(inheriting);
         Ok(summary)
     }
 
-    /// Removes `names` from `target_config`, updates `malm.lock`, and refreshes the env cache.
+    /// Removes `names` from `target_config` and `malm.lock`, then rebuilds what remains.
+    ///
+    /// The removal sticks even if rebuilding fails, so a broken package can always be removed.
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError`] if reading, writing, or re-caching fails.
+    /// Returns [`EngineError`] if the config is missing, or files cannot be written.
     pub fn remove_packages(
         &self,
         target_config: &Path,
@@ -420,7 +445,7 @@ impl Engine {
         target: ConfigTarget,
         names: &[String],
         kind_filter: Option<PackageKind>,
-    ) -> Result<Vec<String>, EngineError> {
+    ) -> Result<RemoveSummary, EngineError> {
         if !target_config.is_file() {
             return Err(match target {
                 ConfigTarget::Global => {
@@ -429,52 +454,62 @@ impl Engine {
                 ConfigTarget::Project => EngineError::NoConfigFound(cwd.to_path_buf()),
             });
         }
-        let raw = fs::read_to_string(target_config).map_err(|source| EngineError::IoPath {
-            path: target_config.to_path_buf(),
-            source,
-        })?;
-        let mut cfg = ConfigFile::from_toml_str(&raw)?;
+        let inheriting = self.built_project(cwd, target);
+        let guard = self.lock_config(target_config)?;
+        let raw = self.discover_target(target_config, target)?;
+
         let mut removed = Vec::new();
-
-        for name in names {
-            let mut hit = false;
-            if matches!(kind_filter, None | Some(PackageKind::Tool))
-                && cfg.tools.remove(name).is_some()
-            {
-                hit = true;
-            }
-            if matches!(kind_filter, None | Some(PackageKind::Library))
-                && cfg.libraries.remove(name).is_some()
-            {
-                hit = true;
-            }
-            if hit {
-                removed.push(name.clone());
-            }
+        let edited = edit_last_layer(raw, |text| {
+            let (text, hits) = edit::remove_packages(text, names, kind_filter)?;
+            removed = hits;
+            Ok(text)
+        })?;
+        if removed.is_empty() {
+            return Ok(RemoveSummary {
+                removed,
+                rebuild_error: None,
+            });
         }
 
-        if !removed.is_empty() {
-            write_atomic(target_config, cfg.to_toml_string()?.as_bytes())?;
-
-            match target {
-                ConfigTarget::Global => {
-                    let global_env = discover_global(&self.paths)?;
-                    drop(self.sync_and_realize(global_env, SyncMode::LockMissing, &[])?);
-                    if let Ok(cwd_env) = discover(&self.paths, cwd)
-                        && cwd_env.layers.iter().any(|l| !l.is_global)
-                    {
-                        drop(self.sync_and_realize(cwd_env, SyncMode::LockMissing, &[]));
+        let discovered = edited.parse()?;
+        let mut fallback = discovered.layers.last().cloned();
+        let rebuild_error =
+            match self.commit(discovered, SyncMode::LockMissing, &[], ConfigWrite::Replace) {
+                Ok(_) => None,
+                Err(err) => {
+                    if let Some(ref mut layer) = fallback {
+                        let mut lock = layer.lockfile.take().unwrap_or_default();
+                        lock.packages
+                            .retain(|_, pkg| layer.declares(pkg.kind, &pkg.name));
+                        set_layer_lock(layer, lock)?;
+                        write_layer(layer, ConfigWrite::Replace)?;
                     }
+                    Some(err)
                 }
-                ConfigTarget::Project => {
-                    let discover_dir = config_parent_dir(target_config, cwd);
-                    let discovered = discover(&self.paths, &discover_dir)?;
-                    drop(self.sync_and_realize(discovered, SyncMode::LockMissing, &[])?);
-                }
-            }
-        }
+            };
+        drop(guard);
+        self.rebuild_project(inheriting);
+        Ok(RemoveSummary {
+            removed,
+            rebuild_error,
+        })
+    }
 
-        Ok(removed)
+    /// Returns `cwd` if it is in a project whose env is built and about to change with the global one.
+    fn built_project<'a>(&self, cwd: &'a Path, target: ConfigTarget) -> Option<&'a Path> {
+        let raw = discover_raw(&self.paths, cwd).ok()?;
+        (target == ConfigTarget::Global
+            && raw.layers.last().is_some_and(|layer| !layer.is_global)
+            && self.cache.read_valid(&raw.env_key).is_some())
+        .then_some(cwd)
+    }
+
+    fn rebuild_project(&self, project: Option<&Path>) {
+        if let Some(cwd) = project
+            && let Err(err) = self.install(cwd)
+        {
+            warn!(error = %err, "could not rebuild the current project, run `malm install`");
+        }
     }
 
     /// Resolves and realizes an ad-hoc ephemeral environment for `malm shell` / `malm x`.
@@ -492,6 +527,7 @@ impl Engine {
     ) -> Result<EnvPatch, EngineError> {
         let default_backend = self.default_backend_name();
         let ctx = ResolveContext::default();
+        let _gc_lock = self.lock_gc_shared()?;
         let mut locked = Vec::with_capacity(specs.len());
 
         for spec in specs {
@@ -506,10 +542,12 @@ impl Engine {
         }
 
         let key_payload = serde_json::to_vec(&locked)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
         let env_key = compute_env_key(&[("ephemeral", &key_payload)]);
 
         if let Some(cached) = self.cache.read_valid(&env_key) {
+            // Rewriting the entry refreshes the timestamp that `malm cache gc` goes by.
+            self.cache.write(&cached)?;
             return Ok(cached.patch);
         }
 
@@ -517,6 +555,7 @@ impl Engine {
         let cached = CachedEnv {
             version: CACHE_SCHEMA_VERSION,
             env_key,
+            config_path: None,
             patch: patch.clone(),
             gc_roots,
         };
@@ -607,13 +646,31 @@ impl Engine {
         }
     }
 
-    /// Prunes stale cache entries and orphaned GC roots.
+    /// Prunes superseded cache entries and orphaned GC roots, waiting for running builds first.
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError::Io`] if cache cleanup fails.
+    /// Returns [`EngineError`] if cache cleanup fails.
     pub fn cache_gc(&self) -> Result<GcReport, EngineError> {
-        Ok(self.cache.gc()?)
+        let lock = self.open_lock("gc")?;
+        ignore_unsupported(lock.lock())?;
+        Ok(self.cache.gc(&|config_path, env_key| {
+            self.current_key(config_path)
+                .is_some_and(|key| key == env_key)
+        })?)
+    }
+
+    /// Returns the env key `config_path` asks for right now, or `None` if the config is gone.
+    fn current_key(&self, config_path: &Path) -> Option<String> {
+        if !config_path.is_file() {
+            return None;
+        }
+        if config_path == self.paths.global_config_file() {
+            return discover_global(&self.paths).ok().map(|raw| raw.env_key);
+        }
+        discover_raw(&self.paths, config_path.parent()?)
+            .ok()
+            .map(|raw| raw.env_key)
     }
 
     fn default_backend_name(&self) -> String {
@@ -627,95 +684,148 @@ impl Engine {
         malm_core::config::DEFAULT_BACKEND.to_owned()
     }
 
-    fn sync_and_realize(
+    fn discover_target(
+        &self,
+        target_config: &Path,
+        target: ConfigTarget,
+    ) -> Result<RawDiscovered, EngineError> {
+        match target {
+            ConfigTarget::Global => discover_global(&self.paths),
+            ConfigTarget::Project => discover_raw(&self.paths, &config_parent_dir(target_config)),
+        }
+    }
+
+    fn new_layer(&self, target_config: &Path, target: ConfigTarget) -> RawLayer {
+        let (lock_path, is_global) = match target {
+            ConfigTarget::Global => (self.paths.global_lock_file(), true),
+            ConfigTarget::Project => (target_config.with_file_name(LOCKFILE_FILENAME), false),
+        };
+        RawLayer {
+            config_path: target_config.to_path_buf(),
+            config_bytes: Vec::new(),
+            lock_path,
+            lock_bytes: None,
+            is_global,
+        }
+    }
+
+    /// Returns the nearest project config, or the global one outside any project.
+    fn nearest_config(&self, cwd: &Path) -> Result<PathBuf, EngineError> {
+        find_nearest_config(cwd)
+            .or_else(|| Some(self.paths.global_config_file()).filter(|path| path.is_file()))
+            .ok_or_else(|| EngineError::NoConfigFound(cwd.to_path_buf()))
+    }
+
+    fn open_lock(&self, name: &str) -> Result<File, EngineError> {
+        let dir = self.paths.locks_dir();
+        let path = dir.join(format!("{name}.lock"));
+        fs::create_dir_all(&dir)
+            .and_then(|()| {
+                File::options()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&path)
+            })
+            .map_err(|source| EngineError::IoPath { path, source })
+    }
+
+    /// Keeps `malm cache gc` from deleting GC roots of a build that hasn't been cached yet.
+    fn lock_gc_shared(&self) -> Result<File, EngineError> {
+        let lock = self.open_lock("gc")?;
+        ignore_unsupported(lock.lock_shared())?;
+        Ok(lock)
+    }
+
+    /// Serializes processes that read, build, and rewrite the same config and lockfile.
+    fn lock_config(&self, config_path: &Path) -> Result<(File, File), EngineError> {
+        let id = blake3::hash(config_path.as_os_str().as_encoded_bytes()).to_hex();
+        let lock = self.open_lock(id.as_str())?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                warn!("waiting for another malm process in this project");
+                ignore_unsupported(lock.lock())?;
+            }
+            Err(TryLockError::Error(err)) => ignore_unsupported(Err(err))?,
+        }
+        Ok((lock, self.lock_gc_shared()?))
+    }
+
+    /// Resolves, builds, and caches `discovered`, then writes the files that changed.
+    ///
+    /// Nothing in the project changes unless the build succeeds.
+    fn commit(
         &self,
         mut discovered: DiscoveredEnv,
         mode: SyncMode,
         update_filter: &[String],
+        config_write: ConfigWrite,
     ) -> Result<(CachedEnv, InstallSummary), EngineError> {
-        // Merge only NON-STALE lockfile entries from each layer (lowest to highest precedence),
-        // so a stale child lockfile entry can never poison an inherited parent package.
+        // Each layer pins only what it declares itself, and the closest one wins.
         let mut merged_lock = Lockfile::default();
         for layer in &discovered.layers {
-            if let Some(ref lock) = layer.lockfile {
-                for (k, pkg) in &lock.packages {
-                    let declared_in_layer = match pkg.kind {
-                        PackageKind::Tool => layer.config.tools.contains_key(&pkg.name),
-                        PackageKind::Library => layer.config.libraries.contains_key(&pkg.name),
-                    };
-                    if declared_in_layer {
-                        merged_lock.packages.insert(k.clone(), pkg.clone());
-                    }
+            let Some(ref lock) = layer.lockfile else {
+                continue;
+            };
+            for pkg in lock.packages.values() {
+                if layer.declares(pkg.kind, &pkg.name) {
+                    merged_lock.insert(pkg.clone());
                 }
             }
         }
 
-        let mut lockfile_updated = false;
+        let primary = discovered.layers.last().cloned();
+        let should_refresh = |kind: PackageKind, name: &str| {
+            mode == SyncMode::ForceUpdate
+                && primary.as_ref().is_some_and(|p| p.declares(kind, name))
+                && (update_filter.is_empty() || update_filter.iter().any(|n| n == name))
+        };
+
         let mut active_packages = Vec::new();
-
-        resolve_section(
-            self.registry(),
-            &discovered.resolved.tools,
-            PackageKind::Tool,
-            &mut merged_lock,
-            mode,
-            update_filter,
-            &mut lockfile_updated,
-            &mut active_packages,
-        )?;
-
-        resolve_section(
-            self.registry(),
-            &discovered.resolved.libraries,
-            PackageKind::Library,
-            &mut merged_lock,
-            mode,
-            update_filter,
-            &mut lockfile_updated,
-            &mut active_packages,
-        )?;
-
-        // Sync every layer's lockfile for packages whose winning declaration lives in that layer.
-        let mut owner_index: BTreeMap<(PackageKind, String), usize> = BTreeMap::new();
-        for (idx, layer) in discovered.layers.iter().enumerate() {
-            for name in layer.config.tools.keys() {
-                owner_index.insert((PackageKind::Tool, name.clone()), idx);
-            }
-            for name in layer.config.libraries.keys() {
-                owner_index.insert((PackageKind::Library, name.clone()), idx);
-            }
+        for (kind, specs) in [
+            (PackageKind::Tool, &discovered.resolved.tools),
+            (PackageKind::Library, &discovered.resolved.libraries),
+        ] {
+            active_packages.extend(resolve_section(
+                self.registry(),
+                specs,
+                kind,
+                &mut merged_lock,
+                &|name| should_refresh(kind, name),
+            )?);
         }
 
-        let mut any_lock_changed = false;
+        // Every package is pinned next to the closest config that declares it. A pin that a closer
+        // config overrides stays, since the directories above still use it.
+        let owners: Vec<Option<usize>> = active_packages
+            .iter()
+            .map(|pkg| {
+                discovered
+                    .layers
+                    .iter()
+                    .rposition(|layer| layer.declares(pkg.kind, &pkg.name))
+            })
+            .collect();
+        let mut lockfile_updated = false;
         for (idx, layer) in discovered.layers.iter_mut().enumerate() {
+            let existing = layer.lockfile.clone().unwrap_or_default();
             let mut desired = Lockfile::default();
-            for pkg in &active_packages {
-                if owner_index.get(&(pkg.kind, pkg.name.clone())) == Some(&idx) {
+            for (pkg, owner) in active_packages.iter().zip(&owners) {
+                if *owner == Some(idx) {
                     desired.insert(pkg.clone());
+                } else if layer.declares(pkg.kind, &pkg.name)
+                    && let Some(shadowed) = existing.get(pkg.kind, &pkg.name)
+                {
+                    desired.insert(shadowed.clone());
                 }
             }
-
-            if desired.packages.is_empty() {
-                if layer.lock_path.is_file() {
-                    fs::remove_file(&layer.lock_path).map_err(|source| EngineError::IoPath {
-                        path: layer.lock_path.clone(),
-                        source,
-                    })?;
-                    layer.lock_bytes = None;
-                    layer.lockfile = None;
-                    any_lock_changed = true;
-                }
-            } else if layer.lockfile.as_ref() != Some(&desired) {
-                let serialized = desired.to_toml_string()?;
-                write_atomic(&layer.lock_path, serialized.as_bytes())?;
-                layer.lock_bytes = Some(serialized.into_bytes());
-                layer.lockfile = Some(desired);
-                any_lock_changed = true;
+            if existing != desired {
+                set_layer_lock(layer, desired)?;
+                lockfile_updated = true;
             }
         }
-
-        if any_lock_changed {
-            lockfile_updated = true;
+        if lockfile_updated {
             discovered.recompute_key();
         }
 
@@ -725,14 +835,22 @@ impl Engine {
             &discovered.resolved.env,
         )?;
 
+        let closest = discovered.layers.last();
         let cached = CachedEnv {
             version: CACHE_SCHEMA_VERSION,
             env_key: discovered.env_key.clone(),
+            config_path: closest.map(|layer| layer.config_path.clone()),
             patch,
             gc_roots,
         };
         if !discovered.resolved.is_empty() {
             self.cache.write(&cached)?;
+        }
+        if let Some((own, inherited)) = discovered.layers.split_last() {
+            write_layer(own, config_write)?;
+            for layer in inherited {
+                write_layer(layer, ConfigWrite::Keep)?;
+            }
         }
 
         let summary = InstallSummary {
@@ -786,67 +904,173 @@ enum SyncMode {
     ForceUpdate,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper bundling lock sync state"
-)]
+/// Whether [`Engine::commit`] also rewrites the config file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigWrite {
+    Keep,
+    Replace,
+}
+
 fn resolve_section(
     registry: &BackendRegistry,
     specs: &BTreeMap<String, ResolvedToolSpec>,
     kind: PackageKind,
     merged_lock: &mut Lockfile,
-    mode: SyncMode,
-    update_filter: &[String],
-    lockfile_updated: &mut bool,
-    active_packages: &mut Vec<LockedPackage>,
-) -> Result<(), EngineError> {
+    should_refresh: &dyn Fn(&str) -> bool,
+) -> Result<Vec<LockedPackage>, EngineError> {
+    let mut packages = Vec::with_capacity(specs.len());
     for (name, spec) in specs {
-        let should_refresh = mode == SyncMode::ForceUpdate
-            && (update_filter.is_empty() || update_filter.iter().any(|n| n == name));
-
-        let existing = merged_lock.get(kind, name).cloned();
-        let reusable = existing.filter(|locked| {
-            !should_refresh
-                && locked.backend == spec.backend
-                && locked.requested == spec.version.to_string()
-        });
+        let refresh = should_refresh(name);
+        let reusable = merged_lock
+            .get(kind, name)
+            .filter(|locked| {
+                !refresh
+                    && locked.backend == spec.backend
+                    && locked.requested == spec.version.to_string()
+            })
+            .cloned();
 
         let locked = if let Some(pkg) = reusable {
             pkg
         } else {
-            let backend = registry.get(&spec.backend)?;
             let ctx = ResolveContext {
                 existing_lock: Some(merged_lock),
+                refresh,
             };
-            let resolved = backend.resolve(name, kind, &spec.version, &ctx)?;
+            let resolved = registry
+                .get(&spec.backend)?
+                .resolve(name, kind, &spec.version, &ctx)?;
             merged_lock.insert(resolved.clone());
-            *lockfile_updated = true;
             resolved
         };
+        packages.push(locked);
+    }
+    Ok(packages)
+}
 
-        active_packages.push(locked);
+/// Writes a layer's lockfile (and config, if edited).
+fn write_layer(layer: &DiscoveredLayer, config_write: ConfigWrite) -> Result<(), EngineError> {
+    if config_write == ConfigWrite::Replace {
+        write_file(&layer.config_path, &layer.config_bytes)?;
+    }
+    match layer.lock_bytes {
+        Some(ref bytes) => {
+            if fs::read(&layer.lock_path).ok().as_ref() != Some(bytes) {
+                write_file(&layer.lock_path, bytes)?;
+            }
+        }
+        None => match fs::remove_file(&layer.lock_path) {
+            Err(source) if source.kind() != ErrorKind::NotFound => {
+                return Err(EngineError::IoPath {
+                    path: layer.lock_path.clone(),
+                    source,
+                });
+            }
+            Ok(()) | Err(_) => {}
+        },
     }
     Ok(())
 }
 
-fn revert_to_clean(
-    shell: Shell,
-    current_env: &BTreeMap<String, String>,
-    active_hash: Option<&str>,
-    next_hash: Option<&str>,
-) -> HookOutput {
-    if active_hash == next_hash && !current_env.contains_key(ENV_DIFF_VAR) {
-        return HookOutput {
-            script: String::new(),
-            notice: None,
-        };
+/// Replaces a layer's lockfile in memory. An empty lockfile means no file at all.
+fn set_layer_lock(layer: &mut DiscoveredLayer, lock: Lockfile) -> Result<(), EngineError> {
+    if lock.packages.is_empty() {
+        layer.lock_bytes = None;
+        layer.lockfile = None;
+    } else {
+        layer.lock_bytes = Some(lock.to_toml_string()?.into_bytes());
+        layer.lockfile = Some(lock);
     }
-    let prev_state = decode_prev_state(current_env);
-    let (mutations, _) = compute_transition(current_env, prev_state.as_ref(), None);
-    let script = render_mutations(shell, &mutations, next_hash, None);
-    HookOutput {
-        script,
-        notice: None,
+    Ok(())
+}
+
+/// Applies `edit` to the text of the closest layer's config.
+fn edit_last_layer(
+    mut raw: RawDiscovered,
+    edit: impl FnOnce(&str) -> Result<String, ConfigError>,
+) -> Result<RawDiscovered, EngineError> {
+    if let Some(layer) = raw.layers.last_mut() {
+        let text = std::str::from_utf8(&layer.config_bytes).map_err(|source| {
+            EngineError::InvalidUtf8 {
+                path: layer.config_path.clone(),
+                source,
+            }
+        })?;
+        let edited = edit(text).map_err(|source| EngineError::ConfigIn {
+            path: layer.config_path.clone(),
+            source,
+        })?;
+        layer.config_bytes = edited.into_bytes();
+    }
+    Ok(RawDiscovered::new(raw.layers))
+}
+
+fn failure_notice(err: &EngineError) -> String {
+    format!("malm: env not active: {err}")
+}
+
+/// The shell state one `hook-env` call works against.
+struct HookSession<'a> {
+    shell: Shell,
+    current_env: &'a BTreeMap<String, String>,
+    active: Option<&'a str>,
+}
+
+impl HookSession<'_> {
+    /// Checks that the active env's `PATH` entries survived, e.g. a login shell resetting `PATH`.
+    fn is_still_applied(&self) -> bool {
+        let Some(state) = decode_prev_state(self.current_env) else {
+            return true;
+        };
+        let Some(added) = state.prepended.get("PATH") else {
+            return true;
+        };
+        let path = self.current_env.get("PATH").map_or_default(String::as_str);
+        added
+            .iter()
+            .all(|entry| path.split(':').any(|segment| segment == entry))
+    }
+
+    fn activate(&self, patch: &EnvPatch, marker: &str) -> Result<HookOutput, EngineError> {
+        let prev_state = decode_prev_state(self.current_env);
+        let (mutations, next_state) =
+            compute_transition(self.current_env, prev_state.as_ref(), Some(patch));
+        let diff_b64 = match next_state {
+            Some(ref state) => Some(state.encode()?),
+            None => None,
+        };
+        Ok(HookOutput {
+            script: render_mutations(self.shell, &mutations, Some(marker), diff_b64.as_deref()),
+            notice: None,
+        })
+    }
+
+    /// Reverts any previous env and remembers `marker` as the reason nothing is active.
+    fn deactivate(&self, marker: &str, notice: String) -> HookOutput {
+        if self.active == Some(marker) {
+            return HookOutput::default();
+        }
+        HookOutput {
+            script: self.revert_script(Some(marker)),
+            notice: Some(notice),
+        }
+    }
+
+    /// Reverts any previous env when no config asks for one.
+    fn idle(&self, marker: Option<&str>) -> HookOutput {
+        if self.active == marker && !self.current_env.contains_key(ENV_DIFF_VAR) {
+            return HookOutput::default();
+        }
+        HookOutput {
+            script: self.revert_script(marker),
+            notice: None,
+        }
+    }
+
+    fn revert_script(&self, marker: Option<&str>) -> String {
+        let prev_state = decode_prev_state(self.current_env);
+        let (mutations, _) = compute_transition(self.current_env, prev_state.as_ref(), None);
+        render_mutations(self.shell, &mutations, marker, None)
     }
 }
 
@@ -861,89 +1085,102 @@ fn decode_prev_state(current_env: &BTreeMap<String, String>) -> Option<EnvState>
     }
 }
 
-fn build_apply_output(
-    shell: Shell,
-    current_env: &BTreeMap<String, String>,
-    prev_state: Option<&EnvState>,
-    patch: &EnvPatch,
-    env_key: &str,
-) -> Result<HookOutput, EngineError> {
-    let (mutations, next_state) = compute_transition(current_env, prev_state, Some(patch));
-    let diff_b64 = match next_state {
-        Some(ref st) => Some(st.encode()?),
-        None => None,
-    };
-    let script = render_mutations(shell, &mutations, Some(env_key), diff_b64.as_deref());
-    Ok(HookOutput {
-        script,
-        notice: None,
+/// Some network filesystems can't lock. Running unlocked there beats not running.
+fn ignore_unsupported(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(err) if err.kind() == ErrorKind::Unsupported => Ok(()),
+        other => other,
+    }
+}
+
+fn config_parent_dir(target_config: &Path) -> PathBuf {
+    match target_config.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
+    write_atomic(path, bytes).map_err(|source| EngineError::IoPath {
+        path: path.to_path_buf(),
+        source,
     })
 }
 
-fn config_parent_dir(target_config: &Path, cwd: &Path) -> PathBuf {
-    let abs = if target_config.is_absolute() {
-        target_config.to_path_buf()
-    } else {
-        cwd.join(target_config)
-    };
-    abs.parent()
-        .map_or_else(|| cwd.to_path_buf(), Path::to_path_buf)
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
+/// Replaces `path` atomically, writing through symlinks and keeping existing permissions.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let target = resolve_symlinks(path)?;
+    let parent = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    fs::create_dir_all(parent).map_err(|source| EngineError::IoPath {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-    let mut tmp = NamedTempFile::new_in(parent).map_err(|source| EngineError::IoPath {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-    tmp.write_all(bytes).map_err(|source| EngineError::IoPath {
-        path: tmp.path().to_path_buf(),
-        source,
-    })?;
-    tmp.persist(path).map_err(|err| EngineError::IoPath {
-        path: path.to_path_buf(),
-        source: err.error,
-    })?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = new_temp_file(parent)?;
+    tmp.write_all(bytes)?;
+    if let Ok(meta) = fs::metadata(&target) {
+        fs::set_permissions(tmp.path(), meta.permissions())?;
+    }
+    tmp.persist(&target).map_err(|err| err.error)?;
     Ok(())
+}
+
+/// Temp files default to mode 0600, which would stick to new configs and lockfiles.
+fn new_temp_file(dir: &Path) -> std::io::Result<NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    builder.tempfile_in(dir)
+}
+
+/// Follows `path` while it is a symlink, including to a file that doesn't exist yet.
+fn resolve_symlinks(path: &Path) -> std::io::Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    // Same limit Linux uses before reporting a symlink loop.
+    for _ in 0..40 {
+        match fs::read_link(&current) {
+            Ok(next) => current = current.parent().unwrap_or(Path::new("")).join(next),
+            Err(_) => return Ok(current),
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "too many levels of symlinks at `{}`",
+        path.display()
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use malm_backend::{
         Backend, BackendError, BackendRegistry, RealizeRequest, RealizedEnv, ResolveContext,
         SearchResult,
     };
     use malm_core::env::{ENV_DIFF_VAR, ENV_HASH_VAR, EnvPatch};
-    use malm_core::lockfile::{LockedPackage, PackageKind};
+    use malm_core::lockfile::{LockedPackage, Lockfile, PackageKind};
     use malm_core::shell::Shell;
-    use malm_core::version::VersionReq;
+    use malm_core::version::{PackageSpec, VersionReq};
     use tempfile::TempDir;
 
-    use super::{ConfigTarget, Engine, MISS_HASH_PREFIX};
+    use super::{ConfigTarget, EMPTY_HASH_PREFIX, Engine, EngineError, HookOutput, InstallSummary};
     use crate::paths::MalmPaths;
 
-    struct MockBackend {
+    #[derive(Default)]
+    struct MockState {
         realize_calls: AtomicUsize,
+        fail_realize: AtomicBool,
+        has_new_release: AtomicBool,
     }
 
-    impl MockBackend {
-        fn new() -> Self {
-            Self {
-                realize_calls: AtomicUsize::new(0),
-            }
-        }
-    }
+    struct MockBackend(Arc<MockState>);
 
     impl Backend for MockBackend {
         fn name(&self) -> &'static str {
@@ -955,16 +1192,20 @@ mod tests {
             name: &str,
             kind: PackageKind,
             req: &VersionReq,
-            _ctx: &ResolveContext<'_>,
+            ctx: &ResolveContext<'_>,
         ) -> Result<LockedPackage, BackendError> {
-            let versions = vec!["1.0.0".to_owned(), "1.2.3".to_owned(), "1.2.5".to_owned()];
-            let best =
-                req.select_best(&versions)
-                    .ok_or_else(|| BackendError::NoMatchingVersion {
-                        name: name.to_owned(),
-                        requested: req.to_string(),
-                        available: versions.join(", "),
-                    })?;
+            let mut versions = vec!["1.0.0".to_owned(), "1.2.3".to_owned(), "1.2.5".to_owned()];
+            if ctx.refresh && self.0.has_new_release.load(Ordering::SeqCst) {
+                versions.push("1.2.6".to_owned());
+            }
+            let best = req
+                .select_best(&versions)
+                .filter(|_| name != "typo")
+                .ok_or_else(|| BackendError::NoMatchingVersion {
+                    name: name.to_owned(),
+                    requested: req.to_string(),
+                    available: versions.join(", "),
+                })?;
             Ok(LockedPackage {
                 name: name.to_owned(),
                 kind,
@@ -987,7 +1228,10 @@ mod tests {
         }
 
         fn realize(&self, req: &RealizeRequest<'_>) -> Result<RealizedEnv, BackendError> {
-            self.realize_calls.fetch_add(1, Ordering::SeqCst);
+            self.0.realize_calls.fetch_add(1, Ordering::SeqCst);
+            if self.0.fail_realize.load(Ordering::SeqCst) {
+                return Err(BackendError::Realize("offline".to_owned()));
+            }
             let root = req.cache_dir.join("gcroots").join(req.env_key);
             fs::create_dir_all(&root)?;
             let mut patch = EnvPatch::default();
@@ -1003,97 +1247,379 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hook_env_respects_auto_build_default_false_warns_once_and_caches_after_install() {
-        let tmp = TempDir::new().unwrap();
-        let project = tmp.path().join("proj");
-        fs::create_dir_all(&project).unwrap();
-        fs::write(
-            project.join("malm.toml"),
-            r#"
-[settings]
-default_backend = "mock"
+    /// Parses the single-quoted `export` / `unset` lines of a zsh script back into an env map.
+    fn eval(env: &mut BTreeMap<String, String>, script: &str) {
+        for line in script.lines() {
+            if let Some((key, value)) = line.strip_prefix("export ").and_then(|l| l.split_once('='))
+            {
+                env.insert(key.to_owned(), value.trim_matches('\'').to_owned());
+            } else if let Some(key) = line.strip_prefix("unset ") {
+                env.remove(key);
+            }
+        }
+    }
 
-[tools]
-demo = "1.2"
+    struct Fixture {
+        tmp: TempDir,
+        state: Arc<MockState>,
+        engine: Engine,
+        env: BTreeMap<String, String>,
+    }
 
-[env]
-HELLO = "world"
-"#,
-        )
-        .unwrap();
-
-        let paths = MalmPaths {
-            config_dir: tmp.path().join("config"),
-            cache_dir: tmp.path().join("cache"),
-        };
-        let mut registry = BackendRegistry::new();
-        registry.register(Box::new(MockBackend::new()));
-        let engine = Engine::new(paths, registry);
-
-        let base_env = BTreeMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
-
-        // Unbuilt + auto_build = false -> prints notice once and sets miss:<hash>.
-        let unbuilt = engine.hook_env(&project, Shell::Zsh, &base_env).unwrap();
-        assert!(unbuilt.notice.is_some());
-        assert!(unbuilt.script.contains(MISS_HASH_PREFIX));
-
-        // Second prompt with miss:<hash> active does not spam the notice again.
-        let miss_line = unbuilt
-            .script
-            .lines()
-            .find(|l| l.starts_with("export __MALM_HASH="))
-            .unwrap();
-        let miss_val = miss_line
-            .trim_start_matches("export __MALM_HASH='")
-            .trim_end_matches('\'');
-        let env_with_miss = BTreeMap::from([
-            ("PATH".to_owned(), "/usr/bin".to_owned()),
-            (ENV_HASH_VAR.to_owned(), miss_val.to_owned()),
-        ]);
-        let quiet = engine
-            .hook_env(&project, Shell::Zsh, &env_with_miss)
-            .unwrap();
-        assert_eq!(quiet.script, "");
-        assert!(quiet.notice.is_none());
-
-        // Install realizes and writes malm.lock + cache.
-        let summary = engine.install(&project).unwrap();
-        assert!(summary.lockfile_updated);
-        assert_eq!(summary.packages[0].resolved_version, "1.2.5");
-        assert!(project.join("malm.lock").is_file());
-
-        // Now hook-env hits cache and emits exports.
-        let hit = engine.hook_env(&project, Shell::Zsh, &base_env).unwrap();
-        assert!(hit.notice.is_none());
-        assert!(hit.script.contains("/mock/demo-1.2.5/bin:/usr/bin"));
-        assert!(hit.script.contains("export HELLO='world'"));
-        assert!(hit.script.contains(ENV_HASH_VAR));
-        assert!(hit.script.contains(ENV_DIFF_VAR));
-
-        // Re-running hook-env with matching __MALM_HASH is a zero-output no-op.
-        let active_env = BTreeMap::from([
-            (
-                "PATH".to_owned(),
-                "/mock/demo-1.2.5/bin:/usr/bin".to_owned(),
-            ),
-            (ENV_HASH_VAR.to_owned(), summary.env_key),
-        ]);
-        let noop = engine.hook_env(&project, Shell::Zsh, &active_env).unwrap();
-        assert_eq!(noop.script, "");
-        assert!(noop.notice.is_none());
-
-        // Removing the last package deletes malm.lock cleanly.
-        let removed = engine
-            .remove_packages(
-                &project.join("malm.toml"),
-                &project,
-                ConfigTarget::Project,
-                &["demo".to_owned()],
-                Some(PackageKind::Tool),
+    impl Fixture {
+        fn new() -> Self {
+            let tmp = TempDir::new().unwrap();
+            let paths = MalmPaths {
+                config_dir: tmp.path().join("config"),
+                cache_dir: tmp.path().join("cache"),
+            };
+            fs::create_dir_all(&paths.config_dir).unwrap();
+            fs::write(
+                paths.global_config_file(),
+                "[settings]\ndefault_backend = \"mock\"\n",
             )
             .unwrap();
-        assert_eq!(removed, vec!["demo"]);
-        assert!(!project.join("malm.lock").exists());
+            let state = Arc::new(MockState::default());
+            let mut registry = BackendRegistry::new();
+            registry.register(Box::new(MockBackend(Arc::clone(&state))));
+            Self {
+                tmp,
+                state,
+                engine: Engine::new(paths, registry),
+                env: BTreeMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]),
+            }
+        }
+
+        fn project(&self, name: &str, config: &str) -> PathBuf {
+            let dir = self.tmp.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("malm.toml"), config).unwrap();
+            dir
+        }
+
+        fn enable_auto_build(&self) {
+            fs::write(
+                self.engine.paths().global_config_file(),
+                "[settings]\ndefault_backend = \"mock\"\nauto_build = true\n",
+            )
+            .unwrap();
+        }
+
+        /// Runs the hook and applies its script, like a shell prompt would.
+        fn prompt(&mut self, dir: &Path) -> HookOutput {
+            let out = self
+                .engine
+                .hook_env(dir, Shell::Zsh, &self.env, &|_| {})
+                .unwrap();
+            eval(&mut self.env, &out.script);
+            out
+        }
+
+        fn use_tool(&self, dir: &Path, spec: &str) -> Result<InstallSummary, EngineError> {
+            self.engine.use_packages(
+                &dir.join("malm.toml"),
+                dir,
+                ConfigTarget::Project,
+                &[PackageSpec::parse(spec).unwrap()],
+                PackageKind::Tool,
+                None,
+            )
+        }
+    }
+
+    fn read(dir: &Path, name: &str) -> String {
+        fs::read_to_string(dir.join(name)).unwrap()
+    }
+
+    #[test]
+    fn warns_once_then_activates_after_install_and_reverts_on_leave() {
+        let mut fx = Fixture::new();
+        let dir = fx.project("p", "[tools]\ndemo = \"1.2\"\n[env]\nHELLO = \"world\"\n");
+
+        assert!(fx.prompt(&dir).notice.unwrap().contains("malm install"));
+        assert_eq!(fx.prompt(&dir), HookOutput::default());
+
+        let summary = fx.engine.install(&dir).unwrap();
+        assert!(summary.lockfile_updated);
+        assert!(dir.join("malm.lock").is_file());
+
+        assert!(fx.prompt(&dir).notice.is_none());
+        assert_eq!(fx.env["PATH"], "/mock/demo-1.2.5/bin:/usr/bin");
+        assert_eq!(fx.env["HELLO"], "world");
+        assert!(fx.env.contains_key(ENV_DIFF_VAR));
+        assert_eq!(fx.prompt(&dir), HookOutput::default());
+
+        let outside = fx.tmp.path().to_path_buf();
+        fx.prompt(&outside);
+        assert_eq!(fx.env["PATH"], "/usr/bin");
+        assert!(!fx.env.contains_key("HELLO"));
+        assert!(!fx.env.contains_key(ENV_DIFF_VAR));
+        // Only the marker for the global config, which declares nothing, is left.
+        assert!(fx.env[ENV_HASH_VAR].starts_with(EMPTY_HASH_PREFIX));
+        assert_eq!(fx.prompt(&outside), HookOutput::default());
+    }
+
+    #[test]
+    fn project_cannot_enable_auto_build() {
+        let mut fx = Fixture::new();
+        let dir = fx.project(
+            "p",
+            "[settings]\nauto_build = true\n[tools]\ndemo = \"1\"\n",
+        );
+        assert!(fx.prompt(&dir).notice.unwrap().contains("malm install"));
+        assert_eq!(fx.state.realize_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn child_install_keeps_shadowed_pins_and_adds_inherited_ones() {
+        let fx = Fixture::new();
+        let parent = fx.project("p", "[tools]\nshared = \"1.0\"\n");
+        fx.engine.install(&parent).unwrap();
+        fs::write(
+            parent.join("malm.toml"),
+            "[tools]\nshared = \"1.0\"\npar = \"1\"\n",
+        )
+        .unwrap();
+        let child = fx.project("p/child", "[tools]\nshared = \"1.2\"\n");
+        fx.engine.install(&child).unwrap();
+
+        let pins = |dir: &Path| {
+            let lock = Lockfile::from_toml_str(&read(dir, "malm.lock")).unwrap();
+            let versions = lock.packages.into_values();
+            versions
+                .map(|p| (p.name, p.resolved_version))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(pins(&parent)["shared"], "1.0.0");
+        assert_eq!(pins(&parent)["par"], "1.2.5");
+        assert_eq!(
+            pins(&child),
+            BTreeMap::from([("shared".to_owned(), "1.2.5".to_owned())])
+        );
+    }
+
+    #[test]
+    fn failures_revert_the_previous_env_and_are_reported_once() {
+        let mut fx = Fixture::new();
+        let good = fx.project("good", "[env]\nSECRET = \"1\"\n");
+        fx.engine.install(&good).unwrap();
+
+        let broken = fx.project("broken", "tools = [[\n");
+        fx.prompt(&good);
+        let notice = fx.prompt(&broken).notice.unwrap();
+        assert!(notice.contains("broken/malm.toml"), "{notice}");
+        assert!(!fx.env.contains_key("SECRET"));
+        assert_eq!(fx.prompt(&broken), HookOutput::default());
+
+        fx.enable_auto_build();
+        fx.engine.install(&good).unwrap();
+        let offline = fx.project("offline", "[tools]\ndemo = \"1\"\n");
+        fx.state.fail_realize.store(true, Ordering::SeqCst);
+        fx.prompt(&good);
+        assert!(fx.prompt(&offline).notice.unwrap().contains("offline"));
+        assert!(!fx.env.contains_key("SECRET"));
+        fx.prompt(&offline);
+        fx.prompt(&offline);
+        assert_eq!(fx.state.realize_calls.load(Ordering::SeqCst), 1);
+
+        fx.state.fail_realize.store(false, Ordering::SeqCst);
+        fx.engine.install(&offline).unwrap();
+        fx.prompt(&offline);
+        assert_eq!(fx.env["PATH"], "/mock/demo-1.2.5/bin:/usr/bin");
+    }
+
+    #[test]
+    fn reapplies_when_a_child_shell_reset_path() {
+        let mut fx = Fixture::new();
+        let dir = fx.project("p", "[tools]\ndemo = \"1.2\"\n");
+        fx.engine.install(&dir).unwrap();
+        fx.prompt(&dir);
+        fx.env.insert("PATH".to_owned(), "/bin".to_owned());
+        fx.prompt(&dir);
+        assert_eq!(fx.env["PATH"], "/mock/demo-1.2.5/bin:/bin");
+    }
+
+    #[test]
+    fn failed_use_and_update_leave_files_untouched() {
+        let fx = Fixture::new();
+        let dir = fx.project("p", "# keep me\n[tools]\ndemo = \"1\" # pinned\n");
+        fx.engine.install(&dir).unwrap();
+        let (config, lock) = (read(&dir, "malm.toml"), read(&dir, "malm.lock"));
+
+        assert!(fx.use_tool(&dir, "typo").is_err());
+        fx.state.fail_realize.store(true, Ordering::SeqCst);
+        fx.state.has_new_release.store(true, Ordering::SeqCst);
+        assert!(fx.use_tool(&dir, "other").is_err());
+        assert!(fx.engine.update(&dir, &[]).is_err());
+        assert_eq!(read(&dir, "malm.toml"), config);
+        assert_eq!(read(&dir, "malm.lock"), lock);
+
+        fx.state.fail_realize.store(false, Ordering::SeqCst);
+        fx.use_tool(&dir, "other@1.0").unwrap();
+        let edited = read(&dir, "malm.toml");
+        assert!(edited.contains("# keep me"));
+        assert!(edited.contains("demo = \"1\" # pinned"));
+        assert!(edited.contains("other = \"1.0\""));
+    }
+
+    #[test]
+    fn use_creates_a_config() {
+        let mut fx = Fixture::new();
+        let dir = fx.tmp.path().join("new");
+        fs::create_dir_all(&dir).unwrap();
+        fx.use_tool(&dir, "demo").unwrap();
+        assert!(fx.prompt(&dir).notice.is_none());
+        assert_eq!(fx.env["PATH"], "/mock/demo-1.2.5/bin:/usr/bin");
+    }
+
+    #[test]
+    fn remove_sticks_even_when_the_rebuild_fails() {
+        let fx = Fixture::new();
+        let dir = fx.project("p", "[tools]\na = \"1\"\nb = \"1\"\n");
+        fx.engine.install(&dir).unwrap();
+        fx.state.fail_realize.store(true, Ordering::SeqCst);
+
+        let remove = |name: &str| {
+            fx.engine
+                .remove_packages(
+                    &dir.join("malm.toml"),
+                    &dir,
+                    ConfigTarget::Project,
+                    &[name.to_owned()],
+                    None,
+                )
+                .unwrap()
+        };
+        let summary = remove("a");
+        assert_eq!(summary.removed, vec!["a"]);
+        assert!(summary.rebuild_error.is_some());
+        assert_eq!(read(&dir, "malm.toml"), "[tools]\nb = \"1\"\n");
+        let lock = Lockfile::from_toml_str(&read(&dir, "malm.lock")).unwrap();
+        assert_eq!(lock.packages.len(), 1);
+
+        fx.state.fail_realize.store(false, Ordering::SeqCst);
+        assert!(remove("b").rebuild_error.is_none());
+        assert!(!dir.join("malm.lock").exists());
+    }
+
+    #[test]
+    fn update_refreshes_own_packages_and_rejects_others() {
+        let fx = Fixture::new();
+        let parent = fx.project("p", "[tools]\npar = \"1\"\n");
+        fx.engine.install(&parent).unwrap();
+        let child = fx.project("p/child", "[tools]\nkid = \"1\"\n");
+        fx.engine.install(&child).unwrap();
+        let lock = Lockfile::from_toml_str(&read(&child, "malm.lock")).unwrap();
+        assert!(lock.get(PackageKind::Tool, "par").is_none());
+
+        fx.state.has_new_release.store(true, Ordering::SeqCst);
+        let summary = fx.engine.update(&child, &[]).unwrap();
+        let versions: BTreeMap<&str, &str> = summary
+            .packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.resolved_version.as_str()))
+            .collect();
+        assert_eq!(versions["kid"], "1.2.6");
+        assert_eq!(versions["par"], "1.2.5");
+
+        assert!(matches!(
+            fx.engine.update(&child, &["par".to_owned()]),
+            Err(EngineError::InheritedPackage { .. })
+        ));
+        assert!(matches!(
+            fx.engine.update(&child, &["nope".to_owned()]),
+            Err(EngineError::UnknownPackage(_))
+        ));
+    }
+
+    #[test]
+    fn gc_drops_superseded_and_deleted_projects_only() {
+        let mut fx = Fixture::new();
+        let kept = fx.project("kept", "[tools]\ndemo = \"1\"\n");
+        fx.engine.install(&kept).unwrap();
+        fx.use_tool(&kept, "other").unwrap();
+        let gone = fx.project("gone", "[tools]\ndemo = \"1\"\n");
+        fx.engine.install(&gone).unwrap();
+        fs::remove_dir_all(&gone).unwrap();
+        fx.engine
+            .ephemeral_env(
+                &[PackageSpec::parse("demo").unwrap()],
+                PackageKind::Tool,
+                None,
+            )
+            .unwrap();
+
+        let report = fx.engine.cache_gc().unwrap();
+        assert_eq!(report.removed_envs, 2);
+        assert_eq!(report.removed_gcroots, 2);
+        assert!(fx.prompt(&kept).notice.is_none());
+        assert_eq!(fx.env[ENV_HASH_VAR].len(), 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_use_writes_through_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let fx = Fixture::new();
+        let link = fx.engine.paths().global_config_file();
+        let real = fx.tmp.path().join("dotfiles.toml");
+        fs::rename(&link, &real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink("../dotfiles.toml", &link).unwrap();
+
+        fx.engine
+            .use_packages(
+                &link,
+                fx.tmp.path(),
+                ConfigTarget::Global,
+                &[PackageSpec::parse("demo").unwrap()],
+                PackageKind::Tool,
+                None,
+            )
+            .unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(fs::read_to_string(&real).unwrap().contains("demo"));
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(fx.engine.paths().global_lock_file().is_file());
+    }
+
+    #[test]
+    fn global_use_keeps_a_built_project_active() {
+        let mut fx = Fixture::new();
+        let built = fx.project("built", "[tools]\ndemo = \"1\"\n");
+        let unbuilt = fx.project("unbuilt", "[tools]\ndemo = \"1\"\n");
+        fx.engine.install(&built).unwrap();
+        for (dir, spec) in [(&built, "one"), (&unbuilt, "two")] {
+            fx.engine
+                .use_packages(
+                    &fx.engine.paths().global_config_file(),
+                    dir,
+                    ConfigTarget::Global,
+                    &[PackageSpec::parse(spec).unwrap()],
+                    PackageKind::Tool,
+                    None,
+                )
+                .unwrap();
+            let is_built = spec == "one";
+            assert_eq!(fx.prompt(dir).notice.is_none(), is_built, "{spec}");
+        }
+    }
+
+    #[test]
+    fn concurrent_updates_do_not_lose_writes() {
+        let fx = Fixture::new();
+        let dir = fx.project("p", "[tools]\n");
+        std::thread::scope(|scope| {
+            for idx in 0..8 {
+                let (fx, dir) = (&fx, &dir);
+                scope.spawn(move || fx.use_tool(dir, &format!("tool{idx}")).unwrap());
+            }
+        });
+        let lock = Lockfile::from_toml_str(&read(&dir, "malm.lock")).unwrap();
+        assert_eq!(lock.packages.len(), 8);
     }
 }

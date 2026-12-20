@@ -83,6 +83,11 @@ pub struct Lockfile {
     pub packages: BTreeMap<String, LockedPackage>,
 }
 
+#[derive(Debug, Deserialize)]
+struct LockfileHeader {
+    version: u32,
+}
+
 impl Default for Lockfile {
     fn default() -> Self {
         Self {
@@ -118,15 +123,18 @@ impl Lockfile {
     ///
     /// # Errors
     ///
-    /// Returns [`LockfileError`] if TOML parsing fails or the schema version is unsupported.
+    /// Returns [`LockfileError`] if TOML parsing fails, the schema version is unsupported, or an
+    /// entry is filed under the wrong key.
     pub fn from_toml_str(input: &str) -> Result<Self, LockfileError> {
-        let lock: Self = toml::from_str(input)?;
-        if lock.version != LOCKFILE_VERSION {
+        // Check the version alone first, since other versions may not match this schema at all.
+        let header: LockfileHeader = toml::from_str(input)?;
+        if header.version != LOCKFILE_VERSION {
             return Err(LockfileError::UnsupportedVersion {
-                found: lock.version,
+                found: header.version,
                 supported: LOCKFILE_VERSION,
             });
         }
+        let lock: Self = toml::from_str(input)?;
         for (key, pkg) in &lock.packages {
             let expected = Self::key(pkg.kind, &pkg.name);
             if key != &expected {
@@ -151,7 +159,28 @@ impl Lockfile {
 
 #[cfg(test)]
 mod tests {
-    use super::{LOCKFILE_VERSION, LockedPackage, Lockfile, PackageKind};
+    use super::{LOCKFILE_VERSION, LockedPackage, Lockfile, LockfileError, PackageKind};
+
+    #[test]
+    fn rejects_newer_schemas_and_misfiled_entries() {
+        assert!(matches!(
+            Lockfile::from_toml_str("version = 2\npackages = []\n"),
+            Err(LockfileError::UnsupportedVersion { found: 2, .. })
+        ));
+        let misfiled = r#"
+version = 1
+[packages."tool:fd"]
+name = "evil"
+kind = "library"
+backend = "nix"
+requested = "latest"
+resolved_version = "1"
+"#;
+        assert!(matches!(
+            Lockfile::from_toml_str(misfiled),
+            Err(LockfileError::KeyMismatch { .. })
+        ));
+    }
 
     #[test]
     fn roundtrips_lockfile_toml() {

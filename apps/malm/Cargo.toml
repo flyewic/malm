@@ -17,3 +17,6 @@ malm-backend-nix.workspace = true
 malm-core.workspace = true
 malm-engine.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

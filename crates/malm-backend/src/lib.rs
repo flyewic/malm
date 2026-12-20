@@ -71,6 +71,8 @@ pub struct SearchResult {
 pub struct ResolveContext<'a> {
     /// Existing lockfile, if any, allowing backends to reuse already-pinned commits/sources.
     pub existing_lock: Option<&'a Lockfile>,
+    /// Skip cached index data, because the user explicitly asked for an update.
+    pub refresh: bool,
 }
 
 /// Request passed to [`Backend::realize`] for a batch of locked packages belonging to one backend.

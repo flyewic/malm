@@ -24,7 +24,7 @@ use crate::nix_expr::{
     NixLockedRef, NixPlatformRef, extract_dev_env_patch, generate_mk_shell_expr,
     generate_symlink_join_expr, validate_store_path,
 };
-use crate::nixhub::{NixhubClient, OutputRecord, PlatformRecord, VersionIndex};
+use crate::nixhub::{Freshness, NixhubClient, OutputRecord, PlatformRecord, VersionIndex};
 
 /// Nix backend backed by a [`VersionIndex`] (default: Nixhub v2 + local cache).
 pub struct NixBackend {
@@ -94,7 +94,12 @@ impl Backend for NixBackend {
         req: &VersionReq,
         ctx: &ResolveContext<'_>,
     ) -> Result<LockedPackage, BackendError> {
-        let record = self.index.fetch_package(name)?;
+        let freshness = if ctx.refresh {
+            Freshness::Refresh
+        } else {
+            Freshness::AllowCached
+        };
+        let record = self.index.fetch_package(name, freshness)?;
 
         let existing_commits: BTreeSet<String> = ctx.existing_lock.map_or_default(|lock| {
             lock.packages
@@ -196,7 +201,7 @@ impl Backend for NixBackend {
     }
 
     fn list_versions(&self, name: &str) -> Result<Vec<String>, BackendError> {
-        let record = self.index.fetch_package(name)?;
+        let record = self.index.fetch_package(name, Freshness::AllowCached)?;
         Ok(record
             .releases
             .into_iter()
@@ -241,7 +246,7 @@ impl Backend for NixBackend {
         if let Some(items) = all_direct
             && !items.is_empty()
         {
-            match realize_store_paths(&items, &gcroot_dir, &self.system) {
+            match realize_store_paths(&items, &gcroot_dir) {
                 Ok(realized) => return Ok(realized),
                 Err(err) => {
                     warn!(
@@ -275,13 +280,23 @@ impl Backend for NixBackend {
         let shell_expr = generate_mk_shell_expr(&self.system, &refs)?;
         let profile_link = gcroot_dir.join("dev-profile");
         let dev_env_json = run_nix_print_dev_env(&shell_expr, &profile_link)?;
-        let patch = extract_dev_env_patch(&dev_env_json)?;
+        let mut patch = extract_dev_env_patch(&dev_env_json)?;
+        retain_existing_dirs(&mut patch);
 
         Ok(RealizedEnv {
             patch,
             gc_roots: vec![profile_link],
         })
     }
+}
+
+/// Drops search-path entries for directories a package doesn't actually ship.
+fn retain_existing_dirs(patch: &mut EnvPatch) {
+    patch.path_prepend.retain(|dir| Path::new(dir).is_dir());
+    for entries in patch.env_prepend.values_mut() {
+        entries.retain(|dir| Path::new(dir).is_dir());
+    }
+    patch.env_prepend.retain(|_, entries| !entries.is_empty());
 }
 
 fn select_output_paths(plat: &PlatformRecord, kind: PackageKind) -> Vec<String> {
@@ -317,7 +332,6 @@ fn is_useful_default(out: &OutputRecord) -> bool {
 fn realize_store_paths(
     items: &[(PackageKind, String)],
     gcroot_dir: &Path,
-    system: &str,
 ) -> Result<RealizedEnv, BackendError> {
     let mut unique_paths: Vec<(&str, PackageKind)> = Vec::new();
     for (kind, path) in items {
@@ -360,13 +374,7 @@ fn realize_store_paths(
 
     let mut patch = EnvPatch::default();
     let mut gc_roots = Vec::with_capacity(unique_paths.len());
-    let dyn_lib_var = if system.ends_with("-darwin") {
-        "DYLD_LIBRARY_PATH"
-    } else {
-        "LD_LIBRARY_PATH"
-    };
-
-    for (idx, (store_path, kind)) in unique_paths.iter().enumerate() {
+    for idx in 0..unique_paths.len() {
         let root_link = if idx == 0 {
             root_prefix.clone()
         } else {
@@ -375,14 +383,16 @@ fn realize_store_paths(
         if fs::symlink_metadata(&root_link).is_ok() {
             gc_roots.push(root_link);
         }
+    }
 
-        let base = Path::new(store_path);
+    for (store_path, kind) in with_propagated_libraries(&unique_paths) {
+        let base = Path::new(&store_path);
         let bin_dir = base.join("bin");
         if bin_dir.is_dir() {
             push_unique(&mut patch.path_prepend, bin_dir.display().to_string());
         }
 
-        if *kind == PackageKind::Library {
+        if kind == PackageKind::Library {
             for sub in ["lib/pkgconfig", "share/pkgconfig"] {
                 let dir = base.join(sub);
                 if dir.is_dir() {
@@ -396,7 +406,9 @@ fn realize_store_paths(
             let lib_dir = base.join("lib");
             if lib_dir.is_dir() {
                 push_prepend(&mut patch, "LIBRARY_PATH", &lib_dir);
-                push_prepend(&mut patch, dyn_lib_var, &lib_dir);
+                // `ld` uses this as the rpath when none is passed, so linked binaries start. Setting
+                // LD_LIBRARY_PATH instead would also swap libraries under every host program.
+                push_prepend(&mut patch, "LD_RUN_PATH", &lib_dir);
                 if lib_dir.join("cmake").is_dir() {
                     push_prepend(&mut patch, "CMAKE_PREFIX_PATH", base);
                 }
@@ -409,6 +421,33 @@ fn realize_store_paths(
     }
 
     Ok(RealizedEnv { patch, gc_roots })
+}
+
+/// Appends the libraries that `paths` list as propagated, which their headers and `.pc` files need.
+///
+/// They are in the closure of `paths`, so they have been realized and rooted along with them.
+fn with_propagated_libraries(paths: &[(&str, PackageKind)]) -> Vec<(String, PackageKind)> {
+    let mut all: Vec<(String, PackageKind)> = paths
+        .iter()
+        .map(|(path, kind)| ((*path).to_owned(), *kind))
+        .collect();
+    let mut next = 0;
+    while let Some((path, kind)) = all.get(next).cloned() {
+        next += 1;
+        if kind != PackageKind::Library {
+            continue;
+        }
+        let list = Path::new(&path).join("nix-support/propagated-build-inputs");
+        for input in fs::read_to_string(list)
+            .unwrap_or_default()
+            .split_whitespace()
+        {
+            if validate_store_path(input).is_ok() && !all.iter().any(|(known, _)| known == input) {
+                all.push((input.to_owned(), PackageKind::Library));
+            }
+        }
+    }
+    all
 }
 
 fn collect_platform_refs(
@@ -546,7 +585,9 @@ mod tests {
     use malm_core::version::VersionReq;
 
     use super::NixBackend;
-    use crate::nixhub::{OutputRecord, PackageRecord, PlatformRecord, ReleaseRecord, VersionIndex};
+    use crate::nixhub::{
+        Freshness, OutputRecord, PackageRecord, PlatformRecord, ReleaseRecord, VersionIndex,
+    };
 
     const COMMIT_1: &str = "1111111111111111111111111111111111111111";
     const COMMIT_2: &str = "2222222222222222222222222222222222222222";
@@ -557,7 +598,11 @@ mod tests {
     }
 
     impl VersionIndex for FakeIndex {
-        fn fetch_package(&self, name: &str) -> Result<PackageRecord, BackendError> {
+        fn fetch_package(
+            &self,
+            name: &str,
+            _freshness: Freshness,
+        ) -> Result<PackageRecord, BackendError> {
             if name == self.record.name {
                 Ok(self.record.clone())
             } else {
@@ -574,6 +619,27 @@ mod tests {
                 summary: self.record.summary.clone(),
             }])
         }
+    }
+
+    #[test]
+    fn libraries_bring_their_propagated_inputs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let support = tmp.path().join("nix-support");
+        std::fs::create_dir_all(&support).unwrap();
+        let dep = "/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-dep-dev";
+        std::fs::write(
+            support.join("propagated-build-inputs"),
+            format!("{dep} {dep} /tmp/evil\n"),
+        )
+        .unwrap();
+
+        let path = tmp.path().to_str().unwrap();
+        let expand = |kind| super::with_propagated_libraries(&[(path, kind)]);
+        assert_eq!(
+            expand(PackageKind::Library)[1..],
+            [(dep.to_owned(), PackageKind::Library)]
+        );
+        assert_eq!(expand(PackageKind::Tool).len(), 1);
     }
 
     #[test]
@@ -637,6 +703,7 @@ mod tests {
                 &VersionReq::parse("15.1").unwrap(),
                 &ResolveContext {
                     existing_lock: Some(&Lockfile::default()),
+                    refresh: false,
                 },
             )
             .unwrap();

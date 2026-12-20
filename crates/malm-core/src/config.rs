@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::shell::is_valid_shell_ident;
+use crate::shell::{is_reserved_env_name, is_valid_shell_ident};
 use crate::version::{VersionError, VersionReq};
 
 /// Default backend name when none is configured.
@@ -38,6 +38,15 @@ pub enum ConfigError {
     /// Invalid shell variable name inside `[env]`.
     #[error("invalid environment variable name `{0}` in [env]")]
     InvalidEnvKey(String),
+    /// Variable name inside `[env]` that a shell or malm reserves.
+    #[error("environment variable `{0}` in [env] is reserved by the shell or malm")]
+    ReservedEnvKey(String),
+    /// Failed to parse a config file for in-place editing.
+    #[error("failed to parse config TOML: {0}")]
+    TomlEdit(#[from] toml_edit::TomlError),
+    /// `[tools]` or `[libraries]` exists but is not a table.
+    #[error("`{0}` in the config is not a table")]
+    NotATable(&'static str),
     /// Disallowed high-risk environment variable inside `[env]`.
     #[error("environment variable `{0}` is blocked in [env] for security")]
     BlockedEnvKey(String),
@@ -233,6 +242,9 @@ impl ResolvedConfig {
                 if !is_valid_shell_ident(k) {
                     return Err(ConfigError::InvalidEnvKey(k.clone()));
                 }
+                if is_reserved_env_name(k) {
+                    return Err(ConfigError::ReservedEnvKey(k.clone()));
+                }
                 if is_blocked_env_key(k) {
                     return Err(ConfigError::BlockedEnvKey(k.clone()));
                 }
@@ -334,7 +346,9 @@ FOO = "project"
         assert!(ConfigFile::from_toml_str("[settings]\nautobuild = true\n").is_err());
         let bad_env = ConfigFile::from_toml_str("[env]\n\"FOO;id\" = \"x\"\n").unwrap();
         assert!(ResolvedConfig::merge(None, &[bad_env]).is_err());
-        let blocked = ConfigFile::from_toml_str("[env]\nLD_PRELOAD = \"/tmp/evil.so\"\n").unwrap();
-        assert!(ResolvedConfig::merge(None, &[blocked]).is_err());
+        for name in ["path", "UID", "PROMPT_COMMAND", "__MALM_HASH", "LD_PRELOAD"] {
+            let blocked = ConfigFile::from_toml_str(&format!("[env]\n{name} = \"x\"\n")).unwrap();
+            assert!(ResolvedConfig::merge(None, &[blocked]).is_err(), "{name}");
+        }
     }
 }

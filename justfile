@@ -18,7 +18,7 @@ test:
     cargo test --workspace
 
 build:
-    cargo build --release -p malm
+    cargo build --release -p malm --target-dir target
 
 install: build
     #!/usr/bin/env bash
@@ -80,8 +80,31 @@ install-shell $shell="":
         ;;
     esac
 
+# Removes the binary and any hook that install-shell added
 uninstall:
     #!/usr/bin/env bash
     set -euo pipefail
     bindir="${BINDIR:-${PREFIX:-${HOME}/.local}/bin}"
-    rm -f "$bindir/malm"
+    malm_bin="$bindir/malm"
+    rm -f "$malm_bin"
+    posix_bin="'${malm_bin//\'/\'\\\'\'}'"
+    fish_escaped="${malm_bin//\\/\\\\}"
+    fish_escaped="${fish_escaped//\'/\\\'}"
+    fish_bin="'${fish_escaped}'"
+    for shell in zsh bash; do
+      rc="$HOME/.bashrc"
+      [[ "$shell" == zsh ]] && rc="${ZDOTDIR:-$HOME}/.zshrc"
+      line="if [[ -x $posix_bin ]]; then eval \"\$($posix_bin activate $shell)\"; fi"
+      old="[[ -x \"$malm_bin\" ]] && eval \"\$(\"$malm_bin\" activate $shell)\""
+      if [[ -f "$rc" ]] && grep -Fxq -e "$line" -e "$old" "$rc"; then
+        kept="$(grep -Fxv -e "$line" -e "$old" -e "# malm" "$rc" || true)"
+        # Write through the existing file so a symlinked rc stays a symlink.
+        printf '%s\n' "$kept" > "$rc"
+        echo "removed malm $shell hook from $rc"
+      fi
+    done
+    conf="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/malm.fish"
+    if [[ -f "$conf" ]] && grep -Fq -e "$fish_bin activate fish" -e "\"$malm_bin\" activate fish" "$conf"; then
+      rm -f "$conf"
+      echo "removed $conf"
+    fi

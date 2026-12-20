@@ -6,7 +6,7 @@ Read this file first before making any changes.
 
 Malm is a fast, Nix-backed dev environment manager with pluggable backends written in Rust:
 
-- **`malm-core`** (`crates/malm-core`): Pure Rust domain logic with zero I/O (version specs and prefix matching, `malm.toml` and `malm.lock` schemas, hierarchical config merging, `EnvPatch` / `EnvState` diff and revert state machine, shell codegen for bash/zsh/fish, `blake3` env keys).
+- **`malm-core`** (`crates/malm-core`): Pure Rust domain logic with zero I/O (version specs and prefix matching, `malm.toml` and `malm.lock` schemas, hierarchical config merging, `EnvPatch` / `EnvState` diff and revert state machine, comment-preserving `malm.toml` edits, shell codegen for bash/zsh/fish, `blake3` env keys).
 - **`malm-backend`** (`crates/malm-backend`): `Backend` and `VersionIndex` traits plus `BackendRegistry`.
 - **`malm-backend-nix`** (`crates/malm-backend-nix`): Nix backend with Nixhub v2 index client, local disk cache, direct store-path realization, `symlinkJoin` fallback, and `mkShell` env capture for `[libraries]`.
 - **`malm-engine`** (`crates/malm-engine`): Config discovery, lockfile sync, env cache, `hook-env` fast path, and command orchestration (100% testable with a mock backend).

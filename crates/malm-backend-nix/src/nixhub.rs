@@ -21,14 +21,27 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Whether a lookup may be answered from a recent cache entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    /// Use cached data that is still within its TTL.
+    AllowCached,
+    /// Ask the index, falling back to cached data only if that fails.
+    Refresh,
+}
+
 /// Pluggable version index backing [`crate::NixBackend`].
 pub trait VersionIndex: Send + Sync {
-    /// Fetches all known releases for `name`.
+    /// Fetches all known releases for `name`, as fresh as `freshness` demands.
     ///
     /// # Errors
     ///
     /// Returns [`BackendError::PackageNotFound`] or [`BackendError::Index`].
-    fn fetch_package(&self, name: &str) -> Result<PackageRecord, BackendError>;
+    fn fetch_package(
+        &self,
+        name: &str,
+        freshness: Freshness,
+    ) -> Result<PackageRecord, BackendError>;
 
     /// Searches for packages matching `query`.
     ///
@@ -114,6 +127,7 @@ impl NixhubClient {
     pub fn new(cache_dir: &Path) -> Self {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(20)))
+            .timeout_connect(Some(Duration::from_secs(5)))
             .http_status_as_error(false)
             .build();
         Self {
@@ -167,9 +181,15 @@ impl NixhubClient {
 }
 
 impl VersionIndex for NixhubClient {
-    fn fetch_package(&self, name: &str) -> Result<PackageRecord, BackendError> {
+    fn fetch_package(
+        &self,
+        name: &str,
+        freshness: Freshness,
+    ) -> Result<PackageRecord, BackendError> {
         let cache_file = self.cache_path(name);
-        if let Some(cached) = Self::read_fresh_cache(&cache_file) {
+        if freshness == Freshness::AllowCached
+            && let Some(cached) = Self::read_fresh_cache(&cache_file)
+        {
             debug!(package = name, "nixhub cache hit");
             return Ok(cached);
         }
