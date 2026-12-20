@@ -131,7 +131,7 @@ impl CleanOptions {
 }
 
 /// A single environment entry removed (or matched during `--dry-run`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CleanedItem {
     /// Short human-readable label (project dir, ephemeral package list, or env key).
     pub label: String,
@@ -140,7 +140,7 @@ pub struct CleanedItem {
 }
 
 /// Summary returned by [`EnvCache::clean`].
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct CleanReport {
     /// Whether this run was a dry run.
     pub dry_run: bool,

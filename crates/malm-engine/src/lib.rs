@@ -27,6 +27,7 @@ use malm_core::hash::compute_env_key;
 use malm_core::lockfile::{LockedPackage, Lockfile, LockfileError, PackageKind};
 use malm_core::shell::{Shell, render_mutations};
 use malm_core::version::PackageSpec;
+use serde::Serialize;
 use tempfile::NamedTempFile;
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -144,7 +145,7 @@ pub struct HookOutput {
 }
 
 /// Summary returned by [`Engine::install`], [`Engine::update`], and [`Engine::use_packages`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct InstallSummary {
     /// Deterministic environment key written to the cache.
     pub env_key: String,
@@ -164,7 +165,7 @@ pub struct RemoveSummary {
 }
 
 /// Diagnostic snapshot returned by [`Engine::doctor`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
     /// Discovered config file paths (in precedence order).
     pub config_files: Vec<PathBuf>,
