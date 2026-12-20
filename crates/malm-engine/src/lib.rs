@@ -12,12 +12,14 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use malm_backend::{BackendError, BackendRegistry, RealizeRequest, ResolveContext, SearchResult};
 use malm_core::config::{CONFIG_FILENAME, ConfigError, ConfigFile, ResolvedToolSpec, ToolSpec};
 use malm_core::env::{
     ENV_DIFF_VAR, ENV_HASH_VAR, EnvPatch, EnvState, EnvStateError, compute_transition,
 };
+use malm_core::gc::ResolvedGcConfig;
 use malm_core::hash::compute_env_key;
 use malm_core::lockfile::{LockedPackage, Lockfile, LockfileError, PackageKind};
 use malm_core::shell::{Shell, render_mutations};
@@ -26,7 +28,9 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 use tracing::{debug, warn};
 
-use crate::cache::{CACHE_SCHEMA_VERSION, CachedEnv, EnvCache, GcReport};
+use crate::cache::{
+    CACHE_SCHEMA_VERSION, CachedEnv, CleanOptions, CleanReport, EnvCache, EnvSource,
+};
 use crate::discovery::{DiscoveredEnv, discover, discover_global, discover_raw};
 use crate::paths::MalmPaths;
 
@@ -155,7 +159,11 @@ impl fmt::Debug for Engine {
 impl Engine {
     /// Creates an [`Engine`] with an already-constructed [`BackendRegistry`].
     pub fn new(paths: MalmPaths, registry: BackendRegistry) -> Self {
-        let cache = EnvCache::new(paths.envs_dir(), paths.gcroots_dir());
+        let cache = EnvCache::new(
+            paths.cache_dir.clone(),
+            paths.envs_dir(),
+            paths.gcroots_dir(),
+        );
         let cell = OnceLock::new();
         drop(cell.set(registry));
         Self {
@@ -173,7 +181,11 @@ impl Engine {
     where
         F: Fn(&Path) -> BackendRegistry + Send + Sync + 'static,
     {
-        let cache = EnvCache::new(paths.envs_dir(), paths.gcroots_dir());
+        let cache = EnvCache::new(
+            paths.cache_dir.clone(),
+            paths.envs_dir(),
+            paths.gcroots_dir(),
+        );
         Self {
             paths,
             cache,
@@ -292,6 +304,7 @@ impl Engine {
             return Err(EngineError::NoConfigFound(cwd.to_path_buf()));
         }
         let (_cached, summary) = self.sync_and_realize(discovered, SyncMode::LockMissing, &[])?;
+        self.maybe_auto_gc();
         Ok(summary)
     }
 
@@ -313,6 +326,7 @@ impl Engine {
             }
         }
         let (_, summary) = self.sync_and_realize(discovered, SyncMode::ForceUpdate, packages)?;
+        self.maybe_auto_gc();
         Ok(summary)
     }
 
@@ -405,6 +419,7 @@ impl Engine {
                 summary
             }
         };
+        self.maybe_auto_gc();
         Ok(summary)
     }
 
@@ -514,13 +529,21 @@ impl Engine {
         }
 
         let (patch, gc_roots) = self.realize_locked(&env_key, &locked, &BTreeMap::new())?;
+        let pkg_names: Vec<String> = locked
+            .iter()
+            .map(|p| format!("{}@{}", p.name, p.resolved_version))
+            .collect();
         let cached = CachedEnv {
             version: CACHE_SCHEMA_VERSION,
             env_key,
+            source: EnvSource::Ephemeral {
+                packages: pkg_names,
+            },
             patch: patch.clone(),
             gc_roots,
         };
         self.cache.write(&cached)?;
+        self.maybe_auto_gc();
         Ok(patch)
     }
 
@@ -607,13 +630,47 @@ impl Engine {
         }
     }
 
-    /// Prunes stale cache entries and orphaned GC roots.
+    /// Runs granular cleanup of cached environments, GC roots, and index files.
     ///
     /// # Errors
     ///
     /// Returns [`EngineError::Io`] if cache cleanup fails.
-    pub fn cache_gc(&self) -> Result<GcReport, EngineError> {
-        Ok(self.cache.gc()?)
+    pub fn clean(&self, opts: &CleanOptions) -> Result<CleanReport, EngineError> {
+        Ok(self.cache.clean(&self.paths, opts)?)
+    }
+
+    /// Loads the resolved global `[gc]` policy from `~/.config/malm/config.toml`.
+    pub fn global_gc_config(&self) -> ResolvedGcConfig {
+        let global = self.paths.global_config_file();
+        if let Ok(raw) = fs::read_to_string(global)
+            && let Ok(cfg) = ConfigFile::from_toml_str(&raw)
+            && let Ok(gc) = ResolvedGcConfig::resolve(&cfg.gc)
+        {
+            return gc;
+        }
+        ResolvedGcConfig::default()
+    }
+
+    /// Runs automatic cleanup opportunistically on cold-path commands if `[gc].enabled = true`
+    /// and `[gc].interval` has elapsed since the last run. Never called on `hook-env`.
+    fn maybe_auto_gc(&self) {
+        let gc = self.global_gc_config();
+        if !gc.enabled {
+            return;
+        }
+        let stamp = self.paths.cache_dir.join(".last-gc");
+        if let Ok(meta) = fs::metadata(&stamp)
+            && let Ok(modified) = meta.modified()
+            && let Ok(elapsed) = SystemTime::now().duration_since(modified)
+            && elapsed < gc.interval
+        {
+            return;
+        }
+        drop(write_atomic(&stamp, b""));
+        let opts = CleanOptions::from_gc_config(&gc);
+        if let Err(err) = self.cache.clean(&self.paths, &opts) {
+            warn!(error = %err, "automatic cleanup failed");
+        }
     }
 
     fn default_backend_name(&self) -> String {
@@ -675,46 +732,7 @@ impl Engine {
             &mut active_packages,
         )?;
 
-        // Sync every layer's lockfile for packages whose winning declaration lives in that layer.
-        let mut owner_index: BTreeMap<(PackageKind, String), usize> = BTreeMap::new();
-        for (idx, layer) in discovered.layers.iter().enumerate() {
-            for name in layer.config.tools.keys() {
-                owner_index.insert((PackageKind::Tool, name.clone()), idx);
-            }
-            for name in layer.config.libraries.keys() {
-                owner_index.insert((PackageKind::Library, name.clone()), idx);
-            }
-        }
-
-        let mut any_lock_changed = false;
-        for (idx, layer) in discovered.layers.iter_mut().enumerate() {
-            let mut desired = Lockfile::default();
-            for pkg in &active_packages {
-                if owner_index.get(&(pkg.kind, pkg.name.clone())) == Some(&idx) {
-                    desired.insert(pkg.clone());
-                }
-            }
-
-            if desired.packages.is_empty() {
-                if layer.lock_path.is_file() {
-                    fs::remove_file(&layer.lock_path).map_err(|source| EngineError::IoPath {
-                        path: layer.lock_path.clone(),
-                        source,
-                    })?;
-                    layer.lock_bytes = None;
-                    layer.lockfile = None;
-                    any_lock_changed = true;
-                }
-            } else if layer.lockfile.as_ref() != Some(&desired) {
-                let serialized = desired.to_toml_string()?;
-                write_atomic(&layer.lock_path, serialized.as_bytes())?;
-                layer.lock_bytes = Some(serialized.into_bytes());
-                layer.lockfile = Some(desired);
-                any_lock_changed = true;
-            }
-        }
-
-        if any_lock_changed {
+        if sync_layer_lockfiles(&mut discovered, &active_packages)? {
             lockfile_updated = true;
             discovered.recompute_key();
         }
@@ -725,9 +743,15 @@ impl Engine {
             &discovered.resolved.env,
         )?;
 
+        let config_paths: Vec<PathBuf> = discovered
+            .layers
+            .iter()
+            .map(|l| l.config_path.clone())
+            .collect();
         let cached = CachedEnv {
             version: CACHE_SCHEMA_VERSION,
             env_key: discovered.env_key.clone(),
+            source: EnvSource::Project { config_paths },
             patch,
             gc_roots,
         };
@@ -778,6 +802,50 @@ impl Engine {
 
         Ok((merged_patch, all_gc_roots))
     }
+}
+
+fn sync_layer_lockfiles(
+    discovered: &mut DiscoveredEnv,
+    active_packages: &[LockedPackage],
+) -> Result<bool, EngineError> {
+    let mut owner_index: BTreeMap<(PackageKind, String), usize> = BTreeMap::new();
+    for (idx, layer) in discovered.layers.iter().enumerate() {
+        for name in layer.config.tools.keys() {
+            owner_index.insert((PackageKind::Tool, name.clone()), idx);
+        }
+        for name in layer.config.libraries.keys() {
+            owner_index.insert((PackageKind::Library, name.clone()), idx);
+        }
+    }
+
+    let mut changed = false;
+    for (idx, layer) in discovered.layers.iter_mut().enumerate() {
+        let mut desired = Lockfile::default();
+        for pkg in active_packages {
+            if owner_index.get(&(pkg.kind, pkg.name.clone())) == Some(&idx) {
+                desired.insert(pkg.clone());
+            }
+        }
+
+        if desired.packages.is_empty() {
+            if layer.lock_path.is_file() {
+                fs::remove_file(&layer.lock_path).map_err(|source| EngineError::IoPath {
+                    path: layer.lock_path.clone(),
+                    source,
+                })?;
+                layer.lock_bytes = None;
+                layer.lockfile = None;
+                changed = true;
+            }
+        } else if layer.lockfile.as_ref() != Some(&desired) {
+            let serialized = desired.to_toml_string()?;
+            write_atomic(&layer.lock_path, serialized.as_bytes())?;
+            layer.lock_bytes = Some(serialized.into_bytes());
+            layer.lockfile = Some(desired);
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1095,5 +1163,63 @@ HELLO = "world"
             .unwrap();
         assert_eq!(removed, vec!["demo"]);
         assert!(!project.join("malm.lock").exists());
+    }
+
+    #[test]
+    fn clean_supports_stale_ignore_repo_and_ephemeral_filters() {
+        let tmp = TempDir::new().unwrap();
+        let keep_proj = tmp.path().join("keep");
+        let drop_proj = tmp.path().join("drop");
+        fs::create_dir_all(&keep_proj).unwrap();
+        fs::create_dir_all(&drop_proj).unwrap();
+
+        let cfg = "[settings]\ndefault_backend = \"mock\"\n[tools]\ndemo = \"1.2\"\n";
+        fs::write(keep_proj.join("malm.toml"), cfg).unwrap();
+        fs::write(drop_proj.join("malm.toml"), cfg).unwrap();
+
+        let paths = MalmPaths {
+            config_dir: tmp.path().join("config"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let mut registry = BackendRegistry::new();
+        registry.register(Box::new(MockBackend::new()));
+        let engine = Engine::new(paths, registry);
+
+        drop(engine.install(&keep_proj).unwrap());
+        drop(engine.install(&drop_proj).unwrap());
+        drop(
+            engine
+                .ephemeral_env(
+                    &[malm_core::version::PackageSpec::parse("mock:demo@1.2").unwrap()],
+                    PackageKind::Tool,
+                    None,
+                )
+                .unwrap(),
+        );
+
+        // Delete `drop` project so its cache becomes stale.
+        fs::remove_dir_all(&drop_proj).unwrap();
+
+        // Dry run detects stale + ephemeral without deleting.
+        let opts = crate::cache::CleanOptions {
+            dry_run: true,
+            stale: true,
+            ephemeral: true,
+            ignore_repos: vec![keep_proj.clone()],
+            ..crate::cache::CleanOptions::default()
+        };
+        let dry = engine.clean(&opts).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.removed_envs.len(), 2);
+
+        // Actual clean removes stale + ephemeral while preserving ignored `keep_proj`.
+        let mut real_opts = opts;
+        real_opts.dry_run = false;
+        let report = engine.clean(&real_opts).unwrap();
+        assert_eq!(report.removed_envs.len(), 2);
+
+        // `keep_proj` is still cached and valid.
+        let doc = engine.doctor(&keep_proj, &BTreeMap::new());
+        assert!(doc.cached);
     }
 }

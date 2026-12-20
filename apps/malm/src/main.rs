@@ -22,9 +22,11 @@ use malm_core::config::CONFIG_FILENAME;
 use malm_core::env::{
     ENV_DIFF_VAR, ENV_HASH_VAR, EnvMutation, EnvPatch, apply_mutations, compute_transition,
 };
+use malm_core::gc::parse_duration;
 use malm_core::lockfile::PackageKind;
 use malm_core::shell::{Shell, render_activate};
 use malm_core::version::PackageSpec;
+use malm_engine::cache::{CleanOptions, expand_tilde};
 use malm_engine::discovery::find_nearest_config;
 use malm_engine::paths::MalmPaths;
 use malm_engine::{ConfigTarget, EMPTY_HASH_PREFIX, Engine, MISS_HASH_PREFIX};
@@ -137,11 +139,45 @@ enum Commands {
     },
     /// Inspect discovered configs, cache status, and active environment.
     Doctor,
+    /// Clean cached environments, GC roots, and index files with granular filters.
+    Clean(CleanArgs),
     /// Manage the local environment cache and GC roots.
     Cache {
         #[command(subcommand)]
         action: CacheAction,
     },
+}
+
+#[derive(Debug, clap::Args)]
+#[expect(clippy::struct_excessive_bools, reason = "CLI flags for `malm clean`")]
+struct CleanArgs {
+    /// Preview what would be cleaned without deleting anything.
+    #[arg(long)]
+    dry_run: bool,
+    /// Clean all non-ignored cached envs, GC roots, and index files.
+    #[arg(long)]
+    all: bool,
+    /// Clean envs whose project was deleted or whose config/lockfile changed.
+    #[arg(long)]
+    stale: bool,
+    /// Clean cached `malm shell` / `malm x` ephemeral environments.
+    #[arg(long)]
+    ephemeral: bool,
+    /// Clean envs unused for longer than this duration (e.g. `7d`, `24h`, `30m`).
+    #[arg(long)]
+    older_than: Option<String>,
+    /// Clean cached Nixhub index JSON files.
+    #[arg(long)]
+    index: bool,
+    /// Restrict cleanup to specific repo path(s) or prefixes (repeatable).
+    #[arg(long = "repo")]
+    repos: Vec<String>,
+    /// Protect specific repo path(s) or prefixes from cleanup (repeatable).
+    #[arg(long = "ignore")]
+    ignore: Vec<String>,
+    /// Run `nix-collect-garbage` after unpinning GC roots.
+    #[arg(long)]
+    nix_gc: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -257,15 +293,13 @@ fn run() -> Result<ExitCode> {
         }
         Commands::HookEnv { shell } => cmd_hook_env(&engine, &cwd, shell),
         Commands::Doctor => Ok(cmd_doctor(&engine, &cwd)),
+        Commands::Clean(args) => cmd_clean_args(&engine, &cwd, &args),
         Commands::Cache {
             action: CacheAction::Gc,
         } => {
-            let report = engine.cache_gc()?;
-            println!(
-                "pruned {} stale env(s) and {} orphaned gc root(s)",
-                report.removed_envs, report.removed_gcroots
-            );
-            Ok(ExitCode::SUCCESS)
+            let mut opts = CleanOptions::from_gc_config(&engine.global_gc_config());
+            opts.stale = true;
+            cmd_clean(&engine, &opts)
         }
     }
 }
@@ -416,6 +450,91 @@ fn cmd_hook_env(engine: &Engine, cwd: &Path, shell: Shell) -> Result<ExitCode> {
         print!("{}", output.script);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_clean_args(engine: &Engine, cwd: &Path, args: &CleanArgs) -> Result<ExitCode> {
+    let parsed_age = args
+        .older_than
+        .as_deref()
+        .map(parse_duration)
+        .transpose()
+        .map_err(anyhow::Error::from)?;
+    let mut opts = if !args.all
+        && !args.stale
+        && !args.ephemeral
+        && parsed_age.is_none()
+        && !args.index
+        && args.repos.is_empty()
+    {
+        let mut base = CleanOptions::from_gc_config(&engine.global_gc_config());
+        base.stale = true;
+        base
+    } else {
+        CleanOptions {
+            all: args.all,
+            stale: args.stale,
+            ephemeral: args.ephemeral,
+            older_than: parsed_age,
+            index: args.index,
+            ..CleanOptions::default()
+        }
+    };
+    opts.dry_run = args.dry_run;
+    if args.nix_gc {
+        opts.nix_gc = true;
+    }
+    if !args.repos.is_empty() {
+        opts.include_repos = args
+            .repos
+            .iter()
+            .map(|r| resolve_cli_path(cwd, r))
+            .collect();
+    }
+    for ig in &args.ignore {
+        opts.ignore_repos.push(resolve_cli_path(cwd, ig));
+    }
+    cmd_clean(engine, &opts)
+}
+
+fn cmd_clean(engine: &Engine, opts: &CleanOptions) -> Result<ExitCode> {
+    let report = engine.clean(opts)?;
+    let verb = if report.dry_run {
+        "would remove"
+    } else {
+        "removed"
+    };
+
+    for item in &report.removed_envs {
+        println!("  {verb} {} ({})", item.label, item.reason);
+    }
+
+    if report.removed_envs.is_empty()
+        && report.removed_gcroots == 0
+        && report.removed_index_files == 0
+    {
+        println!("nothing to clean");
+    } else {
+        println!(
+            "{verb} {} env(s), {} orphaned gc root(s), {} index file(s)",
+            report.removed_envs.len(),
+            report.removed_gcroots,
+            report.removed_index_files
+        );
+    }
+
+    if report.nix_gc_ran {
+        println!("ran nix-collect-garbage");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn resolve_cli_path(cwd: &Path, raw: &str) -> PathBuf {
+    let expanded = expand_tilde(raw);
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    }
 }
 
 fn cmd_doctor(engine: &Engine, cwd: &Path) -> ExitCode {
