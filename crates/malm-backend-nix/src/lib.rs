@@ -299,7 +299,8 @@ fn retain_existing_dirs(patch: &mut EnvPatch) {
     patch.env_prepend.retain(|_, entries| !entries.is_empty());
 }
 
-fn select_output_paths(plat: &PlatformRecord, kind: PackageKind) -> Vec<String> {
+fn select_outputs(plat: &PlatformRecord, kind: PackageKind) -> (Vec<String>, Vec<String>) {
+    let mut names = Vec::new();
     let mut paths = Vec::new();
     let preferred: &[&str] = match kind {
         PackageKind::Tool => &["bin", "out"],
@@ -308,21 +309,27 @@ fn select_output_paths(plat: &PlatformRecord, kind: PackageKind) -> Vec<String> 
 
     for &want in preferred {
         for out in &plat.outputs {
-            if out.name == want && !out.path.is_empty() && !paths.contains(&out.path) {
+            if out.name == want && !out.path.is_empty() && !names.iter().any(|n| n == want) {
+                names.push(want.to_owned());
                 paths.push(out.path.clone());
             }
         }
     }
 
-    if paths.is_empty() {
+    if names.is_empty() {
         for out in &plat.outputs {
-            if is_useful_default(out) && !out.path.is_empty() && !paths.contains(&out.path) {
+            if is_useful_default(out)
+                && !out.path.is_empty()
+                && !names.contains(&out.name)
+                && !paths.contains(&out.path)
+            {
+                names.push(out.name.clone());
                 paths.push(out.path.clone());
             }
         }
     }
 
-    paths
+    (names, paths)
 }
 
 fn is_useful_default(out: &OutputRecord) -> bool {
@@ -462,12 +469,14 @@ fn collect_platform_refs(
         for plat in &rel.platforms {
             let is_host_chosen = std::ptr::eq(rel, chosen_release) && plat.system == host_system;
             if is_host_chosen || !platforms.contains_key(&plat.system) {
+                let (outputs, store_paths) = select_outputs(plat, kind);
                 platforms.insert(
                     plat.system.clone(),
                     NixPlatformRef {
                         commit: plat.commit_hash.clone(),
                         attr: plat.attribute_path.clone(),
-                        store_paths: select_output_paths(plat, kind),
+                        store_paths,
+                        outputs,
                     },
                 );
             }
@@ -540,6 +549,9 @@ fn run_nix_print_dev_env(expr: &str, profile_link: &Path) -> Result<Vec<u8>, Bac
         "SSL_CERT_FILE",
         "CURL_CA_BUNDLE",
         "NIX_REMOTE",
+        "NIX_CONFIG",
+        "NIX_USER_CONF_FILES",
+        "NIX_PATH",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "NO_PROXY",

@@ -159,6 +159,8 @@ pub struct NixPlatformRef {
     pub attr: String,
     /// Precomputed `/nix/store/...` output paths.
     pub store_paths: Vec<String>,
+    /// Selected Nix output names (e.g. `bin`, `out`, `dev`), aligned with `store_paths`.
+    pub outputs: Vec<String>,
 }
 
 /// Parsed Nix-specific fields stored inside [`LockedPackage::backend_data`].
@@ -177,13 +179,31 @@ pub struct NixLockedRef {
 }
 
 impl NixLockedRef {
-    /// Returns `(commit, attr)` for `system`, falling back to top-level `commit`/`attr`.
-    pub fn commit_and_attr_for(&self, system: &str) -> (&str, &str) {
+    /// Returns `(commit, attr)` for `system`, falling back to legacy top-level fields only
+    /// when the lock entry predates per-platform metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Realize`] if the entry has per-platform metadata but none for
+    /// `system`.
+    pub fn commit_and_attr_for(&self, system: &str) -> Result<(&str, &str), BackendError> {
         if let Some(plat) = self.platforms.get(system) {
-            (&plat.commit, &plat.attr)
+            Ok((&plat.commit, &plat.attr))
+        } else if self.platforms.is_empty() {
+            Ok((&self.commit, &self.attr))
         } else {
-            (&self.commit, &self.attr)
+            Err(BackendError::Realize(format!(
+                "locked package `{}` has no metadata for system `{system}`",
+                self.name
+            )))
         }
+    }
+
+    /// Returns selected output names for `system`, or an empty slice for legacy locks.
+    pub fn outputs_for(&self, system: &str) -> &[String] {
+        self.platforms
+            .get(system)
+            .map_or(&[], |plat| plat.outputs.as_slice())
     }
 
     /// Returns precomputed store paths for `system`, if any.
@@ -199,6 +219,10 @@ impl NixLockedRef {
     /// # Errors
     ///
     /// Returns [`BackendError::Realize`] if required fields (`commit`, `attr`) are missing or invalid.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parses per-platform lock metadata plus legacy fallback"
+    )]
     pub fn from_locked(pkg: &LockedPackage) -> Result<Self, BackendError> {
         let commit = pkg
             .backend_data
@@ -256,12 +280,23 @@ impl NixLockedRef {
                                 .map(ToOwned::to_owned)
                                 .collect()
                         });
+                    let p_outputs: Vec<String> = pt
+                        .get("outputs")
+                        .and_then(toml::Value::as_array)
+                        .map_or_default(|arr| {
+                            arr.iter()
+                                .filter_map(toml::Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        });
                     platforms.insert(
                         sys.clone(),
                         NixPlatformRef {
                             commit: p_commit,
                             attr: p_attr,
                             store_paths: p_paths,
+                            outputs: p_outputs,
                         },
                     );
                 }
@@ -290,6 +325,7 @@ impl NixLockedRef {
                                 commit: commit.clone(),
                                 attr: attr.clone(),
                                 store_paths: paths,
+                                outputs: Vec::new(),
                             },
                         );
                     }
@@ -332,6 +368,14 @@ impl NixLockedRef {
                         .collect();
                     pt.insert("store_paths".to_owned(), toml::Value::Array(arr));
                 }
+                if !plat.outputs.is_empty() {
+                    let arr = plat
+                        .outputs
+                        .iter()
+                        .map(|name| toml::Value::String(name.clone()))
+                        .collect();
+                    pt.insert("outputs".to_owned(), toml::Value::Array(arr));
+                }
                 plats_table.insert(sys.clone(), toml::Value::Table(pt));
             }
             table.insert("platforms".to_owned(), toml::Value::Table(plats_table));
@@ -365,10 +409,7 @@ pub fn generate_symlink_join_expr(
     write_line(&mut expr, format_args!("  name = \"malm-env\";"));
     write_line(&mut expr, format_args!("  paths = ["));
     for r in refs {
-        let (commit, attr_name) = r.commit_and_attr_for(system);
-        let idx = commit_index(&commits, commit);
-        let attr = nix_attr_access(&format!("pkgs_{idx}"), attr_name)?;
-        write_line(&mut expr, format_args!("    ({attr})"));
+        emit_ref_outputs(&mut expr, r, system, &commits)?;
     }
     write_line(&mut expr, format_args!("  ];"));
     expr.push_str("}\n");
@@ -440,10 +481,7 @@ fn write_package_list(
 ) -> Result<(), BackendError> {
     write_line(out, format_args!("  {binding} = ["));
     for r in refs.iter().filter(|r| r.kind == kind) {
-        let (commit, attr_name) = r.commit_and_attr_for(system);
-        let idx = commit_index(commits, commit);
-        let attr = nix_attr_access(&format!("pkgs_{idx}"), attr_name)?;
-        write_line(out, format_args!("    ({attr})"));
+        emit_ref_outputs(out, r, system, commits)?;
     }
     write_line(out, format_args!("  ];"));
     Ok(())
@@ -453,13 +491,47 @@ fn unique_commits(system: &str, refs: &[NixLockedRef]) -> Result<Vec<String>, Ba
     let mut set = BTreeSet::new();
     let mut ordered = Vec::new();
     for r in refs {
-        let (commit, _) = r.commit_and_attr_for(system);
+        let (commit, _) = r.commit_and_attr_for(system)?;
         validate_commit(commit)?;
         if set.insert(commit.to_owned()) {
             ordered.push(commit.to_owned());
         }
     }
     Ok(ordered)
+}
+
+fn emit_ref_outputs(
+    out: &mut String,
+    r: &NixLockedRef,
+    system: &str,
+    commits: &[String],
+) -> Result<(), BackendError> {
+    let (commit, attr_name) = r.commit_and_attr_for(system)?;
+    let idx = commit_index(commits, commit);
+    let attr = nix_attr_access(&format!("pkgs_{idx}"), attr_name)?;
+    let outputs = r.outputs_for(system);
+    if outputs.is_empty() {
+        write_line(out, format_args!("    ({attr})"));
+        return Ok(());
+    }
+    for output in outputs {
+        let selected = output_ref(&attr, output)?;
+        write_line(out, format_args!("    ({selected})"));
+    }
+    Ok(())
+}
+
+fn output_ref(attr: &str, output: &str) -> Result<String, BackendError> {
+    if output.is_empty()
+        || !output
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+    {
+        return Err(BackendError::Realize(format!(
+            "invalid Nix output name `{output}`"
+        )));
+    }
+    Ok(format!("{attr}.\"{output}\""))
 }
 
 fn commit_index(commits: &[String], commit: &str) -> usize {
@@ -621,6 +693,51 @@ mod tests {
 
     const COMMIT_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const COMMIT_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn emits_explicit_output_selections_for_multi_output_packages() {
+        let refs = vec![NixLockedRef {
+            name: "openssl".to_owned(),
+            kind: PackageKind::Tool,
+            commit: COMMIT_A.to_owned(),
+            attr: "openssl".to_owned(),
+            platforms: BTreeMap::from([(
+                "x86_64-linux".to_owned(),
+                super::NixPlatformRef {
+                    commit: COMMIT_A.to_owned(),
+                    attr: "openssl".to_owned(),
+                    store_paths: Vec::new(),
+                    outputs: vec!["bin".to_owned(), "out".to_owned()],
+                },
+            )]),
+        }];
+        let join = generate_symlink_join_expr("x86_64-linux", &refs).unwrap();
+        assert!(join.contains("pkgs_0.\"openssl\".\"bin\""));
+        // The bare attribute is `openssl.bin`, so `out` has to be spelled out.
+        assert!(join.contains("pkgs_0.\"openssl\".\"out\""));
+        let shell = generate_mk_shell_expr("x86_64-linux", &refs).unwrap();
+        assert!(shell.contains("pkgs_0.\"openssl\".\"bin\""));
+    }
+
+    #[test]
+    fn rejects_missing_platform_metadata_for_current_system() {
+        let refs = vec![NixLockedRef {
+            name: "openssl".to_owned(),
+            kind: PackageKind::Tool,
+            commit: COMMIT_A.to_owned(),
+            attr: "openssl".to_owned(),
+            platforms: BTreeMap::from([(
+                "aarch64-darwin".to_owned(),
+                super::NixPlatformRef {
+                    commit: COMMIT_B.to_owned(),
+                    attr: "openssl".to_owned(),
+                    store_paths: Vec::new(),
+                    outputs: Vec::new(),
+                },
+            )]),
+        }];
+        assert!(generate_symlink_join_expr("x86_64-linux", &refs).is_err());
+    }
 
     #[test]
     fn generates_symlink_join_and_mk_shell_expressions() {

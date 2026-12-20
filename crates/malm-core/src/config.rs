@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::gc::{DurationError, GcConfig, ResolvedGcConfig};
 use crate::shell::{is_reserved_env_name, is_valid_shell_ident};
 use crate::version::{VersionError, VersionReq};
 
@@ -50,6 +51,9 @@ pub enum ConfigError {
     /// Disallowed high-risk environment variable inside `[env]`.
     #[error("environment variable `{0}` is blocked in [env] for security")]
     BlockedEnvKey(String),
+    /// Invalid duration string in `[gc]`.
+    #[error("invalid [gc] duration: {0}")]
+    InvalidGcDuration(#[from] DurationError),
 }
 
 /// Environment variables that cannot be set via `[env]` in `malm.toml` to prevent
@@ -62,6 +66,27 @@ const BLOCKED_ENV_KEYS: &[&str] = &[
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
     "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "PYTHONSTARTUP",
+    "NODE_OPTIONS",
+    "PERL5OPT",
+    "RUBYOPT",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "GIT_EXEC_PATH",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_PROXY_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "OPENSSL_CONF",
+    "GCONV_PATH",
+    "HOSTALIASES",
+    "LOCALDOMAIN",
+    "RES_OPTIONS",
+    "CDPATH",
     "PROMPT_COMMAND",
     "BASH_ENV",
     "ENV",
@@ -158,6 +183,9 @@ pub struct ConfigFile {
     /// Extra environment variables exported when the environment is active.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Automatic cleanup policy (global `config.toml` only; ignored in project `malm.toml`).
+    #[serde(skip_serializing_if = "GcConfig::is_empty")]
+    pub gc: GcConfig,
 }
 
 fn is_default_settings(settings: &Settings) -> bool {
@@ -206,6 +234,8 @@ pub struct ResolvedConfig {
     pub libraries: BTreeMap<String, ResolvedToolSpec>,
     /// Merged environment variables.
     pub env: BTreeMap<String, String>,
+    /// Resolved automatic cleanup policy (from global config only).
+    pub gc: ResolvedGcConfig,
 }
 
 impl ResolvedConfig {
@@ -252,12 +282,18 @@ impl ResolvedConfig {
             }
         }
 
+        let gc = match global {
+            Some(g) => ResolvedGcConfig::resolve(&g.gc)?,
+            None => ResolvedGcConfig::default(),
+        };
+
         Ok(Self {
             default_backend,
             auto_build,
             tools,
             libraries,
             env,
+            gc,
         })
     }
 

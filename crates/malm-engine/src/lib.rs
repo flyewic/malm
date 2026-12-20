@@ -12,6 +12,7 @@ use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use malm_backend::{BackendError, BackendRegistry, RealizeRequest, ResolveContext, SearchResult};
 use malm_core::config::{
@@ -21,6 +22,7 @@ use malm_core::edit;
 use malm_core::env::{
     ENV_DIFF_VAR, ENV_HASH_VAR, EnvPatch, EnvState, EnvStateError, compute_transition,
 };
+use malm_core::gc::ResolvedGcConfig;
 use malm_core::hash::compute_env_key;
 use malm_core::lockfile::{LockedPackage, Lockfile, LockfileError, PackageKind};
 use malm_core::shell::{Shell, render_mutations};
@@ -29,7 +31,10 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 use tracing::{debug, warn};
 
-use crate::cache::{CACHE_SCHEMA_VERSION, CachedEnv, EnvCache, GcReport};
+use crate::cache::{
+    CACHE_SCHEMA_VERSION, CachedEnv, CleanOptions, CleanReport, EnvCache, EnvSource,
+    create_private_dir,
+};
 use crate::discovery::{
     DiscoveredEnv, DiscoveredLayer, RawDiscovered, RawLayer, discover_global, discover_raw,
     find_nearest_config,
@@ -97,6 +102,14 @@ pub enum EngineError {
         name: String,
         /// Config that declares it.
         path: PathBuf,
+    },
+    /// Config or lockfile exceeded the safe size limit.
+    #[error("file `{}` is larger than {limit} bytes", path.display())]
+    ConfigTooLarge {
+        /// Path to the oversized file.
+        path: PathBuf,
+        /// Largest accepted size in bytes.
+        limit: usize,
     },
     /// Config or lockfile contained invalid UTF-8.
     #[error("file `{}` is not valid UTF-8: {source}", path.display())]
@@ -200,7 +213,11 @@ impl fmt::Debug for Engine {
 impl Engine {
     /// Creates an [`Engine`] with an already-constructed [`BackendRegistry`].
     pub fn new(paths: MalmPaths, registry: BackendRegistry) -> Self {
-        let cache = EnvCache::new(paths.envs_dir(), paths.gcroots_dir());
+        let cache = EnvCache::new(
+            paths.cache_dir.clone(),
+            paths.envs_dir(),
+            paths.gcroots_dir(),
+        );
         let cell = OnceLock::new();
         drop(cell.set(registry));
         Self {
@@ -218,7 +235,11 @@ impl Engine {
     where
         F: Fn(&Path) -> BackendRegistry + Send + Sync + 'static,
     {
-        let cache = EnvCache::new(paths.envs_dir(), paths.gcroots_dir());
+        let cache = EnvCache::new(
+            paths.cache_dir.clone(),
+            paths.envs_dir(),
+            paths.gcroots_dir(),
+        );
         Self {
             paths,
             cache,
@@ -337,10 +358,12 @@ impl Engine {
     /// Returns [`EngineError`] if no config is found, or resolution/realization fails. Files are only written once the environment has been built.
     pub fn install(&self, cwd: &Path) -> Result<InstallSummary, EngineError> {
         let target = self.nearest_config(cwd)?;
-        let _lock = self.lock_config(&target)?;
+        let guard = self.lock_config(&target)?;
         let raw = discover_raw(&self.paths, cwd)?;
         let (_, summary) =
             self.commit(raw.parse()?, SyncMode::LockMissing, &[], ConfigWrite::Keep)?;
+        drop(guard);
+        self.maybe_auto_gc();
         Ok(summary)
     }
 
@@ -352,7 +375,7 @@ impl Engine {
     /// from another config, or realization fails.
     pub fn update(&self, cwd: &Path, packages: &[String]) -> Result<InstallSummary, EngineError> {
         let target = self.nearest_config(cwd)?;
-        let _lock = self.lock_config(&target)?;
+        let guard = self.lock_config(&target)?;
         let discovered = discover_raw(&self.paths, cwd)?.parse()?;
         for name in packages {
             let owner = discovered.layers.iter().rfind(|layer| {
@@ -376,6 +399,8 @@ impl Engine {
             packages,
             ConfigWrite::Keep,
         )?;
+        drop(guard);
+        self.maybe_auto_gc();
         Ok(summary)
     }
 
@@ -428,6 +453,7 @@ impl Engine {
         )?;
         drop(guard);
         self.rebuild_project(inheriting);
+        self.maybe_auto_gc();
         Ok(summary)
     }
 
@@ -527,7 +553,7 @@ impl Engine {
     ) -> Result<EnvPatch, EngineError> {
         let default_backend = self.default_backend_name();
         let ctx = ResolveContext::default();
-        let _gc_lock = self.lock_gc_shared()?;
+        let gc_lock = self.lock_gc_shared()?;
         let mut locked = Vec::with_capacity(specs.len());
 
         for spec in specs {
@@ -546,8 +572,6 @@ impl Engine {
         let env_key = compute_env_key(&[("ephemeral", &key_payload)]);
 
         if let Some(cached) = self.cache.read_valid(&env_key) {
-            // Rewriting the entry refreshes the timestamp that `malm cache gc` goes by.
-            self.cache.write(&cached)?;
             return Ok(cached.patch);
         }
 
@@ -555,11 +579,18 @@ impl Engine {
         let cached = CachedEnv {
             version: CACHE_SCHEMA_VERSION,
             env_key,
-            config_path: None,
+            source: EnvSource::Ephemeral {
+                packages: locked
+                    .iter()
+                    .map(|p| format!("{}@{}", p.name, p.resolved_version))
+                    .collect(),
+            },
             patch: patch.clone(),
             gc_roots,
         };
         self.cache.write(&cached)?;
+        drop(gc_lock);
+        self.maybe_auto_gc();
         Ok(patch)
     }
 
@@ -646,31 +677,59 @@ impl Engine {
         }
     }
 
-    /// Prunes superseded cache entries and orphaned GC roots, waiting for running builds first.
+    /// Runs granular cleanup of cached environments, GC roots, and index files, waiting for running
+    /// builds first.
     ///
     /// # Errors
     ///
     /// Returns [`EngineError`] if cache cleanup fails.
-    pub fn cache_gc(&self) -> Result<GcReport, EngineError> {
+    pub fn clean(&self, opts: &CleanOptions) -> Result<CleanReport, EngineError> {
         let lock = self.open_lock("gc")?;
         ignore_unsupported(lock.lock())?;
-        Ok(self.cache.gc(&|config_path, env_key| {
-            self.current_key(config_path)
-                .is_some_and(|key| key == env_key)
-        })?)
+        Ok(self.cache.clean(&self.paths, opts)?)
     }
 
-    /// Returns the env key `config_path` asks for right now, or `None` if the config is gone.
-    fn current_key(&self, config_path: &Path) -> Option<String> {
-        if !config_path.is_file() {
-            return None;
+    /// Loads the resolved global `[gc]` policy from `~/.config/malm/config.toml`.
+    pub fn global_gc_config(&self) -> ResolvedGcConfig {
+        let global = self.paths.global_config_file();
+        if let Ok(raw) = fs::read_to_string(global)
+            && let Ok(cfg) = ConfigFile::from_toml_str(&raw)
+            && let Ok(gc) = ResolvedGcConfig::resolve(&cfg.gc)
+        {
+            return gc;
         }
-        if config_path == self.paths.global_config_file() {
-            return discover_global(&self.paths).ok().map(|raw| raw.env_key);
+        ResolvedGcConfig::default()
+    }
+
+    /// Runs automatic cleanup opportunistically on cold-path commands if `[gc].enabled = true`
+    /// and `[gc].interval` has elapsed since the last run. Never called on `hook-env`.
+    ///
+    /// Callers must have dropped their own locks. If another process is building, cleanup is left
+    /// to a later command.
+    fn maybe_auto_gc(&self) {
+        let gc = self.global_gc_config();
+        if !gc.enabled {
+            return;
         }
-        discover_raw(&self.paths, config_path.parent()?)
-            .ok()
-            .map(|raw| raw.env_key)
+        let stamp = self.paths.cache_dir.join(".last-gc");
+        if let Ok(meta) = fs::metadata(&stamp)
+            && let Ok(modified) = meta.modified()
+            && let Ok(elapsed) = SystemTime::now().duration_since(modified)
+            && elapsed < gc.interval
+        {
+            return;
+        }
+        let Ok(lock) = self.open_lock("gc") else {
+            return;
+        };
+        if matches!(lock.try_lock(), Err(TryLockError::WouldBlock)) {
+            return;
+        }
+        drop(write_atomic(&stamp, b""));
+        let opts = CleanOptions::from_gc_config(&gc);
+        if let Err(err) = self.cache.clean(&self.paths, &opts) {
+            warn!(error = %err, "automatic cleanup failed");
+        }
     }
 
     fn default_backend_name(&self) -> String {
@@ -719,7 +778,7 @@ impl Engine {
     fn open_lock(&self, name: &str) -> Result<File, EngineError> {
         let dir = self.paths.locks_dir();
         let path = dir.join(format!("{name}.lock"));
-        fs::create_dir_all(&dir)
+        create_private_dir(&dir)
             .and_then(|()| {
                 File::options()
                     .create(true)
@@ -730,7 +789,7 @@ impl Engine {
             .map_err(|source| EngineError::IoPath { path, source })
     }
 
-    /// Keeps `malm cache gc` from deleting GC roots of a build that hasn't been cached yet.
+    /// Keeps `malm clean` from deleting GC roots of a build that hasn't been cached yet.
     fn lock_gc_shared(&self) -> Result<File, EngineError> {
         let lock = self.open_lock("gc")?;
         ignore_unsupported(lock.lock_shared())?;
@@ -835,11 +894,16 @@ impl Engine {
             &discovered.resolved.env,
         )?;
 
-        let closest = discovered.layers.last();
         let cached = CachedEnv {
             version: CACHE_SCHEMA_VERSION,
             env_key: discovered.env_key.clone(),
-            config_path: closest.map(|layer| layer.config_path.clone()),
+            source: EnvSource::Project {
+                config_paths: discovered
+                    .layers
+                    .iter()
+                    .map(|layer| layer.config_path.clone())
+                    .collect(),
+            },
             patch,
             gc_roots,
         };
@@ -927,6 +991,7 @@ fn resolve_section(
                 !refresh
                     && locked.backend == spec.backend
                     && locked.requested == spec.version.to_string()
+                    && spec.version.matches(&locked.resolved_version)
             })
             .cloned();
 
@@ -1171,6 +1236,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{ConfigTarget, EMPTY_HASH_PREFIX, Engine, EngineError, HookOutput, InstallSummary};
+    use crate::cache::CleanOptions;
     use crate::paths::MalmPaths;
 
     #[derive(Default)]
@@ -1313,6 +1379,15 @@ mod tests {
                 .unwrap();
             eval(&mut self.env, &out.script);
             out
+        }
+
+        fn ephemeral(&self, spec: &str) {
+            let spec = PackageSpec::parse(spec).unwrap();
+            drop(
+                self.engine
+                    .ephemeral_env(&[spec], PackageKind::Tool, None)
+                    .unwrap(),
+            );
         }
 
         fn use_tool(&self, dir: &Path, spec: &str) -> Result<InstallSummary, EngineError> {
@@ -1533,7 +1608,7 @@ mod tests {
     }
 
     #[test]
-    fn gc_drops_superseded_and_deleted_projects_only() {
+    fn clean_drops_superseded_and_deleted_projects_only() {
         let mut fx = Fixture::new();
         let kept = fx.project("kept", "[tools]\ndemo = \"1\"\n");
         fx.engine.install(&kept).unwrap();
@@ -1541,19 +1616,70 @@ mod tests {
         let gone = fx.project("gone", "[tools]\ndemo = \"1\"\n");
         fx.engine.install(&gone).unwrap();
         fs::remove_dir_all(&gone).unwrap();
-        fx.engine
-            .ephemeral_env(
-                &[PackageSpec::parse("demo").unwrap()],
-                PackageKind::Tool,
-                None,
-            )
-            .unwrap();
+        fx.ephemeral("demo");
 
-        let report = fx.engine.cache_gc().unwrap();
-        assert_eq!(report.removed_envs, 2);
-        assert_eq!(report.removed_gcroots, 2);
+        let stale = CleanOptions {
+            dry_run: true,
+            stale: true,
+            ..CleanOptions::default()
+        };
+        assert_eq!(fx.engine.clean(&stale).unwrap().removed_envs.len(), 2);
+        let stale = CleanOptions {
+            dry_run: false,
+            ..stale
+        };
+        assert_eq!(fx.engine.clean(&stale).unwrap().removed_envs.len(), 2);
+        assert_eq!(fx.engine.clean(&stale).unwrap().removed_envs.len(), 0);
         assert!(fx.prompt(&kept).notice.is_none());
         assert_eq!(fx.env[ENV_HASH_VAR].len(), 64);
+    }
+
+    #[test]
+    fn clean_supports_ignore_and_ephemeral_filters() {
+        let fx = Fixture::new();
+        let kept = fx.project("kept", "[tools]\ndemo = \"1\"\n");
+        fx.engine.install(&kept).unwrap();
+        fx.ephemeral("demo");
+        let opts = CleanOptions {
+            all: true,
+            ignore_repos: vec![kept.clone()],
+            ..CleanOptions::default()
+        };
+        assert_eq!(fx.engine.clean(&opts).unwrap().removed_envs.len(), 1);
+        assert!(fx.engine.doctor(&kept, &fx.env).cached);
+    }
+
+    #[test]
+    fn auto_gc_runs_after_every_command_releases_its_locks() {
+        let fx = Fixture::new();
+        fs::write(
+            fx.engine.paths().global_config_file(),
+            "[settings]\ndefault_backend = \"mock\"\n[gc]\nenabled = true\ninterval = \"0s\"\nstale = true\n",
+        )
+        .unwrap();
+        let dir = fx.project("p", "[tools]\ndemo = \"1\"\n");
+        let envs = || fs::read_dir(fx.engine.paths().envs_dir()).unwrap().count();
+
+        fx.engine.install(&dir).unwrap();
+        fx.use_tool(&dir, "other").unwrap();
+        assert_eq!(envs(), 1);
+        fx.state.has_new_release.store(true, Ordering::SeqCst);
+        fx.engine.update(&dir, &[]).unwrap();
+        assert_eq!(envs(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+        fx.ephemeral("demo");
+        assert_eq!(envs(), 1);
+    }
+
+    #[test]
+    fn a_missing_cache_entry_is_noticed_while_the_env_is_active() {
+        let mut fx = Fixture::new();
+        let dir = fx.project("p", "[tools]\ndemo = \"1\"\n");
+        fx.engine.install(&dir).unwrap();
+        fx.prompt(&dir);
+        fs::remove_dir_all(fx.engine.paths().envs_dir()).unwrap();
+        assert!(fx.prompt(&dir).notice.unwrap().contains("malm install"));
+        assert_eq!(fx.env["PATH"], "/usr/bin");
     }
 
     #[cfg(unix)]

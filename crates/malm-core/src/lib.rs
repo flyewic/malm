@@ -7,6 +7,7 @@
 pub mod config;
 pub mod edit;
 pub mod env;
+pub mod gc;
 pub mod hash;
 pub mod lockfile;
 pub mod shell;

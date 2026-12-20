@@ -1,7 +1,7 @@
 //! Hierarchical discovery of `malm.toml` and `malm.lock` files.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 
 use malm_core::config::{CONFIG_FILENAME, ConfigFile, LOCKFILE_FILENAME, ResolvedConfig};
@@ -10,6 +10,9 @@ use tracing::warn;
 
 use crate::EngineError;
 use crate::paths::MalmPaths;
+
+/// Maximum accepted size for a config or lockfile (protects the shell hot path).
+const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
 /// Raw unparsed config + lockfile bytes collected during fast-path discovery.
 #[derive(Debug, Clone)]
@@ -204,7 +207,12 @@ pub fn discover_raw(paths: &MalmPaths, cwd: &Path) -> Result<RawDiscovered, Engi
     while let Some(dir) = cursor {
         let config_path = dir.join(CONFIG_FILENAME);
         if is_trusted_dir(dir) && is_trusted_file(&config_path) {
-            ancestors.extend(read_layer(config_path, dir.join(LOCKFILE_FILENAME))?);
+            let lock_path = dir.join(LOCKFILE_FILENAME);
+            let lock_trusted = is_trusted_file(&lock_path);
+            ancestors.extend(read_layer(config_path, lock_path)?.map(|mut layer| {
+                layer.lock_bytes = layer.lock_bytes.filter(|_| lock_trusted);
+                layer
+            }));
         }
         cursor = dir.parent();
     }
@@ -253,9 +261,17 @@ fn is_trusted_dir(dir: &Path) -> bool {
     let Ok(meta) = fs::metadata(dir) else {
         return false;
     };
-    // Reject world-writable directories (e.g. `/tmp` itself) so another local user cannot plant
-    // `/tmp/malm.toml` for everyone. User-owned subdirectories inside `/tmp` (mode 0755/0700) pass.
-    (meta.mode() & 0o002) == 0
+    // Reject directories other users can write to (e.g. `/tmp` itself) and directories not owned by
+    // the current user so another local user cannot plant a config file.
+    if is_writable_by_others(&meta) {
+        return false;
+    }
+    if let Some(my_uid) = current_uid()
+        && meta.uid() != my_uid
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(not(unix))]
@@ -267,8 +283,15 @@ fn is_trusted_dir(_dir: &Path) -> bool {
 fn is_trusted_file(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let Ok(meta) = fs::metadata(path) else {
-        return true;
+        return false;
     };
+    if !meta.is_file() {
+        return false;
+    }
+    if is_writable_by_others(&meta) {
+        warn!(path = %path.display(), "ignoring config file that other users can write to");
+        return false;
+    }
     if let Some(my_uid) = current_uid()
         && meta.uid() != my_uid
     {
@@ -281,6 +304,25 @@ fn is_trusted_file(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_trusted_file(_path: &Path) -> bool {
     true
+}
+
+/// Group-writable is fine for the user's own group, since a umask of 002 is the default on distros
+/// that give every user a private group.
+#[cfg(unix)]
+fn is_writable_by_others(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let world = (meta.mode() & 0o002) != 0;
+    let group = (meta.mode() & 0o020) != 0;
+    world || (group && current_gid() != Some(meta.gid()))
+}
+
+#[cfg(unix)]
+fn current_gid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::metadata("/proc/self")
+        .ok()
+        .or_else(|| dirs::home_dir().and_then(|home| fs::metadata(home).ok()))
+        .map(|meta| meta.gid())
 }
 
 #[cfg(unix)]
@@ -299,7 +341,11 @@ fn current_uid() -> Option<u32> {
 /// Discovery probes every ancestor, so an unsearchable parent or a directory that happens to be
 /// called `malm.toml` must not break everything below it.
 fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
-    match fs::read(path) {
+    match read_limited(path) {
+        Ok(bytes) if bytes.len() > MAX_CONFIG_BYTES => Err(EngineError::ConfigTooLarge {
+            path: path.to_path_buf(),
+            limit: MAX_CONFIG_BYTES,
+        }),
         Ok(bytes) => Ok(Some(bytes)),
         Err(err)
             if matches!(
@@ -317,6 +363,16 @@ fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
             source,
         }),
     }
+}
+
+/// Reads at most one byte past [`MAX_CONFIG_BYTES`], so oversized files are never loaded whole.
+fn read_limited(path: &Path) -> std::io::Result<Vec<u8>> {
+    let limit = u64::try_from(MAX_CONFIG_BYTES).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 type LayerBytes<'a> = (&'a PathBuf, &'a Vec<u8>, &'a PathBuf, &'a Option<Vec<u8>>);
@@ -348,4 +404,34 @@ fn feed_file(hasher: &mut blake3::Hasher, path: &Path, bytes: &[u8]) {
     let data_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     hasher.update(&data_len.to_le_bytes());
     hasher.update(bytes);
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use tempfile::TempDir;
+
+    use super::find_nearest_config;
+
+    #[test]
+    fn trusts_own_group_but_not_world_writable_paths() {
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("malm.toml");
+        fs::write(&config, "").unwrap();
+        let set_mode =
+            |path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+
+        set_mode(tmp.path(), 0o775);
+        set_mode(config.as_path(), 0o664);
+        assert_eq!(find_nearest_config(tmp.path()), Some(config.clone()));
+
+        set_mode(config.as_path(), 0o666);
+        assert_eq!(find_nearest_config(tmp.path()), None);
+        set_mode(config.as_path(), 0o664);
+        set_mode(tmp.path(), 0o777);
+        assert_eq!(find_nearest_config(tmp.path()), None);
+    }
 }

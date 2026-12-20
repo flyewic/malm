@@ -18,19 +18,31 @@ test:
     cargo test --workspace
 
 build:
-    cargo build --release -p malm --target-dir target
+    cargo build --release -p malm
 
 install: build
     #!/usr/bin/env bash
     set -euo pipefail
     bindir="${BINDIR:-${PREFIX:-${HOME}/.local}/bin}"
+    if [[ -z "$bindir" || "$bindir" != /* ]]; then
+      echo "error: install directory must be absolute (got '$bindir'); set PREFIX or BINDIR" >&2
+      exit 1
+    fi
+    target_dir="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+    if [[ -z "$target_dir" ]]; then
+      target_dir="${CARGO_TARGET_DIR:-target}"
+    fi
     install -d "$bindir"
-    install -m 755 target/release/malm "$bindir/malm"
+    install -m 755 "$target_dir/release/malm" "$bindir/malm"
 
 install-shell $shell="":
     #!/usr/bin/env bash
     set -euo pipefail
     bindir="${BINDIR:-${PREFIX:-${HOME}/.local}/bin}"
+    if [[ -z "$bindir" || "$bindir" != /* ]]; then
+      echo "error: install directory must be absolute (got '$bindir'); set PREFIX or BINDIR" >&2
+      exit 1
+    fi
     malm_bin="$bindir/malm"
     # Single-quote the binary path safely for POSIX/fish rc snippets.
     posix_bin="'${malm_bin//\'/\'\\\'\'}'"
@@ -49,22 +61,28 @@ install-shell $shell="":
         line="if [[ -x $posix_bin ]]; then eval \"\$($posix_bin activate zsh)\"; fi"
         mkdir -p "$rc_dir"
         touch "$rc"
-        if grep -Eq '^[[:space:]]*[^#]*malm["'\'']?[[:space:]]+activate[[:space:]]+zsh' "$rc"; then
+        if grep -Fxq "$line" "$rc"; then
           echo "malm zsh hook already present in $rc"
         else
-          printf '\n# malm\n%s\n' "$line" >> "$rc"
-          echo "added malm zsh hook to $rc (restart your shell or run: source $rc)"
+          tmp="$(mktemp)"
+          { grep -Ev 'malm.*activate[[:space:]]+zsh' "$rc" || true; printf '\n# malm\n%s\n' "$line"; } > "$tmp"
+          cat "$tmp" > "$rc"
+          rm -f "$tmp"
+          echo "updated malm zsh hook in $rc (restart your shell or run: source $rc)"
         fi
         ;;
       bash)
         rc="$HOME/.bashrc"
         line="if [[ -x $posix_bin ]]; then eval \"\$($posix_bin activate bash)\"; fi"
         touch "$rc"
-        if grep -Eq '^[[:space:]]*[^#]*malm["'\'']?[[:space:]]+activate[[:space:]]+bash' "$rc"; then
+        if grep -Fxq "$line" "$rc"; then
           echo "malm bash hook already present in $rc"
         else
-          printf '\n# malm\n%s\n' "$line" >> "$rc"
-          echo "added malm bash hook to $rc (restart your shell or run: source $rc)"
+          tmp="$(mktemp)"
+          { grep -Ev 'malm.*activate[[:space:]]+bash' "$rc" || true; printf '\n# malm\n%s\n' "$line"; } > "$tmp"
+          cat "$tmp" > "$rc"
+          rm -f "$tmp"
+          echo "updated malm bash hook in $rc (restart your shell or run: source $rc)"
         fi
         ;;
       fish)
@@ -85,6 +103,10 @@ uninstall:
     #!/usr/bin/env bash
     set -euo pipefail
     bindir="${BINDIR:-${PREFIX:-${HOME}/.local}/bin}"
+    if [[ -z "$bindir" || "$bindir" != /* ]]; then
+      echo "error: install directory must be absolute (got '$bindir'); set PREFIX or BINDIR" >&2
+      exit 1
+    fi
     malm_bin="$bindir/malm"
     rm -f "$malm_bin"
     posix_bin="'${malm_bin//\'/\'\\\'\'}'"

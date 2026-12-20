@@ -2,6 +2,8 @@
 #![expect(clippy::print_stdout, reason = "CLI output")]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 
 use anyhow::{Result, bail};
 use cargo_metadata::{DependencyKind, MetadataCommand};
@@ -38,6 +40,12 @@ pub(crate) fn run() -> Result<()> {
             continue;
         };
 
+        if !manifest_inherits_workspace_lints(pkg.manifest_path.as_std_path()) {
+            violations.push(format!(
+                "crate `{name}` does not declare `[lints] workspace = true`"
+            ));
+        }
+
         for dep in &pkg.dependencies {
             let dep_name = dep.name.as_str();
             if name == "malm-core"
@@ -66,6 +74,24 @@ pub(crate) fn run() -> Result<()> {
 
     println!("xtask deps: crate layering verified");
     Ok(())
+}
+
+fn manifest_inherits_workspace_lints(path: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return false;
+    };
+    let mut in_lints = false;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_lints = trimmed == "[lints]";
+            continue;
+        }
+        if in_lints && trimmed == "workspace = true" {
+            return true;
+        }
+    }
+    false
 }
 
 fn allowed_edges() -> BTreeMap<&'static str, Vec<&'static str>> {

@@ -112,13 +112,13 @@ pub fn render_activate(shell: Shell, exe: &str) -> String {
 
     match shell {
         Shell::Zsh => format!(
-            "_malm_hook() {{\n  eval \"$({quoted_exe} hook-env --shell zsh)\"\n}}\ntypeset -ag precmd_functions\nif (( ${{precmd_functions[(Ie)_malm_hook]}} == 0 )); then\n  precmd_functions=(_malm_hook \"${{precmd_functions[@]}}\")\nfi\n_malm_hook\n"
+            "_malm_hook() {{\n  eval \"$({quoted_exe} hook-env --shell zsh)\"\n}}\ntypeset -ag chpwd_functions precmd_functions\nif (( ${{chpwd_functions[(Ie)_malm_hook]}} == 0 )); then\n  chpwd_functions=(_malm_hook \"${{chpwd_functions[@]}}\")\nfi\nif (( ${{precmd_functions[(Ie)_malm_hook]}} == 0 )); then\n  precmd_functions=(_malm_hook \"${{precmd_functions[@]}}\")\nfi\n_malm_hook\n"
         ),
         Shell::Bash => format!(
             "_malm_hook() {{\n  local previous_exit_status=$?\n  eval \"$({quoted_exe} hook-env --shell bash)\"\n  return $previous_exit_status\n}}\nif [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then\n  _malm_has_hook=0\n  for _malm_pc in \"${{PROMPT_COMMAND[@]}}\"; do\n    if [[ \"$_malm_pc\" == \"_malm_hook\" ]]; then _malm_has_hook=1; break; fi\n  done\n  if (( _malm_has_hook == 0 )); then\n    PROMPT_COMMAND=(_malm_hook \"${{PROMPT_COMMAND[@]}}\")\n  fi\n  unset _malm_has_hook _malm_pc\nelse\n  _malm_pc=\"${{PROMPT_COMMAND:-}}\"\n  while [[ \"$_malm_pc\" == [[:space:]\\;]* ]]; do _malm_pc=\"${{_malm_pc#?}}\"; done\n  if [[ ! \"$_malm_pc\" =~ (^|[[:space:]\\;])_malm_hook($|[[:space:]\\;]) ]]; then\n    PROMPT_COMMAND=\"_malm_hook${{_malm_pc:+;$_malm_pc}}\"\n  fi\n  unset _malm_pc\nfi\n_malm_hook\n"
         ),
         Shell::Fish => format!(
-            "function _malm_hook --on-event fish_prompt --description 'malm prompt hook'\n  {quoted_exe} hook-env --shell fish | source\nend\n_malm_hook\n"
+            "function _malm_hook --on-variable PWD --on-event fish_prompt --description 'malm directory hook'\n  {quoted_exe} hook-env --shell fish | source\nend\n_malm_hook\n"
         ),
     }
 }
@@ -275,11 +275,11 @@ mod tests {
     fn renders_activate_hooks() {
         let zsh = render_activate(Shell::Zsh, "malm");
         assert!(zsh.contains("precmd_functions"));
-        assert!(!zsh.contains("chpwd_functions"));
+        assert!(zsh.contains("chpwd_functions"));
         assert!(render_activate(Shell::Bash, "malm").contains("PROMPT_COMMAND"));
         let fish = render_activate(Shell::Fish, "malm");
         assert!(fish.contains("--on-event fish_prompt"));
-        assert!(!fish.contains("--on-variable PWD"));
+        assert!(fish.contains("--on-variable PWD"));
     }
 
     #[test]
