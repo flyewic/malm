@@ -10,6 +10,7 @@ use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+use malm_backend::DiagnosticSeverity;
 use malm_core::config::{CONFIG_FILENAME, SCRIPT_FILENAME};
 use malm_core::env::{EnvLookup, EnvMutation, EnvPatch, compute_transition};
 use malm_core::gc::parse_duration;
@@ -31,7 +32,7 @@ use serde::Serialize;
 use crate::cli::{CleanArgs, RunArgs, render_completions};
 use crate::output::{
     AppError, OutputMode, Result, cyan, dim, engine_err_to_report, green_bold, print_json,
-    print_out, sanitize_terminal, with_spinner, write_raw_out, write_styled_out, yellow,
+    print_out, red_bold, sanitize_terminal, with_spinner, write_raw_out, write_styled_out, yellow,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +49,7 @@ pub(crate) fn cmd_init(format: InitFormat, mode: OutputMode) -> Result<ExitCode>
             "\
 # [settings]
 # default_backend = \"nix\"
+# default_task = \"test\"
 # auto_build = false
 
 [tools]
@@ -332,7 +334,8 @@ pub(crate) fn cmd_tasks(
                     .collect();
                 format!(" {}", formatted.join(" "))
             };
-            let label = format!("{name}{args_suffix}");
+            let marker = if task.default { " (default)" } else { "" };
+            let label = format!("{name}{args_suffix}{marker}");
             let desc = task.desc.as_deref().map_or_default(sanitize_terminal);
             (label, desc)
         })
@@ -380,6 +383,67 @@ pub(crate) fn cmd_check(engine: &Engine, mode: OutputMode) -> Result<ExitCode> {
         writeln!(out, "  {d}{}{d:#}", path.display())?;
     }
     print_out(&out)
+}
+
+pub(crate) fn cmd_validate(
+    engine: &Engine,
+    backend_override: Option<&str>,
+    mode: OutputMode,
+) -> Result<ExitCode> {
+    let cwd = current_dir()?;
+    let report = engine
+        .validate_project(&cwd, backend_override)
+        .map_err(engine_err_to_report)?;
+
+    if mode == OutputMode::Json {
+        print_json(&report)?;
+        return Ok(if report.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+
+    let green = green_bold();
+    let red = red_bold();
+    let warn = yellow();
+    let code = cyan();
+    let dimmed = dim();
+    let mut out = String::new();
+    let status = if report.ok {
+        format!("{green}valid{green:#}")
+    } else {
+        format!("{red}invalid{red:#}")
+    };
+    writeln!(
+        out,
+        "{status} {} tools, {} libraries, {} tasks {dimmed}(backends: {}){dimmed:#}",
+        report.tools,
+        report.libraries,
+        report.tasks,
+        report.backends.join(", "),
+    )?;
+    for path in &report.config_files {
+        writeln!(out, "  {dimmed}{}{dimmed:#}", path.display())?;
+    }
+    for diag in &report.diagnostics {
+        let label = match diag.severity {
+            DiagnosticSeverity::Error => format!("{red}error{red:#}"),
+            DiagnosticSeverity::Warning => format!("{warn}warn{warn:#}"),
+        };
+        writeln!(
+            out,
+            "  {label} {code}[{}]{code:#} {}",
+            sanitize_terminal(&diag.code),
+            sanitize_terminal(&diag.message),
+        )?;
+    }
+    write_styled_out(&out)?;
+    Ok(if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -494,7 +558,7 @@ pub(crate) fn cmd_run(engine: &Engine, args: &RunArgs, mode: OutputMode) -> Resu
         TaskDepsMode::IncludeDeps
     };
     let plan = engine
-        .plan_task_run(&cwd, &args.task, &args.args, deps_mode)
+        .plan_task_run(&cwd, args.task.as_deref(), &args.args, deps_mode)
         .map_err(engine_err_to_report)?;
 
     if args.dry_run {

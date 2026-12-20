@@ -59,8 +59,11 @@ malm use --lib openssl@3.6 pkg-config@latest
 malm install
 malm list                  # list active tools and libraries
 malm check                 # validate configs, typecheck malm.luau, check task DAG
-malm tasks                 # list declared tasks
+malm validate              # check backend compatibility, host readiness, and lockfile checksums
+malm validate --backend aqua # test project compatibility against aqua backend
+malm tasks                 # list declared tasks (selected default is marked)
 malm run test              # run task + dependencies inside the project env
+malm run                   # run [settings].default_task
 malm types --setup         # write .malm/malm.luau + .luaurc for Zed/VS Code/Neovim
 malm explain [topic]       # inspect docs for malm.luau, task, ctx, malm.toml, gc, etc.
 malm shell node@22

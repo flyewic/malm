@@ -213,6 +213,10 @@ function M.set_backend(name)
     _state.settings.default_backend = name
 end
 
+function M.set_default_task(name)
+    _state.settings.default_task = name
+end
+
 function M.add_tool(name, version, opts)
     local pkg_name, pkg_spec = parse_pkg(name, version, opts)
     _state.tools[pkg_name] = pkg_spec
@@ -738,6 +742,7 @@ return malm.config({})
 local malm = require("@malm")
 
 malm.set_backend("nix")
+malm.set_default_task("build")
 malm.add_tool("ripgrep", "15.2")
 malm.add_tools({ "fd@latest" })
 malm.add_library("openssl", "3.6")
@@ -767,6 +772,7 @@ end)
         };
         let cfg = eval_malm_luau(script, "malm.luau", &linux_ctx).unwrap();
         assert_eq!(cfg.settings.default_backend.as_deref(), Some("nix"));
+        assert_eq!(cfg.settings.default_task.as_deref(), Some("build"));
         assert_eq!(cfg.tools["ripgrep"], ToolSpec::Simple("15.2".into()));
         assert_eq!(cfg.tools["fd"], ToolSpec::Simple("latest".into()));
         assert_eq!(cfg.libraries["openssl"], ToolSpec::Simple("3.6".into()));

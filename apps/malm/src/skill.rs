@@ -17,14 +17,16 @@ Use `--json` on any inspection or mutation command for structured machine-readab
 - `malm install`: resolve unlocked packages, update `malm.lock`, realize backends, populate cache.
 - `malm update [pkg...]`: re-resolve version prefixes against backend indexes and rebuild.
 - `malm list` (alias `ls`): list tools and libraries declared in the active environment, with requested/locked versions and source configs.
-- `malm run <task> [args...] [-- <passthrough...>]`: run a task (and its DAG dependencies) inside the project's resolved environment.
+- `malm run [task] [args...] [-- <passthrough...>]`: run a task (and its DAG dependencies) inside the project's resolved environment.
+  - With no `task`, runs `[settings].default_task` (or `malm.set_default_task(name)` in `malm.luau`).
   - Flags: `--dry-run`, `--yes` / `-y` (skip `confirm` prompts), `--no-deps`.
   - Positional args or `name=value` pairs bind to `{{name}}` placeholders in task commands; trailing `-- ...` args forward as `$@`.
-- `malm tasks [--all]`: list tasks declared in `malm.toml` or `malm.luau` (`--all` includes `private = true` tasks).
+- `malm tasks [--all]`: list tasks declared in `malm.toml` or `malm.luau` (`--all` includes `private = true` tasks; the selected default is marked `(default)`).
 - `malm check`: validate `malm.toml`, statically typecheck `malm.luau`, and verify the task dependency graph is acyclic.
+- `malm validate [--backend <name>]`: validate configs, Luau types, task DAG, backend compatibility (`[tools]` vs `[libraries]`), host readiness (e.g. `nix` availability), and `malm.lock` checksum integrity. Pass `--backend aqua|brew|nix` to test compatibility against a specific backend without editing configs.
 - `malm types [--setup]`: print `@malm` Luau type definitions (with `---` hover docs), or with `--setup` write `.malm/malm.luau` and `.luaurc` so Zed/VS Code/Neovim (`luau-lsp`) resolve `require("@malm")` automatically.
 - `malm explain [topic]`: inspect authoritative API and schema docs generated directly from `@malm` Luau types and `docs/*.md`.
-  - Topics: `malm.luau` (`luau`), `malm.luau.task` (`task`), `malm.luau.ctx` (`ctx`), `malm.luau.ctx.fs` (`ctx.fs`, `fs`), `malm.luau.ctx.path` (`ctx.path`, `path`), `malm.toml` (`toml`), `env`, `gc`, `versions`, plus any Luau type name (`ExecResult`, `TaskSpec`, `MalmConfig`, `ToolSpec`, etc.).
+  - Topics: `malm.luau` (`luau`), `malm.luau.task` (`task`), `malm.luau.ctx` (`ctx`), `malm.luau.ctx.fs` (`ctx.fs`, `fs`), `malm.luau.ctx.path` (`ctx.path`, `path`), `malm.toml` (`toml`), `backends` (`nix`, `aqua`, `brew`), `env`, `gc`, `versions`, plus any Luau type name (`ExecResult`, `TaskSpec`, `MalmConfig`, `ToolSpec`, etc.).
   - Run `malm explain` (or `malm --json explain`) to list all topics and types with their source paths.
 - `malm help [subcommand]`: print top-level or subcommand usage help.
 - `malm shell <pkg[@ver]>...`: launch an ephemeral interactive subshell with those packages.
@@ -47,6 +49,7 @@ Security: `auto_build` and `[gc]` are honored ONLY in the global config, high-ri
 ```toml
 [settings]
 default_backend = "nix"
+default_task = "test" # optional: bare `malm run` executes this task
 auto_build = false # global-only
 
 [tools]
@@ -88,7 +91,7 @@ older_than = "1d"
 ### Programmable `malm.luau` (Type-Checked Luau, `xmake`-style DSL)
 
 `malm.luau` imports `local malm = require("@malm")` and calls builder functions directly (no `return` required):
-- Environment & packages: `malm.set_backend(name)`, `malm.add_tool(name, ver?, opts?)`, `malm.add_tools({ "pkg@ver", ... } | { pkg = "ver" })`, `malm.add_library(name, ver?, opts?)`, `malm.add_libraries(...)`, `malm.set_env(k, v)`, `malm.set_envs({ ... })`, `malm.is_os(os)`, `malm.is_arch(arch)`.
+- Environment & packages: `malm.set_backend(name)`, `malm.set_default_task(name)`, `malm.add_tool(name, ver?, opts?)`, `malm.add_tools({ "pkg@ver", ... } | { pkg = "ver" })`, `malm.add_library(name, ver?, opts?)`, `malm.add_libraries(...)`, `malm.set_env(k, v)`, `malm.set_envs({ ... })`, `malm.is_os(os)`, `malm.is_arch(arch)`.
 - Tasks: `malm.task(name, function(t) ... end)` with `t.desc`, `t.depends(...)`, `t.env(k, v)`, `t.dir(path)`, `t.arg(name, { default?, desc? })`, `t.confirm()`, `t.private()`, `t.run(cmd)`, and `t.on_run(function(ctx) ... end)`.
 - `TaskContext` (`ctx` in `on_run`): `ctx.os`, `ctx.arch`, `ctx.cwd`, `ctx.args`, `ctx.passthrough`, `ctx.env(name)`, `ctx.exec(cmd)`, `ctx.try_exec(cmd)`, `ctx.capture(cmd)`, `ctx.try_capture(cmd)`, `ctx.fs.{exists,is_file,is_dir,read,write,mkdir,remove,copy,chmod}`, `ctx.path.{join,basename,dirname}`, `ctx.print`, `ctx.eprint`.
 - Run `malm types --setup` (done automatically by `malm init --luau`) to write `.malm/malm.luau` and `.luaurc` for full `--!strict` autocomplete in Zed, VS Code, and Neovim.
@@ -100,6 +103,7 @@ local malm = require("@malm")
 malm.add_tools({ "ripgrep@15.2", "fd@latest" })
 malm.add_libraries({ "openssl@3.6", "pkg-config@latest" })
 malm.set_env("RUST_LOG", "info")
+malm.set_default_task("build")
 
 if malm.is_os("linux") then
     malm.add_library("alsa", "1.2")
@@ -123,10 +127,11 @@ end)
 ## Tips for Agents
 
 - Use `malm --json explain [topic]` (e.g. `malm --json explain task`, `malm --json explain ctx.fs`, `malm --json explain malm.toml`) instead of guessing field names or Luau signatures; it reads directly from the `@malm` type definitions and `docs/*.md`.
-- Prefer `malm --json doctor`, `malm --json list`, `malm --json check`, `malm --json tasks`, `malm --json run <task> --dry-run`, `malm --json install`, `malm --json clean --dry-run`, `malm --json search <q>`, and `malm --json versions <pkg>` when parsing output programmatically.
+- Prefer `malm --json doctor`, `malm --json list`, `malm --json check`, `malm --json validate`, `malm --json tasks`, `malm --json run <task> --dry-run`, `malm --json install`, `malm --json clean --dry-run`, `malm --json search <q>`, and `malm --json versions <pkg>` when parsing output programmatically.
 - Run `malm check` after editing `malm.toml` or `malm.luau` to catch Luau type errors, unknown fields, and task dependency cycles immediately.
 - In `malm.luau`, Luau has no `0o755` octal literals; pass hex (e.g. `0x1ed` for `0755`) to `ctx.fs.chmod`.
 - Use `malm run <task> --yes` in non-interactive sessions when a task sets `confirm = true`.
+- Set `[settings].default_task` in `malm.toml` (or `malm.set_default_task("name")` in `malm.luau`) so bare `malm run` executes that task; `malm tasks` marks it `(default)`.
 - Use `malm x <pkg>@<ver> -- <cmd>` to run a tool at a specific version without modifying `malm.toml`.
 - `malm clean --dry-run` is safe and never deletes files.
 "#;

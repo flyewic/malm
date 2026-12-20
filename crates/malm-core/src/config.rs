@@ -61,6 +61,9 @@ pub enum ConfigError {
     /// Invalid task definition in `[tasks]` or `malm.luau`.
     #[error(transparent)]
     Task(#[from] TaskError),
+    /// `[settings].default_task` references a task that is not declared.
+    #[error("default task `{0}` is not declared in `[tasks]` or `malm.luau`")]
+    UnknownDefaultTask(String),
 }
 
 /// Environment variables that cannot be set via `[env]` in `malm.toml` to prevent
@@ -125,6 +128,9 @@ pub struct Settings {
     /// Whether `hook-env` should automatically build uncached environments on `cd`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_build: Option<bool>,
+    /// Task run when `malm run` is invoked without a task name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_task: Option<String>,
 }
 
 /// A tool or library entry in `malm.toml`.
@@ -246,6 +252,8 @@ pub struct ResolvedConfig {
     pub env: BTreeMap<String, String>,
     /// Merged project tasks.
     pub tasks: BTreeMap<String, TaskSpec>,
+    /// Default task selected via `[settings].default_task`.
+    pub default_task: Option<String>,
     /// Resolved automatic cleanup policy (from global config only).
     pub gc: ResolvedGcConfig,
 }
@@ -259,6 +267,7 @@ impl Default for ResolvedConfig {
             libraries: BTreeMap::new(),
             env: BTreeMap::new(),
             tasks: BTreeMap::new(),
+            default_task: None,
             gc: ResolvedGcConfig::default(),
         }
     }
@@ -319,6 +328,23 @@ impl ResolvedConfig {
             task.validate(name)?;
             self.tasks.insert(name.clone(), task.clone());
         }
+        if let Some(default_task) = &layer.settings.default_task {
+            self.default_task = Some(default_task.clone());
+        }
+        Ok(())
+    }
+
+    /// Verifies that the configured `default_task` exists in the merged task map.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::UnknownDefaultTask`] if `default_task` is empty or undeclared.
+    pub fn validate_default_task(&self) -> Result<(), ConfigError> {
+        if let Some(name) = &self.default_task
+            && (name.is_empty() || !self.tasks.contains_key(name))
+        {
+            return Err(ConfigError::UnknownDefaultTask(name.clone()));
+        }
         Ok(())
     }
 
@@ -342,6 +368,7 @@ impl ResolvedConfig {
         for layer in project_layers {
             resolved.apply_project_layer(layer)?;
         }
+        resolved.validate_default_task()?;
         Ok(resolved)
     }
 
@@ -423,6 +450,28 @@ FOO = "project"
         assert_eq!(merged.libraries["openssl"].backend, "custom");
         assert_eq!(merged.env["EDITOR"], "nvim");
         assert_eq!(merged.env["FOO"], "project");
+    }
+
+    #[test]
+    fn resolves_default_task_and_rejects_unknown() {
+        let project = ConfigFile::from_toml_str(
+            r#"
+[settings]
+default_task = "test"
+
+[tasks.test]
+run = "echo ok"
+"#,
+        )
+        .unwrap();
+        let merged = ResolvedConfig::merge(None, &[project]).unwrap();
+        assert_eq!(merged.default_task.as_deref(), Some("test"));
+
+        let missing = ConfigFile::from_toml_str("[settings]\ndefault_task = \"nope\"\n").unwrap();
+        assert!(matches!(
+            ResolvedConfig::merge(None, &[missing]),
+            Err(super::ConfigError::UnknownDefaultTask(name)) if name == "nope"
+        ));
     }
 
     #[test]

@@ -14,7 +14,8 @@ use std::process::Command;
 
 use log::{debug, warn};
 use malm_backend::{
-    Backend, BackendError, RealizeRequest, RealizedEnv, ResolveContext, SearchResult,
+    Backend, BackendDiagnostic, BackendError, RealizeRequest, RealizedEnv, ResolveContext,
+    SearchResult,
 };
 use malm_core::env::EnvPatch;
 use malm_core::lockfile::{LockedPackage, PackageKind};
@@ -284,6 +285,45 @@ impl Backend for NixBackend {
             patch,
             gc_roots: vec![profile_link],
         })
+    }
+
+    fn check_host(&self) -> Vec<BackendDiagnostic> {
+        let has_nix = Command::new("nix")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if has_nix {
+            Vec::new()
+        } else {
+            vec![BackendDiagnostic::error(
+                "missing_nix",
+                "`nix` binary not found on PATH; install Nix or switch `default_backend` to `aqua` (tools) or `brew`",
+            )]
+        }
+    }
+
+    fn validate_locked(&self, pkg: &LockedPackage) -> Vec<BackendDiagnostic> {
+        let mut diags = Vec::new();
+        match NixLockedRef::from_locked(pkg) {
+            Ok(locked) => {
+                if !locked.platforms.contains_key(&self.system) {
+                    diags.push(BackendDiagnostic::error(
+                        "missing_platform",
+                        format!(
+                            "`{}` has no locked Nix metadata for current system `{}`",
+                            pkg.name, self.system
+                        ),
+                    ));
+                }
+            }
+            Err(err) => {
+                diags.push(BackendDiagnostic::error(
+                    "invalid_lock_entry",
+                    format!("`{}` has invalid Nix lock metadata: {err}", pkg.name),
+                ));
+            }
+        }
+        diags
     }
 }
 

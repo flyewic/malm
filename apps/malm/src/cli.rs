@@ -21,6 +21,7 @@ Commands:
   run          Run a declared task (and its dependencies) inside the project environment
   tasks        List tasks declared in `malm.toml` or `malm.luau`
   check        Validate `malm.toml`, typecheck `malm.luau`, and check the task DAG
+  validate     Validate config, backend compatibility, host readiness, and lockfile checksums
   types        Print `@malm` Luau types (or `--setup` to configure `.luaurc` for editors)
   explain      Show reference docs for `malm.luau`, `malm.toml`, `task`, `ctx`, and more
   shell        Launch an ephemeral subshell with the requested packages
@@ -86,6 +87,9 @@ pub(crate) enum Commands {
         all: bool,
     },
     Check,
+    Validate {
+        backend: Option<String>,
+    },
     Types {
         setup: bool,
     },
@@ -129,7 +133,7 @@ pub(crate) enum Commands {
 
 #[derive(Debug, Default)]
 pub(crate) struct RunArgs {
-    pub(crate) task: String,
+    pub(crate) task: Option<String>,
     pub(crate) args: Vec<String>,
     pub(crate) dry_run: bool,
     pub(crate) yes: bool,
@@ -281,6 +285,7 @@ fn parse_subcommand<I: Iterator<Item = OsString>>(
             "Usage: malm check [--json]\n\nValidate `malm.toml`, typecheck `malm.luau`, and verify the task DAG.\n",
             Commands::Check,
         ),
+        "validate" => parse_validate(it),
         "types" => parse_types(it),
         "explain" => parse_explain(it),
         "doctor" => parse_no_args(
@@ -406,7 +411,7 @@ fn parse_run<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOut
             }
             "-h" | "--help" => {
                 return Ok(SubOutcome::Help(
-                    "Usage: malm run [OPTIONS] <TASK> [ARGS...] [-- <PASSTHROUGH>...]\n\nRun a task (and its dependencies) inside the project's resolved environment.\n\nOptions:\n      --dry-run   Print planned steps and commands without executing\n  -y, --yes       Skip interactive confirmation prompts\n      --no-deps   Run only the named task without its dependencies\n"
+                    "Usage: malm run [OPTIONS] [TASK] [ARGS...] [-- <PASSTHROUGH>...]\n\nRun a task (and its dependencies) inside the project's resolved environment.\nWith no TASK, runs the configured default task (`[settings].default_task`).\n\nOptions:\n      --dry-run   Print planned steps and commands without executing\n  -y, --yes       Skip interactive confirmation prompts\n      --no-deps   Run only the named task without its dependencies\n"
                         .to_owned(),
                 ));
             }
@@ -427,12 +432,7 @@ fn parse_run<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOut
         }
     }
 
-    let Some(task_name) = task else {
-        return Err(AppError::msg(
-            "missing task name (run `malm tasks` to list available tasks)",
-        ));
-    };
-    out.task = task_name;
+    out.task = task;
     Ok(SubOutcome::Cmd(Commands::Run(out)))
 }
 
@@ -777,6 +777,36 @@ fn parse_explain<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<Su
     Ok(SubOutcome::Cmd(Commands::Explain { topic }))
 }
 
+fn parse_validate<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut backend = None;
+    while let Some(arg) = it.next_str()? {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm validate [OPTIONS]\n\nValidate configs, Luau types, task DAG, backend compatibility, host readiness, and lockfile checksums.\n\nOptions:\n      --backend <NAME>   Test compatibility against a specific backend (`nix`, `aqua`, `brew`)\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            "--backend" => backend = Some(it.next_value("--backend")?),
+            s if s.starts_with("--backend=") => {
+                backend = s.strip_prefix("--backend=").map(ToOwned::to_owned);
+            }
+            s if s.starts_with('-') => {
+                return Err(AppError::msg(format!(
+                    "unexpected option `{s}` for `validate`"
+                )));
+            }
+            other => {
+                return Err(AppError::msg(format!(
+                    "unexpected argument `{other}` for `validate`"
+                )));
+            }
+        }
+    }
+    Ok(SubOutcome::Cmd(Commands::Validate { backend }))
+}
+
 fn parse_shell_pos<I: Iterator<Item = OsString>>(
     it: &mut ArgIter<I>,
     name: &str,
@@ -915,7 +945,7 @@ const BASH_COMPLETIONS: &str = r#"_malm() {
     local cur prev words cword
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local cmds="init use remove install update list run tasks check types explain shell x search versions activate completions hook-env doctor clean cache help"
+    local cmds="init use remove install update list run tasks check validate types explain shell x search versions activate completions hook-env doctor clean cache help"
     if [[ ${COMP_CWORD} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "${cmds} --json --skill --help --version" -- "${cur}") )
         return 0
@@ -931,7 +961,10 @@ const BASH_COMPLETIONS: &str = r#"_malm() {
             COMPREPLY=( $(compgen -W "-a --all --json" -- "${cur}") )
             ;;
         explain)
-            COMPREPLY=( $(compgen -W "malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml env gc versions luau task ctx ctx.fs ctx.path fs path toml --json" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml backends env gc versions luau task ctx ctx.fs ctx.path fs path toml --json" -- "${cur}") )
+            ;;
+        validate)
+            COMPREPLY=( $(compgen -W "--backend --json" -- "${cur}") )
             ;;
         help)
             COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
@@ -976,6 +1009,7 @@ _malm() {
         'run:Run a project task'
         'tasks:List project tasks'
         'check:Validate configs and typecheck malm.luau'
+        'validate:Validate backend compatibility, host readiness, and lockfile checksums'
         'types:Print malm.d.luau for luau-lsp'
         'explain:Show docs for malm.luau, malm.toml, task, ctx, and more'
         'shell:Launch an ephemeral subshell'
@@ -1017,7 +1051,10 @@ _malm() {
                     _arguments '(-a --all)'{-a,--all}'[Include private tasks]'
                     ;;
                 explain)
-                    _values 'topic' malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml env gc versions luau task ctx ctx.fs ctx.path fs path toml
+                    _values 'topic' malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml backends env gc versions luau task ctx ctx.fs ctx.path fs path toml
+                    ;;
+                validate)
+                    _arguments '--backend[Test compatibility against backend]:backend:(nix aqua brew)'
                     ;;
                 help)
                     _describe -t commands 'malm command' commands
@@ -1058,6 +1095,7 @@ complete -c malm -n '__fish_use_subcommand' -a 'list' -d 'List active tools and 
 complete -c malm -n '__fish_use_subcommand' -a 'run' -d 'Run a project task'
 complete -c malm -n '__fish_use_subcommand' -a 'tasks' -d 'List project tasks'
 complete -c malm -n '__fish_use_subcommand' -a 'check' -d 'Validate configs and typecheck malm.luau'
+complete -c malm -n '__fish_use_subcommand' -a 'validate' -d 'Validate backend compatibility, host readiness, and lockfile checksums'
 complete -c malm -n '__fish_use_subcommand' -a 'types' -d 'Print malm.d.luau for luau-lsp'
 complete -c malm -n '__fish_use_subcommand' -a 'explain' -d 'Show docs for malm.luau, malm.toml, task, ctx, and more'
 complete -c malm -n '__fish_use_subcommand' -a 'help' -d 'Print help for malm or a subcommand'
@@ -1075,8 +1113,9 @@ complete -c malm -n '__fish_seen_subcommand_from run' -l dry-run -d 'Preview ste
 complete -c malm -n '__fish_seen_subcommand_from run' -s y -l yes -d 'Skip confirmation prompts'
 complete -c malm -n '__fish_seen_subcommand_from run' -l no-deps -d 'Skip task dependencies'
 complete -c malm -n '__fish_seen_subcommand_from tasks' -s a -l all -d 'Include private tasks'
-complete -c malm -n '__fish_seen_subcommand_from explain' -a 'malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml env gc versions luau task ctx ctx.fs ctx.path fs path toml'
-complete -c malm -n '__fish_seen_subcommand_from help' -a 'init use remove install update list run tasks check types explain shell x search versions activate completions doctor clean cache help'
+complete -c malm -n '__fish_seen_subcommand_from explain' -a 'malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml backends env gc versions luau task ctx ctx.fs ctx.path fs path toml'
+complete -c malm -n '__fish_seen_subcommand_from validate' -l backend -a 'nix aqua brew' -d 'Test compatibility against backend'
+complete -c malm -n '__fish_seen_subcommand_from help' -a 'init use remove install update list run tasks check validate types explain shell x search versions activate completions doctor clean cache help'
 complete -c malm -n '__fish_seen_subcommand_from activate completions' -a 'bash zsh fish'
 complete -c malm -n '__fish_seen_subcommand_from cache' -a 'gc'
 complete -c malm -n '__fish_seen_subcommand_from use shell x' -l lib -d 'Treat specs as libraries'
@@ -1198,10 +1237,21 @@ mod tests {
         .unwrap();
         match run_cmd.command {
             Some(super::Commands::Run(args)) => {
-                assert_eq!(args.task, "build");
+                assert_eq!(args.task.as_deref(), Some("build"));
                 assert_eq!(args.args, vec!["release"]);
                 assert!(args.dry_run && args.yes && args.no_deps);
                 assert_eq!(args.passthrough, vec![OsString::from("--nocapture")]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let default_run = parse(&["malm", "run", "--dry-run", "--", "--flag"]).unwrap();
+        match default_run.command {
+            Some(super::Commands::Run(args)) => {
+                assert!(args.task.is_none());
+                assert!(args.dry_run);
+                assert_eq!(args.args, Vec::<String>::new());
+                assert_eq!(args.passthrough, vec![OsString::from("--flag")]);
             }
             other => panic!("unexpected: {other:?}"),
         }

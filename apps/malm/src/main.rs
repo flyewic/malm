@@ -14,6 +14,8 @@ use std::process::ExitCode;
 
 use log::{Level, LevelFilter, Metadata, Record};
 use malm_backend::BackendRegistry;
+use malm_backend_aqua::AquaBackend;
+use malm_backend_brew::BrewBackend;
 use malm_backend_nix::NixBackend;
 use malm_core::lockfile::PackageKind;
 use malm_engine::cache::CleanOptions;
@@ -105,6 +107,8 @@ fn build_engine() -> Engine {
             Ok(nix) => registry.register(Box::new(nix)),
             Err(err) => eprintln!("malm: warning: {err}"),
         }
+        registry.register(Box::new(AquaBackend::new(cache_dir.to_path_buf())));
+        registry.register(Box::new(BrewBackend::new(cache_dir.to_path_buf())));
         registry
     })
 }
@@ -190,6 +194,7 @@ fn dispatch(command: Commands, engine: &Engine, mode: OutputMode) -> Result<Exit
             commands::cmd_tasks(engine, visibility, mode)
         }
         Commands::Check => commands::cmd_check(engine, mode),
+        Commands::Validate { backend } => commands::cmd_validate(engine, backend.as_deref(), mode),
         Commands::Types { setup } => {
             let action = if setup {
                 commands::TypesAction::Setup

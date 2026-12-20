@@ -18,6 +18,11 @@ pub enum TaskError {
     /// Requested task name does not exist.
     #[error("unknown task `{0}`")]
     UnknownTask(String),
+    /// `malm run` was invoked without a task and no default task is configured.
+    #[error(
+        "no task specified and no default task is configured (set `[settings] default_task` or pass a task name)"
+    )]
+    NoDefaultTask,
     /// A task declares a dependency that does not exist.
     #[error("task `{task}` depends on unknown task `{dependency}`")]
     MissingDependency {
