@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod edit;
 pub mod env;
 pub mod gc;
 pub mod hash;

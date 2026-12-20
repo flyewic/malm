@@ -45,6 +45,12 @@ pub enum ConfigError {
     /// Invalid duration string in `[gc]`.
     #[error("invalid [gc] duration: {0}")]
     InvalidGcDuration(#[from] DurationError),
+    /// Failed to parse a config file for in-place editing.
+    #[error("failed to parse config TOML: {0}")]
+    TomlEdit(#[from] toml_edit::TomlError),
+    /// Config section expected to be a table is not a table.
+    #[error("config section `{0}` is not a table")]
+    NotATable(&'static str),
 }
 
 /// Environment variables that cannot be set via `[env]` in `malm.toml` to prevent
@@ -57,6 +63,27 @@ const BLOCKED_ENV_KEYS: &[&str] = &[
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
     "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "PYTHONSTARTUP",
+    "NODE_OPTIONS",
+    "PERL5OPT",
+    "RUBYOPT",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "GIT_EXEC_PATH",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_PROXY_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "OPENSSL_CONF",
+    "GCONV_PATH",
+    "HOSTALIASES",
+    "LOCALDOMAIN",
+    "RES_OPTIONS",
+    "CDPATH",
     "PROMPT_COMMAND",
     "BASH_ENV",
     "ENV",
