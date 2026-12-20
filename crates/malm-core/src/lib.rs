@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cache;
 pub mod config;
 pub mod edit;
 pub mod env;

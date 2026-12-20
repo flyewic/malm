@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::gc::{DurationError, GcConfig, ResolvedGcConfig};
+use crate::cache::{CacheConfig, ResolvedCacheConfig, SizeError};
+use crate::gc::{DurationError, GcConfig, GcConfigError, ResolvedGcConfig};
 use crate::shell::{is_reserved_env_name, is_valid_shell_ident};
 use crate::task::{TaskError, TaskSpec};
 use crate::version::{VersionError, VersionReq};
@@ -58,6 +59,12 @@ pub enum ConfigError {
     /// Invalid duration string in `[gc]`.
     #[error("invalid [gc] duration: {0}")]
     InvalidGcDuration(#[from] DurationError),
+    /// Invalid `[gc]` policy setting.
+    #[error(transparent)]
+    InvalidGc(#[from] GcConfigError),
+    /// Invalid byte size string in `[cache]` or `[gc]`.
+    #[error("invalid byte size: {0}")]
+    InvalidSize(#[from] SizeError),
     /// Invalid task definition in `[tasks]` or `malm.luau`.
     #[error(transparent)]
     Task(#[from] TaskError),
@@ -202,6 +209,9 @@ pub struct ConfigFile {
     /// Automatic cleanup policy (global `config.toml` only; ignored in project `malm.toml`).
     #[serde(skip_serializing_if = "GcConfig::is_empty")]
     pub gc: GcConfig,
+    /// Shared build-cache configuration (global `config.toml` only; ignored in project `malm.toml`).
+    #[serde(skip_serializing_if = "CacheConfig::is_empty")]
+    pub cache: CacheConfig,
 }
 
 fn is_default_settings(settings: &Settings) -> bool {
@@ -258,6 +268,8 @@ pub struct ResolvedConfig {
     pub default_task: Option<String>,
     /// Resolved automatic cleanup policy (from global config only).
     pub gc: ResolvedGcConfig,
+    /// Resolved shared build-cache configuration (from global config only).
+    pub cache: ResolvedCacheConfig,
 }
 
 impl Default for ResolvedConfig {
@@ -271,29 +283,38 @@ impl Default for ResolvedConfig {
             tasks: BTreeMap::new(),
             default_task: None,
             gc: ResolvedGcConfig::default(),
+            cache: ResolvedCacheConfig::default(),
         }
     }
 }
 
 impl ResolvedConfig {
-    /// Applies the user's global config layer on top of `self` (honoring `auto_build` and `[gc]`).
+    /// Applies the user's global config layer on top of `self` (honoring `auto_build`, `[gc]`, and
+    /// `[cache]`).
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError`] if any version string, env variable name, or `[gc]` duration is
-    /// invalid or blocked.
+    /// Returns [`ConfigError`] if any version string, env variable name, `[gc]` duration, or size
+    /// string is invalid or blocked.
     pub fn apply_global_layer(&mut self, layer: &ConfigFile) -> Result<(), ConfigError> {
         if let Some(auto_build) = layer.settings.auto_build {
             self.auto_build = auto_build;
         }
-        self.gc = ResolvedGcConfig::resolve(&layer.gc)?;
+        self.gc = ResolvedGcConfig::resolve(&layer.gc).map_err(|err| match err {
+            GcConfigError::Duration(d) => ConfigError::InvalidGcDuration(d),
+            GcConfigError::Size(s) => ConfigError::InvalidSize(s),
+            other @ (GcConfigError::InvalidArtifactDir(_) | GcConfigError::EmptyScanDir) => {
+                ConfigError::InvalidGc(other)
+            }
+        })?;
+        self.cache = ResolvedCacheConfig::resolve(&layer.cache)?;
         self.apply_project_layer(layer)
     }
 
     /// Applies a project config layer on top of `self`.
     ///
-    /// Security: `auto_build` and `[gc]` are ignored so an untrusted project `malm.toml` cannot
-    /// force automatic builds or GC on `cd`.
+    /// Security: `auto_build`, `[gc]`, and `[cache]` are ignored so an untrusted project
+    /// `malm.toml` cannot force automatic builds, GC, or compiler wrapper redirects on `cd`.
     ///
     /// # Errors
     ///
@@ -374,9 +395,13 @@ impl ResolvedConfig {
         Ok(resolved)
     }
 
-    /// Returns `true` if the resolved config declares no tools, libraries, or env vars.
+    /// Returns `true` if the resolved config declares no tools, libraries, env vars, or shared
+    /// caches.
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty() && self.libraries.is_empty() && self.env.is_empty()
+        self.tools.is_empty()
+            && self.libraries.is_empty()
+            && self.env.is_empty()
+            && !self.cache.is_enabled()
     }
 }
 
@@ -424,6 +449,9 @@ FOO = "global"
 default_backend = "custom"
 auto_build = true
 
+[cache.sccache]
+enabled = true
+
 [tools]
 ripgrep = "15.2.0"
 
@@ -437,8 +465,9 @@ FOO = "project"
         .unwrap();
 
         let merged = ResolvedConfig::merge(Some(&global), &[project]).unwrap();
-        // Project `auto_build = true` cannot override global `auto_build = false`.
+        // Project `auto_build = true` and `[cache]` cannot override global settings.
         assert!(!merged.auto_build);
+        assert!(!merged.cache.is_enabled());
         assert_eq!(merged.default_backend, "custom");
         assert_eq!(merged.tools["ripgrep"].backend, "custom");
         assert_eq!(

@@ -150,6 +150,8 @@ pub(crate) struct CleanArgs {
     pub(crate) ephemeral: bool,
     pub(crate) older_than: Option<String>,
     pub(crate) index: bool,
+    pub(crate) artifacts: bool,
+    pub(crate) scan: Vec<String>,
     pub(crate) repos: Vec<String>,
     pub(crate) ignore: Vec<String>,
     pub(crate) nix_gc: bool,
@@ -872,7 +874,7 @@ fn parse_clean<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubO
         match arg.as_str() {
             "-h" | "--help" => {
                 return Ok(SubOutcome::Help(
-                    "Usage: malm clean [OPTIONS]\n\nOptions:\n      --dry-run             Preview without deleting\n      --all                 Clean all non-ignored caches and index files\n      --stale               Clean stale project caches\n      --ephemeral           Clean ephemeral `shell`/`x` caches\n      --older-than <DUR>    Clean envs unused for longer than duration\n      --index               Clean cached Nixhub index files\n      --repo <PATH>         Restrict cleanup to repo prefix (repeatable)\n      --ignore <PATH>       Protect repo prefix from cleanup (repeatable)\n      --nix-gc              Run `nix-collect-garbage` after unpinning\n"
+                    "Usage: malm clean [OPTIONS]\n\nOptions:\n      --dry-run             Preview without deleting\n      --all                 Clean all non-ignored caches and index files\n      --stale               Clean stale project caches\n      --ephemeral           Clean ephemeral `shell`/`x` caches\n      --older-than <DUR>    Clean envs/artifacts unused for longer than duration\n      --index               Clean cached Nixhub index files\n      --artifacts           Sweep stale repo build artifact directories (e.g. `target/`)\n      --scan <PATH>         Workspace root to scan for artifact dirs (repeatable)\n      --repo <PATH>         Restrict cleanup to repo prefix (repeatable)\n      --ignore <PATH>       Protect repo prefix from cleanup (repeatable)\n      --nix-gc              Run `nix-collect-garbage` after unpinning\n"
                         .to_owned(),
                 ));
             }
@@ -882,7 +884,12 @@ fn parse_clean<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubO
             "--stale" => args.stale = true,
             "--ephemeral" => args.ephemeral = true,
             "--index" => args.index = true,
+            "--artifacts" => args.artifacts = true,
             "--nix-gc" => args.nix_gc = true,
+            _ if arg == "--scan" => args.scan.push(it.next_value("--scan")?),
+            _ if let Some(val) = arg.strip_prefix("--scan=") => {
+                args.scan.push(val.to_owned());
+            }
             "--older-than" => args.older_than = Some(it.next_value("--older-than")?),
             s if s.starts_with("--older-than=") => {
                 args.older_than = s.strip_prefix("--older-than=").map(ToOwned::to_owned);
@@ -961,7 +968,7 @@ const BASH_COMPLETIONS: &str = r#"_malm() {
             COMPREPLY=( $(compgen -W "-a --all --json" -- "${cur}") )
             ;;
         explain)
-            COMPREPLY=( $(compgen -W "malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml backends env gc versions luau task ctx ctx.fs ctx.path fs path toml --json" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path fs path toml --json" -- "${cur}") )
             ;;
         validate)
             COMPREPLY=( $(compgen -W "--backend --json" -- "${cur}") )
@@ -988,7 +995,7 @@ const BASH_COMPLETIONS: &str = r#"_malm() {
             COMPREPLY=( $(compgen -W "--backend --json" -- "${cur}") )
             ;;
         clean)
-            COMPREPLY=( $(compgen -W "--dry-run --all --stale --ephemeral --older-than --index --repo --ignore --nix-gc --json" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--dry-run --all --stale --ephemeral --older-than --index --artifacts --scan --repo --ignore --nix-gc --json" -- "${cur}") )
             ;;
     esac
 }
@@ -1051,7 +1058,7 @@ _malm() {
                     _arguments '(-a --all)'{-a,--all}'[Include private tasks]'
                     ;;
                 explain)
-                    _values 'topic' malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml backends env gc versions luau task ctx ctx.fs ctx.path fs path toml
+                    _values 'topic' malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path fs path toml
                     ;;
                 validate)
                     _arguments '--backend[Test compatibility against backend]:backend:(nix aqua brew)'
@@ -1071,8 +1078,10 @@ _malm() {
                         '--all[Clean all caches]' \
                         '--stale[Clean stale project caches]' \
                         '--ephemeral[Clean ephemeral caches]' \
-                        '--older-than[Clean envs older than duration]:duration:' \
+                        '--older-than[Clean envs/artifacts unused for longer than duration]:duration:' \
                         '--index[Clean index files]' \
+                        '--artifacts[Sweep stale repo build artifact dirs]' \
+                        '*--scan[Workspace root to scan for artifact dirs]:path:_files -/' \
                         '*--repo[Restrict to repo path]:path:_files -/' \
                         '*--ignore[Protect repo path]:path:_files -/' \
                         '--nix-gc[Run nix-collect-garbage]'
@@ -1113,7 +1122,7 @@ complete -c malm -n '__fish_seen_subcommand_from run' -l dry-run -d 'Preview ste
 complete -c malm -n '__fish_seen_subcommand_from run' -s y -l yes -d 'Skip confirmation prompts'
 complete -c malm -n '__fish_seen_subcommand_from run' -l no-deps -d 'Skip task dependencies'
 complete -c malm -n '__fish_seen_subcommand_from tasks' -s a -l all -d 'Include private tasks'
-complete -c malm -n '__fish_seen_subcommand_from explain' -a 'malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml backends env gc versions luau task ctx ctx.fs ctx.path fs path toml'
+complete -c malm -n '__fish_seen_subcommand_from explain' -a 'malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path fs path toml'
 complete -c malm -n '__fish_seen_subcommand_from validate' -l backend -x -a 'nix aqua brew' -d 'Test compatibility against backend'
 complete -c malm -n '__fish_seen_subcommand_from help' -a 'init use remove install update list run tasks check validate types explain shell x search versions activate completions doctor clean cache help'
 complete -c malm -n '__fish_seen_subcommand_from activate completions' -a 'bash zsh fish'
@@ -1127,6 +1136,8 @@ complete -c malm -n '__fish_seen_subcommand_from clean' -l all -d 'Clean all cac
 complete -c malm -n '__fish_seen_subcommand_from clean' -l stale -d 'Clean stale project caches'
 complete -c malm -n '__fish_seen_subcommand_from clean' -l ephemeral -d 'Clean ephemeral caches'
 complete -c malm -n '__fish_seen_subcommand_from clean' -l index -d 'Clean index files'
+complete -c malm -n '__fish_seen_subcommand_from clean' -l artifacts -d 'Sweep stale repo build artifact dirs'
+complete -c malm -n '__fish_seen_subcommand_from clean' -l scan -r -F -d 'Workspace root to scan for artifact dirs'
 complete -c malm -n '__fish_seen_subcommand_from clean' -l nix-gc -d 'Run nix-collect-garbage'
 ";
 
@@ -1184,6 +1195,8 @@ mod tests {
             "clean",
             "--dry-run",
             "--stale",
+            "--artifacts",
+            "--scan=/ws",
             "--older-than=7d",
             "--repo",
             "/a",
@@ -1194,7 +1207,8 @@ mod tests {
         .unwrap();
         match clean.command {
             Some(super::Commands::Clean(args)) => {
-                assert!(args.dry_run && args.stale && args.nix_gc);
+                assert!(args.dry_run && args.stale && args.artifacts && args.nix_gc);
+                assert_eq!(args.scan, vec!["/ws"]);
                 assert_eq!(args.older_than.as_deref(), Some("7d"));
                 assert_eq!(args.repos, vec!["/a", "/b"]);
                 assert_eq!(args.ignore, vec!["/c"]);

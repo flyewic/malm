@@ -19,6 +19,7 @@ use malm_backend::{
     BackendDiagnostic, BackendError, BackendRegistry, DiagnosticSeverity, RealizeRequest,
     ResolveContext, SearchResult,
 };
+use malm_core::cache::{CargoTargetMode, ResolvedCacheConfig};
 use malm_core::config::{
     CONFIG_FILENAME, ConfigError, ConfigFile, LOCKFILE_FILENAME, ResolvedToolSpec, SCRIPT_FILENAME,
     ToolSpec,
@@ -830,7 +831,8 @@ impl Engine {
             return Ok(cached.patch);
         }
 
-        let (patch, gc_roots) = self.realize_locked(&env_key, &locked, &BTreeMap::new())?;
+        let (patch, gc_roots) =
+            self.realize_locked(&env_key, &locked, &BTreeMap::new(), &BTreeMap::new())?;
         let cached = CachedEnv {
             version: CACHE_SCHEMA_VERSION,
             env_key,
@@ -1414,10 +1416,21 @@ impl Engine {
             return;
         }
         drop(write_atomic(&stamp, b""));
-        let opts = CleanOptions::from_gc_config(gc);
+        let mut opts = CleanOptions::from_gc_config(gc);
+        opts.shared_cache_root = self.global_shared_cache_root();
         if let Err(err) = self.cache.clean(&self.paths, &opts) {
             warn!("automatic cleanup failed: {err}");
         }
+    }
+
+    fn global_shared_cache_root(&self) -> Option<PathBuf> {
+        let global = self.paths.global_config_file();
+        let raw = fs::read_to_string(global).ok()?;
+        let cfg = ConfigFile::from_toml_str(&raw).ok()?;
+        let cache = ResolvedCacheConfig::resolve(&cfg.cache).ok()?;
+        let root = cache.root?;
+        let expanded = cache::expand_tilde(&root);
+        expanded.is_absolute().then_some(expanded)
     }
 
     fn default_backend_name(&self) -> String {
@@ -1568,9 +1581,20 @@ impl Engine {
             discovered.recompute_key();
         }
 
+        let cache_env = self.resolve_cache_env(
+            &discovered.resolved.cache,
+            discovered.primary_layer().and_then(|l| {
+                if l.is_global {
+                    None
+                } else {
+                    l.config_path.parent()
+                }
+            }),
+        );
         let (patch, gc_roots) = self.realize_locked(
             &discovered.env_key,
             &active_packages,
+            &cache_env,
             &discovered.resolved.env,
         )?;
 
@@ -1613,10 +1637,60 @@ impl Engine {
         Ok((cached, summary))
     }
 
+    fn resolve_cache_env(
+        &self,
+        cache_cfg: &ResolvedCacheConfig,
+        project_dir: Option<&Path>,
+    ) -> BTreeMap<String, String> {
+        if !cache_cfg.is_enabled() {
+            return BTreeMap::new();
+        }
+        let root_path = cache_cfg
+            .root
+            .as_deref()
+            .map(cache::expand_tilde)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| self.paths.shared_cache_dir());
+        let root_str = root_path.to_string_lossy();
+        let sccache_dir = cache_cfg
+            .sccache_dir
+            .as_deref()
+            .map(cache::expand_tilde)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.to_string_lossy().into_owned());
+        let cargo_target_dir = match cache_cfg.cargo_target_dir {
+            CargoTargetMode::Off => None,
+            CargoTargetMode::Shared => cache_cfg
+                .cargo_target_base
+                .as_deref()
+                .map(cache::expand_tilde)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.to_string_lossy().into_owned()),
+            CargoTargetMode::PerParent => {
+                let base = cache_cfg
+                    .cargo_target_base
+                    .as_deref()
+                    .map(cache::expand_tilde)
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(|| root_path.join("cargo-target"));
+                let bucket = project_dir
+                    .and_then(Path::parent)
+                    .map_or_else(|| "default".to_owned(), parent_bucket_name);
+                Some(base.join(bucket).to_string_lossy().into_owned())
+            }
+        };
+        cache_cfg.build_env(
+            &root_str,
+            sccache_dir.as_deref(),
+            cargo_target_dir.as_deref(),
+        )
+    }
+
     fn realize_locked(
         &self,
         env_key: &str,
         packages: &[LockedPackage],
+        cache_env: &BTreeMap<String, String>,
         config_env: &BTreeMap<String, String>,
     ) -> Result<(EnvPatch, Vec<PathBuf>), EngineError> {
         let mut grouped: BTreeMap<&str, Vec<LockedPackage>> = BTreeMap::new();
@@ -1642,6 +1716,10 @@ impl Engine {
             all_gc_roots.extend(realized.gc_roots);
         }
 
+        // Global [cache] vars apply first so project [env] can still override or clear them.
+        for (k, v) in cache_env {
+            merged_patch.env_set.insert(k.clone(), v.clone());
+        }
         for (k, v) in config_env {
             merged_patch.env_set.insert(k.clone(), v.clone());
         }
@@ -2003,6 +2081,33 @@ fn decode_prev_state<E: EnvLookup + ?Sized>(current_env: &E) -> Option<EnvState>
 }
 
 /// Some network filesystems can't lock. Running unlocked there beats not running.
+fn parent_bucket_name(parent: &Path) -> String {
+    let raw_label = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("root");
+    let label: String = raw_label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let hash = blake3::hash(parent.as_os_str().as_encoded_bytes())
+        .to_hex()
+        .to_string();
+    let short = hash.get(..8).unwrap_or(hash.as_str());
+    let trimmed = label.trim_matches('-');
+    if trimmed.is_empty() {
+        short.to_owned()
+    } else {
+        format!("{trimmed}-{short}")
+    }
+}
+
 fn ignore_unsupported(result: std::io::Result<()>) -> std::io::Result<()> {
     match result {
         Err(err) if err.kind() == ErrorKind::Unsupported => Ok(()),
@@ -2734,5 +2839,174 @@ return malm.config({
             "expected miss notice without evaluating malm.luau, got: {:?}",
             out.notice
         );
+    }
+
+    #[test]
+    fn global_cache_injects_env_and_project_can_override_it() {
+        let mut fx = Fixture::new();
+        let global_cfg = fx.engine.paths().global_config_file();
+        fs::create_dir_all(global_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &global_cfg,
+            r#"
+[settings]
+default_backend = "mock"
+
+[cache]
+go = true
+
+[cache.sccache]
+enabled = true
+size = "4G"
+
+[cache.cargo]
+target_dir = "per_parent"
+"#,
+        )
+        .unwrap();
+
+        let ws = fx.tmp.path().join("work");
+        let app_a = ws.join("app-a");
+        let app_b = ws.join("app-b");
+        fs::create_dir_all(&app_a).unwrap();
+        fs::create_dir_all(&app_b).unwrap();
+        fs::write(app_a.join("malm.toml"), "[tools]\ndemo = \"1.2\"\n").unwrap();
+        fs::write(app_b.join("malm.toml"), "[env]\nRUSTC_WRAPPER = \"\"\n").unwrap();
+
+        let patch_a = fx.engine.resolve_project_env(&app_a).unwrap();
+        let patch_b = fx.engine.resolve_project_env(&app_b).unwrap();
+        let shared = fx.engine.paths().shared_cache_dir();
+
+        assert_eq!(patch_a.env_set["RUSTC_WRAPPER"], "sccache");
+        assert_eq!(
+            patch_a.env_set["SCCACHE_DIR"],
+            shared.join("sccache").to_string_lossy()
+        );
+        assert_eq!(patch_a.env_set["SCCACHE_CACHE_SIZE"], "4G");
+        assert_eq!(
+            patch_a.env_set["GOCACHE"],
+            shared.join("go-build").to_string_lossy()
+        );
+        // Same parent directory -> same bucketed CARGO_TARGET_DIR.
+        assert_eq!(
+            patch_a.env_set["CARGO_TARGET_DIR"],
+            patch_b.env_set["CARGO_TARGET_DIR"]
+        );
+        assert!(
+            patch_a.env_set["CARGO_TARGET_DIR"]
+                .starts_with(&shared.join("cargo-target").to_string_lossy().into_owned())
+        );
+        // Project [env] overrides global [cache].
+        assert_eq!(patch_b.env_set["RUSTC_WRAPPER"], "");
+
+        // Activation via hook_env exports the injected vars.
+        let out = fx.prompt(&app_a);
+        assert!(out.notice.is_none());
+        assert_eq!(fx.env["RUSTC_WRAPPER"], "sccache");
+    }
+
+    #[test]
+    fn clean_sweeps_cargo_targets_and_skips_ignored_and_non_cargo_dirs() {
+        let fx = Fixture::new();
+        let ws = fx.tmp.path().join("workspace");
+        let cargo_repo = ws.join("cargo-repo");
+        let ignored_repo = ws.join("ignored-repo");
+        let plain_repo = ws.join("plain-repo");
+
+        for (dir, is_cargo) in [
+            (&cargo_repo, true),
+            (&ignored_repo, true),
+            (&plain_repo, false),
+        ] {
+            let target = dir.join("target");
+            fs::create_dir_all(&target).unwrap();
+            if is_cargo {
+                fs::write(
+                    target.join("CACHEDIR.TAG"),
+                    "Signature: 8a477f597d28d172789f06886806bc55",
+                )
+                .unwrap();
+            }
+            fs::write(target.join("artifact.bin"), vec![0u8; 4096]).unwrap();
+        }
+
+        // Without an age filter or `--all`, artifact sweeping must stay a safe no-op.
+        let no_age = fx
+            .engine
+            .clean(&CleanOptions {
+                artifacts: true,
+                scan_dirs: vec![ws.clone()],
+                ..CleanOptions::default()
+            })
+            .unwrap();
+        assert_eq!(no_age.removed_artifacts, []);
+        assert!(cargo_repo.join("target").is_dir());
+
+        let opts = CleanOptions {
+            dry_run: true,
+            artifacts: true,
+            older_than: Some(std::time::Duration::ZERO),
+            scan_dirs: vec![ws],
+            ignore_repos: vec![ignored_repo.clone()],
+            ..CleanOptions::default()
+        };
+        let dry = fx.engine.clean(&opts).unwrap();
+        assert_eq!(dry.removed_artifacts.len(), 1);
+        assert!(dry.removed_artifacts[0].label.contains("cargo-repo"));
+        assert!(dry.reclaimed_bytes >= 4096);
+        assert!(cargo_repo.join("target").is_dir());
+
+        let live = fx
+            .engine
+            .clean(&CleanOptions {
+                dry_run: false,
+                ..opts
+            })
+            .unwrap();
+        assert_eq!(live.removed_artifacts.len(), 1);
+        assert!(!cargo_repo.join("target").exists());
+        assert!(ignored_repo.join("target").is_dir());
+        assert!(plain_repo.join("target").is_dir());
+    }
+
+    #[test]
+    fn clean_caps_shared_cache_oldest_first_and_skips_sccache() {
+        let fx = Fixture::new();
+        let shared = fx.engine.paths().shared_cache_dir();
+        let old_dir = shared.join("go-build");
+        let new_dir = shared.join("uv");
+        let sccache_dir = shared.join("sccache");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::create_dir_all(&sccache_dir).unwrap();
+
+        fs::write(old_dir.join("blob"), vec![0u8; 2000]).unwrap();
+        fs::write(new_dir.join("blob"), vec![0u8; 2000]).unwrap();
+        fs::write(sccache_dir.join("blob"), vec![0u8; 5000]).unwrap();
+
+        let older = std::time::SystemTime::now() - std::time::Duration::from_hours(48);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(old_dir.join("blob"))
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+        fs::File::open(&old_dir)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+
+        let report = fx
+            .engine
+            .clean(&CleanOptions {
+                shared_max_size: Some(2500),
+                ..CleanOptions::default()
+            })
+            .unwrap();
+        assert_eq!(report.removed_shared_entries, 1);
+        assert!(report.reclaimed_bytes >= 2000);
+        assert!(!old_dir.exists());
+        assert!(new_dir.exists());
+        assert!(sccache_dir.exists());
     }
 }

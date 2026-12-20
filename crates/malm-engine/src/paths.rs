@@ -53,6 +53,11 @@ impl MalmPaths {
         self.cache_dir.join("gcroots")
     }
 
+    /// Directory storing shared cross-repo build caches (e.g. `sccache`, `cargo-target`, `go-build`).
+    pub fn shared_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("shared")
+    }
+
     /// Directory storing lock files that serialize concurrent malm processes.
     pub fn locks_dir(&self) -> PathBuf {
         self.cache_dir.join("locks")

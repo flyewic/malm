@@ -15,6 +15,7 @@ Declarative project (`malm.toml`) and global (`~/.config/malm/config.toml`) conf
 | `[env]` | `table` | Environment variables (`KEY = "value"`); blocked/reserved keys are rejected |
 | `[tasks.<name>]` | `table` | Declarative task (`desc`, `depends`, `run`, `env`, `dir`, `args`, `confirm`, `private`) |
 | `[gc]` | `table` | Automatic cleanup policy (honored only in `~/.config/malm/config.toml`; see `malm explain gc`) |
+| `[cache]` | `table` | Shared build-cache env injection (honored only in `~/.config/malm/config.toml`; see `malm explain cache`) |
 
 ## Example
 
