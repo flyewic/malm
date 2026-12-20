@@ -1,6 +1,7 @@
 //! Subcommand handlers for `malm`.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -21,7 +22,10 @@ use malm_engine::{
     ConfigTarget, EMPTY_HASH_PREFIX, Engine, FAILED_HASH_PREFIX, InstallSummary, MISS_HASH_PREFIX,
     TaskDepsMode, TaskVisibility,
 };
-use malm_script::{STARTER_LUAU, malm_d_luau};
+use malm_script::{
+    DEFAULT_LUAURC, EDITOR_MODULE_REL_PATH, HostContext, LUAURC_FILENAME, STARTER_LUAU,
+    TaskRuntime, malm_editor_module, run_malm_luau_task,
+};
 use serde::Serialize;
 
 use crate::cli::{CleanArgs, RunArgs, render_completions};
@@ -63,7 +67,8 @@ pub(crate) fn cmd_init(format: InitFormat, mode: OutputMode) -> Result<ExitCode>
 ",
         ),
     };
-    let dest = current_dir()?.join(filename);
+    let cwd = current_dir()?;
+    let dest = cwd.join(filename);
     let mut file = fs::File::options()
         .write(true)
         .create_new(true)
@@ -77,6 +82,10 @@ pub(crate) fn cmd_init(format: InitFormat, mode: OutputMode) -> Result<ExitCode>
         })?;
     file.write_all(template.as_bytes())
         .map_err(|err| AppError::msg(format!("failed to write `{}`: {err}", dest.display())))?;
+
+    if format == InitFormat::Luau {
+        setup_editor_types(&cwd)?;
+    }
 
     if mode == OutputMode::Json {
         #[derive(Serialize)]
@@ -303,9 +312,98 @@ pub(crate) fn cmd_check(engine: &Engine, mode: OutputMode) -> Result<ExitCode> {
     print_out(&out)
 }
 
-pub(crate) fn cmd_types() -> Result<ExitCode> {
-    write_raw_out(malm_d_luau().as_bytes())?;
-    Ok(ExitCode::SUCCESS)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypesAction {
+    Print,
+    Setup,
+}
+
+pub(crate) fn cmd_types(action: TypesAction, mode: OutputMode) -> Result<ExitCode> {
+    if action == TypesAction::Print {
+        write_raw_out(malm_editor_module().as_bytes())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let cwd = current_dir()?;
+    let (stub_path, luaurc_path) = setup_editor_types(&cwd)?;
+    if mode == OutputMode::Json {
+        #[derive(Serialize)]
+        struct TypesSetupOut<'a> {
+            types_file: &'a Path,
+            luaurc: &'a Path,
+        }
+        print_json(&TypesSetupOut {
+            types_file: &stub_path,
+            luaurc: &luaurc_path,
+        })?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let g = green_bold();
+    let d = dim();
+    print_out(&format!(
+        "{g}configured{g:#} {} {d}and{d:#} {}\n",
+        stub_path.display(),
+        luaurc_path.display()
+    ))
+}
+
+fn setup_editor_types(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    let stub_path = dir.join(EDITOR_MODULE_REL_PATH);
+    if let Some(parent) = stub_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            AppError::msg(format!("failed to create `{}`: {err}", parent.display()))
+        })?;
+    }
+    fs::write(&stub_path, malm_editor_module()).map_err(|err| {
+        AppError::msg(format!("failed to write `{}`: {err}", stub_path.display()))
+    })?;
+
+    let luaurc_path = dir.join(LUAURC_FILENAME);
+    let updated_rc = if luaurc_path.is_file() {
+        let raw = fs::read_to_string(&luaurc_path).map_err(|err| {
+            AppError::msg(format!("failed to read `{}`: {err}", luaurc_path.display()))
+        })?;
+        let mut doc: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+            AppError::msg(format!(
+                "failed to parse `{}` as JSON: {err}",
+                luaurc_path.display()
+            ))
+        })?;
+        let Some(root) = doc.as_object_mut() else {
+            return Err(AppError::msg(format!(
+                "`{}` must contain a JSON object",
+                luaurc_path.display()
+            )));
+        };
+        let aliases = root
+            .entry("aliases")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let Some(aliases_map) = aliases.as_object_mut() else {
+            return Err(AppError::msg(format!(
+                "`aliases` in `{}` must be a JSON object",
+                luaurc_path.display()
+            )));
+        };
+        aliases_map.insert(
+            "malm".to_owned(),
+            serde_json::Value::String(EDITOR_MODULE_REL_PATH.to_owned()),
+        );
+        let mut pretty = serde_json::to_string_pretty(&doc)
+            .map_err(|err| AppError::msg(format!("failed to serialize `.luaurc`: {err}")))?;
+        pretty.push('\n');
+        pretty
+    } else {
+        DEFAULT_LUAURC.to_owned()
+    };
+
+    fs::write(&luaurc_path, updated_rc).map_err(|err| {
+        AppError::msg(format!(
+            "failed to write `{}`: {err}",
+            luaurc_path.display()
+        ))
+    })?;
+    Ok((stub_path, luaurc_path))
 }
 
 #[derive(Serialize)]
@@ -350,41 +448,31 @@ pub(crate) fn cmd_run(engine: &Engine, args: &RunArgs, mode: OutputMode) -> Resu
     let last_idx = plan.steps.len().saturating_sub(1);
     for (idx, step) in plan.steps.iter().enumerate() {
         let is_target = idx == last_idx;
-        for cmd in &step.commands {
-            let mut command = Command::new("sh");
-            command.arg("-c").arg(cmd);
-            if is_target && !args.passthrough.is_empty() {
-                command.arg("_").args(&args.passthrough);
-            }
-            command.current_dir(&step.working_dir);
-            if mode == OutputMode::Json {
-                command.stdout(Stdio::from(io::stderr()));
-            }
-            for mutation in &mutations {
-                match mutation {
-                    EnvMutation::Set { key, value } => {
-                        command.env(key, value);
-                    }
-                    EnvMutation::Unset { key } => {
-                        command.env_remove(key);
-                    }
+        if let Some(ref script_path) = step.script_path {
+            if let Some(code) = run_luau_task_step(
+                step,
+                script_path,
+                &mutations,
+                &args.passthrough,
+                is_target,
+                mode,
+            )? {
+                if mode == OutputMode::Json {
+                    print_json(&RunOut {
+                        ok: false,
+                        exit_code: Some(code),
+                        failed_step: Some(&step.name),
+                        steps: &plan.steps,
+                    })?;
                 }
+                return Ok(ExitCode::from(code));
             }
-            for (k, v) in &step.env {
-                command.env(k, v);
-            }
-
-            let status = command.status().map_err(|err| {
-                AppError::msg(format!(
-                    "failed to execute task `{}` command `{cmd}`: {err}",
-                    sanitize_terminal(&step.name)
-                ))
-            })?;
-            if !status.success() {
-                let code = status
-                    .code()
-                    .and_then(|c| u8::try_from(c).ok())
-                    .unwrap_or(1);
+            continue;
+        }
+        for cmd in &step.commands {
+            if let Some(code) =
+                run_shell_task_cmd(step, cmd, &mutations, &args.passthrough, is_target, mode)?
+            {
                 if mode == OutputMode::Json {
                     print_json(&RunOut {
                         ok: false,
@@ -437,11 +525,129 @@ fn render_task_dry_run(
             sanitize_terminal(&step.name),
             step.working_dir.display()
         )?;
+        if let Some(ref script_path) = step.script_path {
+            writeln!(out, "  (luau function in {})", script_path.display())?;
+        }
         for cmd in &step.commands {
             writeln!(out, "  $ {}", sanitize_terminal(cmd))?;
         }
     }
     print_out(&out)
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "internal helper forwarding is_target flag"
+)]
+fn run_shell_task_cmd(
+    step: &malm_engine::PreparedTaskStep,
+    cmd: &str,
+    mutations: &[EnvMutation],
+    passthrough: &[OsString],
+    is_target: bool,
+    mode: OutputMode,
+) -> Result<Option<u8>> {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(cmd);
+    if is_target && !passthrough.is_empty() {
+        command.arg("_").args(passthrough);
+    }
+    command.current_dir(&step.working_dir);
+    if mode == OutputMode::Json {
+        command.stdout(Stdio::from(io::stderr()));
+    }
+    for mutation in mutations {
+        match mutation {
+            EnvMutation::Set { key, value } => {
+                command.env(key, value);
+            }
+            EnvMutation::Unset { key } => {
+                command.env_remove(key);
+            }
+        }
+    }
+    for (k, v) in &step.env {
+        command.env(k, v);
+    }
+    let status = command.status().map_err(|err| {
+        AppError::msg(format!(
+            "failed to execute task `{}` command `{cmd}`: {err}",
+            sanitize_terminal(&step.name)
+        ))
+    })?;
+    if status.success() {
+        Ok(None)
+    } else {
+        Ok(Some(
+            status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1),
+        ))
+    }
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "internal helper forwarding is_target flag"
+)]
+fn run_luau_task_step(
+    step: &malm_engine::PreparedTaskStep,
+    script_path: &Path,
+    mutations: &[EnvMutation],
+    passthrough: &[OsString],
+    is_target: bool,
+    mode: OutputMode,
+) -> Result<Option<u8>> {
+    let source = fs::read_to_string(script_path).map_err(|err| {
+        AppError::msg(format!("failed to read `{}`: {err}", script_path.display()))
+    })?;
+    let mut effective_env: BTreeMap<String, String> = env::vars().collect();
+    for mutation in mutations {
+        match mutation {
+            EnvMutation::Set { key, value } => {
+                effective_env.insert(key.clone(), value.clone());
+            }
+            EnvMutation::Unset { key } => {
+                effective_env.remove(key);
+            }
+        }
+    }
+    for (k, v) in &step.env {
+        effective_env.insert(k.clone(), v.clone());
+    }
+    let passthrough_strings = if is_target {
+        passthrough
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let runtime = TaskRuntime {
+        cwd: step.working_dir.clone(),
+        env: effective_env,
+        args: step.bound_args.clone(),
+        passthrough: passthrough_strings,
+        json_mode: mode == OutputMode::Json,
+    };
+    let filename = script_path.display().to_string();
+    match run_malm_luau_task(
+        &source,
+        &filename,
+        &step.name,
+        &HostContext::default(),
+        runtime,
+    ) {
+        Ok(()) => Ok(None),
+        Err(err) => {
+            anstream::eprintln!(
+                "malm: task `{}` failed: {err}",
+                sanitize_terminal(&step.name)
+            );
+            Ok(Some(1))
+        }
+    }
 }
 
 #[expect(

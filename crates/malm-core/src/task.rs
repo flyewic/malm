@@ -109,7 +109,17 @@ pub enum TaskError {
     },
 }
 
-/// Shell command(s) executed by a task.
+/// Sentinel payload for [`TaskRun::Script`] so TOML configs cannot accidentally
+/// deserialize arbitrary values as a Luau script task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptRunMarker {
+    /// Internal marker set by `malm-script` when a task's `run` field is a Luau function.
+    #[serde(rename = "__malm_script")]
+    pub marker: bool,
+}
+
+/// Shell command(s) or Luau function executed by a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum TaskRun {
@@ -117,14 +127,27 @@ pub enum TaskRun {
     Single(String),
     /// A sequence of shell commands executed in order (stopping on first failure).
     Multiple(Vec<String>),
+    /// An imperative Luau function (`run = function(ctx) ... end`) defined in `malm.luau`.
+    Script(ScriptRunMarker),
 }
 
 impl TaskRun {
-    /// Returns the ordered list of command strings as a slice.
+    /// Constructs the [`TaskRun::Script`] variant.
+    pub const fn script() -> Self {
+        Self::Script(ScriptRunMarker { marker: true })
+    }
+
+    /// Returns `true` if this task runs an imperative Luau function.
+    pub const fn is_script(&self) -> bool {
+        matches!(self, Self::Script(_))
+    }
+
+    /// Returns the ordered list of shell command strings as a slice (empty for Luau script tasks).
     pub fn commands(&self) -> &[String] {
         match self {
             Self::Single(cmd) => std::slice::from_ref(cmd),
             Self::Multiple(cmds) => cmds.as_slice(),
+            Self::Script(_) => &[],
         }
     }
 }
@@ -189,7 +212,7 @@ impl TaskSpec {
     /// `env` contains invalid/blocked keys, or a template placeholder is invalid.
     pub fn validate(&self, name: &str) -> Result<(), TaskError> {
         let cmds = self.run.commands();
-        if cmds.is_empty() || cmds.iter().any(|c| c.trim().is_empty()) {
+        if !self.run.is_script() && (cmds.is_empty() || cmds.iter().any(|c| c.trim().is_empty())) {
             return Err(TaskError::EmptyRun(name.to_owned()));
         }
 

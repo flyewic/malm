@@ -189,7 +189,14 @@ fn dispatch(command: Commands, engine: &Engine, mode: OutputMode) -> Result<Exit
             commands::cmd_tasks(engine, visibility, mode)
         }
         Commands::Check => commands::cmd_check(engine, mode),
-        Commands::Types => commands::cmd_types(),
+        Commands::Types { setup } => {
+            let action = if setup {
+                commands::TypesAction::Setup
+            } else {
+                commands::TypesAction::Print
+            };
+            commands::cmd_types(action, mode)
+        }
         Commands::Shell {
             specs,
             lib,

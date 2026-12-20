@@ -266,9 +266,7 @@ pub(crate) fn engine_err_to_report(err: EngineError) -> AppError {
         } => toml_parse_report(&toml_err, Some(&path)),
         EngineError::ScriptIn { path, source } => diagnostic(
             format_args!("`{}`: {source}", path.display()),
-            Some(
-                "run `malm types > malm.d.luau` for editor autocomplete, or `malm check` to validate",
-            ),
+            Some("run `malm types --setup` for editor autocomplete, or `malm check` to validate"),
         ),
         EngineError::Task(err) => diagnostic(
             err,

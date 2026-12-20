@@ -21,7 +21,7 @@ Commands:
   run          Run a declared task (and its dependencies) inside the project environment
   tasks        List tasks declared in `malm.toml` or `malm.luau`
   check        Validate `malm.toml`, typecheck `malm.luau`, and check the task DAG
-  types        Print `malm.d.luau` type definitions for `luau-lsp`
+  types        Print `@malm` Luau types (or `--setup` to configure `.luaurc` for editors)
   shell        Launch an ephemeral subshell with the requested packages
   x            Run a one-off command inside an ephemeral environment
   search       Search a backend's package index
@@ -85,7 +85,9 @@ pub(crate) enum Commands {
         all: bool,
     },
     Check,
-    Types,
+    Types {
+        setup: bool,
+    },
     Shell {
         specs: Vec<String>,
         lib: bool,
@@ -275,11 +277,7 @@ fn parse_subcommand<I: Iterator<Item = OsString>>(
             "Usage: malm check [--json]\n\nValidate `malm.toml`, typecheck `malm.luau`, and verify the task DAG.\n",
             Commands::Check,
         ),
-        "types" => parse_no_args(
-            it,
-            "Usage: malm types\n\nPrint `malm.d.luau` type definitions for `luau-lsp`.\n",
-            Commands::Types,
-        ),
+        "types" => parse_types(it),
         "doctor" => parse_no_args(
             it,
             "Usage: malm doctor [--json]\n\nInspect discovered configs, cache status, and active environment.\n",
@@ -353,6 +351,24 @@ fn parse_init<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOu
         }
     }
     Ok(SubOutcome::Cmd(Commands::Init { luau }))
+}
+
+fn parse_types<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut setup = false;
+    while let Some(arg) = it.next_str()? {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm types [--setup]\n\nPrint `@malm` Luau type definitions, or with `--setup` write `.malm/malm.luau` and configure `.luaurc` for Zed/VS Code/Neovim.\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            "--setup" => setup = true,
+            other => return Err(AppError::msg(format!("unexpected argument `{other}`"))),
+        }
+    }
+    Ok(SubOutcome::Cmd(Commands::Types { setup }))
 }
 
 fn parse_tasks<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
@@ -1155,7 +1171,11 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["malm", "types"]).unwrap().command,
-            Some(super::Commands::Types)
+            Some(super::Commands::Types { setup: false })
+        ));
+        assert!(matches!(
+            parse(&["malm", "types", "--setup"]).unwrap().command,
+            Some(super::Commands::Types { setup: true })
         ));
         assert!(matches!(
             parse(&["malm", "list"]).unwrap().command,

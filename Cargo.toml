@@ -33,8 +33,9 @@ cargo_metadata = "0.23"
 dirs = "6.0"
 log = "0.4"
 proptest = { version = "1", default-features = false, features = ["std"] }
+ruau-bytecode = "0.4.0"
 ruau-declaration = "0.4.0"
-ruau-session = "0.4.0"
+ruau-source = "0.4.0"
 ruau-surface = "0.4.0"
 ruau-vm = "0.4.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

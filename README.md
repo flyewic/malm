@@ -61,7 +61,7 @@ malm list                  # list active tools and libraries
 malm check                 # validate configs, typecheck malm.luau, check task DAG
 malm tasks                 # list declared tasks
 malm run test              # run task + dependencies inside the project env
-malm types > malm.d.luau   # generate Luau type definitions for luau-lsp
+malm types --setup         # write .malm/malm.luau + .luaurc for Zed/VS Code/Neovim
 malm shell node@22
 malm x ripgrep@15.2 -- rg --version
 malm search ripgrep
@@ -73,24 +73,30 @@ malm clean --older-than 30d --ephemeral --ignore ~/Projects/malm
 
 ### Programmable configs & tasks (`malm.luau`)
 
-For conditional setups (OS/arch branching) and DAG tasks, add a `malm.luau` (standalone or overlaying `malm.toml`). `malm` statically typechecks `malm.luau` inside a pure-Rust sandboxed Luau VM (`ruau`) before running it, while `hook-env` hashes raw bytes and never runs Luau on cache hits.
+For conditional setups (OS/arch branching) and scripted DAG tasks, add a `malm.luau` (standalone or overlaying `malm.toml`). `malm` statically typechecks `malm.luau` inside a pure-Rust sandboxed Luau VM (`ruau`) before running it, while `hook-env` hashes raw bytes and never runs Luau on cache hits.
 
 ```luau
 --!strict
-local libraries: { [string]: ToolSpec } = { openssl = "3.6" }
-if args.os == "linux" then
-    libraries.alsa = "1.2"
+local malm = require("@malm")
+
+malm.add_tools({ "ripgrep@15.2", "fd@latest" })
+malm.add_library("openssl", "3.6")
+if malm.is_os("linux") then
+    malm.add_library("alsa", "1.2")
 end
 
-local cfg: MalmConfig = {
-    tools = { ripgrep = "15.2", fd = "latest" },
-    libraries = libraries,
-    tasks = {
-        fmt = { desc = "Check formatting", run = "cargo fmt --all -- --check" },
-        test = { desc = "Run tests", depends = { "fmt" }, run = "cargo test --workspace" },
-    },
-}
-return cfg
+malm.task("fmt", function(t)
+    t.desc("Check formatting")
+    t.run("cargo fmt --all -- --check")
+end)
+
+malm.task("test", function(t)
+    t.desc("Run tests")
+    t.depends("fmt")
+    t.on_run(function(ctx)
+        ctx.exec({ "cargo", "test", "--workspace" })
+    end)
+end)
 ```
 
 ### Automatic granular cleanup (`~/.config/malm/config.toml`)

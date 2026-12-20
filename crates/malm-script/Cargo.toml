@@ -11,8 +11,9 @@ workspace = true
 
 [dependencies]
 malm-core.workspace = true
+ruau-bytecode.workspace = true
 ruau-declaration.workspace = true
-ruau-session.workspace = true
+ruau-source.workspace = true
 ruau-surface.workspace = true
 ruau-vm.workspace = true
 serde.workspace = true

@@ -258,8 +258,15 @@ pub struct PreparedTaskStep {
     pub working_dir: PathBuf,
     /// Per-task environment variable overrides.
     pub env: BTreeMap<String, String>,
-    /// Rendered shell commands to execute sequentially.
+    /// Rendered shell commands to execute sequentially (empty for Luau script tasks).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
+    /// Path to `malm.luau` when this step runs an imperative Luau `run = function(ctx)` callback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_path: Option<PathBuf>,
+    /// Bound task arguments for this step.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub bound_args: BTreeMap<String, String>,
     /// Whether this step requires interactive confirmation.
     pub confirm: bool,
 }
@@ -1066,7 +1073,11 @@ impl Engine {
 
         // Project tasks default to their config's directory; global tasks run in `cwd`.
         let mut task_roots = BTreeMap::new();
+        let mut task_sources = BTreeMap::new();
         for layer in &discovered.layers {
+            for name in layer.config.tasks.keys() {
+                task_sources.insert(name.clone(), layer.config_path.clone());
+            }
             if layer.is_global {
                 continue;
             }
@@ -1083,12 +1094,17 @@ impl Engine {
             };
             let provided = if name == task_name { raw_args } else { &[] };
             let bound = spec.bind_args(name, provided)?;
-            let commands = spec
-                .run
-                .commands()
-                .iter()
-                .map(|tpl| render_command(name, tpl, &bound))
-                .collect::<Result<Vec<_>, _>>()?;
+            let (commands, script_path) = if spec.run.is_script() {
+                (Vec::new(), task_sources.get(name).cloned())
+            } else {
+                let cmds = spec
+                    .run
+                    .commands()
+                    .iter()
+                    .map(|tpl| render_command(name, tpl, &bound))
+                    .collect::<Result<Vec<_>, _>>()?;
+                (cmds, None)
+            };
 
             let base_dir = task_roots
                 .get(name)
@@ -1105,6 +1121,8 @@ impl Engine {
                 working_dir,
                 env: spec.env.clone(),
                 commands,
+                script_path,
+                bound_args: bound,
                 confirm: spec.confirm,
             });
         }
@@ -2400,7 +2418,8 @@ demo = "1"
             dir.join("malm.luau"),
             r#"
 --!strict
-local cfg: MalmConfig = {
+local malm = require("@malm")
+return malm.config({
     env = { MODE = "scripted" },
     tasks = {
         prep = {
@@ -2417,8 +2436,7 @@ local cfg: MalmConfig = {
             run = "echo build {{target}}",
         },
     },
-}
-return cfg
+})
 "#,
         )
         .unwrap();

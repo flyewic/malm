@@ -22,7 +22,7 @@ Use `--json` on any inspection or mutation command for structured machine-readab
   - Positional args or `name=value` pairs bind to `{{name}}` placeholders in task commands; trailing `-- ...` args forward as `$@`.
 - `malm tasks [--all]`: list tasks declared in `malm.toml` or `malm.luau` (`--all` includes `private = true` tasks).
 - `malm check`: validate `malm.toml`, statically typecheck `malm.luau`, and verify the task dependency graph is acyclic.
-- `malm types`: print `malm.d.luau` type definitions for `luau-lsp` (e.g. `malm types > malm.d.luau`).
+- `malm types [--setup]`: print `@malm` Luau type definitions, or with `--setup` write `.malm/malm.luau` and `.luaurc` so Zed/VS Code/Neovim (`luau-lsp`) resolve `require("@malm")` automatically.
 - `malm shell <pkg[@ver]>...`: launch an ephemeral interactive subshell with those packages.
 - `malm x <pkg[@ver]>... -- <cmd> [args...]`: run a one-off command in an ephemeral environment.
 - `malm search <query>` / `malm versions <pkg>`: query backend package index (Nixhub v2).
@@ -81,44 +81,39 @@ path = "/tmp"
 older_than = "1d"
 ```
 
-### Programmable `malm.luau` (Type-Checked Luau)
+### Programmable `malm.luau` (Type-Checked Luau, `xmake`-style DSL)
 
-`malm.luau` receives a read-only `args` global (`{ os, arch, profile }`) and must return a `MalmConfig` table.
+`malm.luau` imports `local malm = require("@malm")` and calls builder functions directly (no `return` required):
+- Environment & packages: `malm.set_backend(name)`, `malm.add_tool(name, ver?, opts?)`, `malm.add_tools({ "pkg@ver", ... } | { pkg = "ver" })`, `malm.add_library(name, ver?, opts?)`, `malm.add_libraries(...)`, `malm.set_env(k, v)`, `malm.set_envs({ ... })`, `malm.is_os(os)`, `malm.is_arch(arch)`.
+- Tasks: `malm.task(name, function(t) ... end)` with `t.desc`, `t.depends(...)`, `t.env(k, v)`, `t.dir(path)`, `t.arg(name, { default?, desc? })`, `t.confirm()`, `t.private()`, `t.run(cmd)`, and `t.on_run(function(ctx) ... end)`.
+- `TaskContext` (`ctx` in `on_run`): `ctx.os`, `ctx.arch`, `ctx.cwd`, `ctx.args`, `ctx.passthrough`, `ctx.env(name)`, `ctx.exec(cmd)`, `ctx.try_exec(cmd)`, `ctx.capture(cmd)`, `ctx.try_capture(cmd)`, `ctx.fs.{exists,is_file,is_dir,read,write,mkdir,remove,copy,chmod}`, `ctx.path.{join,basename,dirname}`, `ctx.print`, `ctx.eprint`.
+- Run `malm types --setup` (done automatically by `malm init --luau`) to write `.malm/malm.luau` and `.luaurc` for full `--!strict` autocomplete in Zed, VS Code, and Neovim.
 
 ```luau
 --!strict
-local libraries: { [string]: ToolSpec } = {
-    openssl = "3.6",
-    ["pkg-config"] = "latest",
-}
+local malm = require("@malm")
 
-if args.os == "linux" then
-    libraries.alsa = "1.2"
+malm.add_tools({ "ripgrep@15.2", "fd@latest" })
+malm.add_libraries({ "openssl@3.6", "pkg-config@latest" })
+malm.set_env("RUST_LOG", "info")
+
+if malm.is_os("linux") then
+    malm.add_library("alsa", "1.2")
 end
 
-local tasks: { [string]: TaskSpec } = {
-    fmt = {
-        desc = "Check formatting",
-        run = "cargo fmt --all -- --check",
-    },
-    build = {
-        desc = "Build binary",
-        depends = { "fmt" },
-        args = {
-            { name = "profile", default = "debug", desc = "Cargo profile" },
-        },
-        run = "cargo build --profile {{profile}}",
-    },
-}
+malm.task("fmt", function(t)
+    t.desc("Check formatting")
+    t.run("cargo fmt --all -- --check")
+end)
 
-local cfg: MalmConfig = {
-    tools = { ripgrep = "15.2", fd = "latest" },
-    libraries = libraries,
-    env = { RUST_LOG = "info" },
-    tasks = tasks,
-}
-
-return cfg
+malm.task("build", function(t)
+    t.desc("Build binary")
+    t.depends("fmt")
+    t.arg("profile", { default = "debug", desc = "Cargo profile" })
+    t.on_run(function(ctx)
+        ctx.exec({ "cargo", "build", "--profile", ctx.args.profile })
+    end)
+end)
 ```
 
 ## Tips for Agents
