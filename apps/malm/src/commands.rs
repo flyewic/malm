@@ -1,6 +1,6 @@
 //! Subcommand handlers for `malm`.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -9,10 +9,8 @@ use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use clap::CommandFactory as _;
-use clap_complete::Shell as CompleteShell;
 use malm_core::config::CONFIG_FILENAME;
-use malm_core::env::{EnvMutation, EnvPatch, apply_mutations, compute_transition};
+use malm_core::env::{EnvLookup, EnvMutation, EnvPatch, compute_transition};
 use malm_core::gc::parse_duration;
 use malm_core::lockfile::PackageKind;
 use malm_core::shell::{Shell, render_activate};
@@ -22,13 +20,12 @@ use malm_engine::discovery::find_nearest_config;
 use malm_engine::{
     ConfigTarget, EMPTY_HASH_PREFIX, Engine, FAILED_HASH_PREFIX, InstallSummary, MISS_HASH_PREFIX,
 };
-use miette::{IntoDiagnostic as _, Result, WrapErr as _, bail, miette};
 use serde::Serialize;
 
-use crate::cli::{CleanArgs, Cli};
+use crate::cli::{CleanArgs, render_completions};
 use crate::output::{
-    OutputMode, cyan, dim, engine_err_to_report, green_bold, print_json, print_out,
-    sanitize_terminal, with_spinner, write_raw_out, write_styled_out, yellow,
+    AppError, OutputMode, Result, cyan, dim, engine_err_to_report, green_bold, print_json,
+    print_out, sanitize_terminal, with_spinner, write_raw_out, write_styled_out, yellow,
 };
 
 pub(crate) fn cmd_init(mode: OutputMode) -> Result<ExitCode> {
@@ -55,14 +52,13 @@ pub(crate) fn cmd_init(mode: OutputMode) -> Result<ExitCode> {
         .open(&dest)
         .map_err(|err| {
             if err.kind() == ErrorKind::AlreadyExists {
-                miette!("`{}` already exists", dest.display())
+                AppError::msg(format!("`{}` already exists", dest.display()))
             } else {
-                miette!("failed to create `{}`: {err}", dest.display())
+                AppError::msg(format!("failed to create `{}`: {err}", dest.display()))
             }
         })?;
     file.write_all(template.as_bytes())
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to write `{}`", dest.display()))?;
+        .map_err(|err| AppError::msg(format!("failed to write `{}`: {err}", dest.display())))?;
 
     if mode == OutputMode::Json {
         #[derive(Serialize)]
@@ -146,11 +142,11 @@ pub(crate) fn cmd_remove(
         anstream::eprintln!("{y}malm:{y:#} the remaining environment could not be rebuilt: {err}");
     }
     if !unknown.is_empty() {
-        bail!(
+        return Err(AppError::msg(format!(
             "not declared in `{}`: {}",
             cfg_path.display(),
             unknown.join(", ")
-        );
+        )));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -192,7 +188,7 @@ pub(crate) fn cmd_ephemeral(
     if let Some(command_line) = cmd {
         let (program, args) = command_line
             .split_first()
-            .ok_or_else(|| miette!("missing command after `--`"))?;
+            .ok_or_else(|| AppError::msg("missing command after `--`"))?;
         run_with_patch(program, args, &patch)
     } else {
         let shell_bin = env::var_os("SHELL")
@@ -223,9 +219,9 @@ pub(crate) fn cmd_search(
         let name = sanitize_terminal(&hit.name);
         let summary = sanitize_terminal(&hit.summary);
         if summary.is_empty() {
-            writeln!(out, "{c}{name}{c:#}").into_diagnostic()?;
+            writeln!(out, "{c}{name}{c:#}")?;
         } else {
-            writeln!(out, "{c}{name:<28}{c:#} {d}{summary}{d:#}").into_diagnostic()?;
+            writeln!(out, "{c}{name:<28}{c:#} {d}{summary}{d:#}")?;
         }
     }
     print_out(&out)
@@ -249,7 +245,7 @@ pub(crate) fn cmd_versions(
 
     let mut out = String::new();
     for version in versions {
-        writeln!(out, "{}", sanitize_terminal(&version)).into_diagnostic()?;
+        writeln!(out, "{}", sanitize_terminal(&version))?;
     }
     print_out(&out)
 }
@@ -269,23 +265,16 @@ pub(crate) fn cmd_activate(shell: Shell) -> Result<ExitCode> {
 }
 
 pub(crate) fn cmd_completions(shell: Shell) -> Result<ExitCode> {
-    let target = match shell {
-        Shell::Bash => CompleteShell::Bash,
-        Shell::Zsh => CompleteShell::Zsh,
-        Shell::Fish => CompleteShell::Fish,
-    };
-    let mut cmd = Cli::command();
-    let mut buf = Vec::new();
-    clap_complete::generate(target, &mut cmd, "malm", &mut buf);
-    write_raw_out(&buf)?;
+    write_raw_out(render_completions(shell).as_bytes())?;
     Ok(ExitCode::SUCCESS)
 }
 
 pub(crate) fn cmd_hook_env(engine: &Engine, shell: Shell) -> Result<ExitCode> {
+    validate_path_utf8()?;
     // In a deleted directory no project applies, so let the hook revert whatever is active.
     let cwd = cwd_or_root();
     let output = engine
-        .hook_env(&cwd, shell, &current_env_map()?, &|message| {
+        .hook_env(&cwd, shell, &ProcessEnv, &|message| {
             anstream::eprintln!("{message}");
         })
         .map_err(engine_err_to_report)?;
@@ -298,7 +287,8 @@ pub(crate) fn cmd_hook_env(engine: &Engine, shell: Shell) -> Result<ExitCode> {
 }
 
 pub(crate) fn cmd_doctor(engine: &Engine, mode: OutputMode) -> Result<ExitCode> {
-    let report = engine.doctor(&current_dir()?, &current_env_map()?);
+    validate_path_utf8()?;
+    let report = engine.doctor(&current_dir()?, &ProcessEnv);
 
     if mode == OutputMode::Json {
         print_json(&report)?;
@@ -311,36 +301,35 @@ pub(crate) fn cmd_doctor(engine: &Engine, mode: OutputMode) -> Result<ExitCode> 
 
     let d = dim();
     let mut out = String::new();
-    writeln!(out, "{d}backends:{d:#}   {}", report.backends.join(", ")).into_diagnostic()?;
-    writeln!(out, "{d}auto_build:{d:#} {}", report.auto_build).into_diagnostic()?;
-    writeln!(out, "{d}cached:{d:#}     {}", report.cached).into_diagnostic()?;
+    writeln!(out, "{d}backends:{d:#}   {}", report.backends.join(", "))?;
+    writeln!(out, "{d}auto_build:{d:#} {}", report.auto_build)?;
+    writeln!(out, "{d}cached:{d:#}     {}", report.cached)?;
     writeln!(
         out,
         "{d}env_key:{d:#}    {}",
         report.env_key.as_deref().unwrap_or("<none>")
-    )
-    .into_diagnostic()?;
+    )?;
     let active = report.active_hash.as_deref().unwrap_or("<none>");
     if let Some(key) = active.strip_prefix(MISS_HASH_PREFIX) {
-        writeln!(out, "{d}active:{d:#}     <unbuilt: {key}>").into_diagnostic()?;
+        writeln!(out, "{d}active:{d:#}     <unbuilt: {key}>")?;
     } else if let Some(key) = active.strip_prefix(FAILED_HASH_PREFIX) {
-        writeln!(out, "{d}active:{d:#}     <failed: {key}>").into_diagnostic()?;
+        writeln!(out, "{d}active:{d:#}     <failed: {key}>")?;
     } else if active.starts_with(EMPTY_HASH_PREFIX) {
-        writeln!(out, "{d}active:{d:#}     <empty>").into_diagnostic()?;
+        writeln!(out, "{d}active:{d:#}     <empty>")?;
     } else {
-        writeln!(out, "{d}active:{d:#}     {active}").into_diagnostic()?;
+        writeln!(out, "{d}active:{d:#}     {active}")?;
     }
     if report.config_files.is_empty() {
-        writeln!(out, "{d}configs:{d:#}    <none>").into_diagnostic()?;
+        writeln!(out, "{d}configs:{d:#}    <none>")?;
     } else {
-        writeln!(out, "{d}configs:{d:#}").into_diagnostic()?;
+        writeln!(out, "{d}configs:{d:#}")?;
         for path in &report.config_files {
-            writeln!(out, "  - {}", path.display()).into_diagnostic()?;
+            writeln!(out, "  - {}", path.display())?;
         }
     }
     if let Some(ref err) = report.config_error {
         let y = yellow();
-        writeln!(out, "{y}error:{y:#}      {}", sanitize_terminal(err)).into_diagnostic()?;
+        writeln!(out, "{y}error:{y:#}      {}", sanitize_terminal(err))?;
         write_styled_out(&out)?;
         return Ok(ExitCode::FAILURE);
     }
@@ -353,12 +342,7 @@ pub(crate) fn cmd_clean_args(
     mode: OutputMode,
 ) -> Result<ExitCode> {
     let cwd = cwd_or_root();
-    let parsed_age = args
-        .older_than
-        .as_deref()
-        .map(parse_duration)
-        .transpose()
-        .into_diagnostic()?;
+    let parsed_age = args.older_than.as_deref().map(parse_duration).transpose()?;
 
     let mut opts = if !args.all
         && !args.stale
@@ -426,15 +410,14 @@ pub(crate) fn cmd_clean(
             "  {verb} {} {d}({}){d:#}",
             sanitize_terminal(&item.label),
             item.reason
-        )
-        .into_diagnostic()?;
+        )?;
     }
 
     if report.removed_envs.is_empty()
         && report.removed_gcroots == 0
         && report.removed_index_files == 0
     {
-        writeln!(out, "{d}nothing to clean{d:#}").into_diagnostic()?;
+        writeln!(out, "{d}nothing to clean{d:#}")?;
     } else {
         writeln!(
             out,
@@ -442,12 +425,11 @@ pub(crate) fn cmd_clean(
             report.removed_envs.len(),
             report.removed_gcroots,
             report.removed_index_files
-        )
-        .into_diagnostic()?;
+        )?;
     }
 
     if report.nix_gc_ran {
-        writeln!(out, "{g}ran{g:#} nix-collect-garbage").into_diagnostic()?;
+        writeln!(out, "{g}ran{g:#} nix-collect-garbage")?;
     }
     print_out(&out)
 }
@@ -469,22 +451,19 @@ fn render_summary(verb: &str, summary: &InstallSummary, mode: OutputMode) -> Res
             sanitize_terminal(&pkg.name),
             sanitize_terminal(&pkg.resolved_version),
             sanitize_terminal(&pkg.backend)
-        )
-        .into_diagnostic()?;
+        )?;
     }
     writeln!(
         out,
         "{g}{verb}{g:#} {d}({}){d:#}",
         short_key(&summary.env_key)
-    )
-    .into_diagnostic()?;
+    )?;
     print_out(&out)
 }
 
 fn current_dir() -> Result<PathBuf> {
     env::current_dir()
-        .into_diagnostic()
-        .wrap_err("failed to read current working directory")
+        .map_err(|err| AppError::msg(format!("failed to read current working directory: {err}")))
 }
 
 /// Global commands also work from a deleted directory.
@@ -520,19 +499,32 @@ fn resolve_cli_path(cwd: &Path, raw: &str) -> PathBuf {
 
 fn parse_specs(raw: &[String]) -> Result<Vec<PackageSpec>> {
     raw.iter()
-        .map(|s| PackageSpec::parse(s).into_diagnostic())
+        .map(|s| PackageSpec::parse(s).map_err(AppError::from))
         .collect()
 }
 
-fn current_env_map() -> Result<BTreeMap<String, String>> {
+/// On-demand lookup against the live process environment (avoids copying every env var on `hook-env`).
+struct ProcessEnv;
+
+impl EnvLookup for ProcessEnv {
+    fn get_var(&self, key: &str) -> Option<Cow<'_, str>> {
+        env::var(key).ok().map(Cow::Owned)
+    }
+
+    fn has_var(&self, key: &str) -> bool {
+        env::var_os(key).is_some()
+    }
+}
+
+fn validate_path_utf8() -> Result<()> {
     if let Some(path) = env::var_os("PATH")
         && path.to_str().is_none()
     {
-        bail!("PATH contains non-UTF-8 bytes; malm cannot safely modify it");
+        return Err(AppError::msg(
+            "PATH contains non-UTF-8 bytes; malm cannot safely modify it",
+        ));
     }
-    Ok(env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect())
+    Ok(())
 }
 
 /// Runs `program` with `patch` applied on top of the current environment.
@@ -541,14 +533,20 @@ fn current_env_map() -> Result<BTreeMap<String, String>> {
 /// the project env is already active, so it doesn't prepend the project's tools over the requested
 /// ones.
 fn run_with_patch(program: &OsStr, args: &[OsString], patch: &EnvPatch) -> Result<ExitCode> {
-    let mut env_map = current_env_map()?;
-    let (mutations, _) = compute_transition(&env_map, None, Some(patch));
-    apply_mutations(&mut env_map, &mutations);
+    validate_path_utf8()?;
+    let (mutations, _) = compute_transition(&ProcessEnv, None, Some(patch));
 
-    let mut command = Command::new(resolve_in_path(
-        program,
-        env_map.get("PATH").map(String::as_str),
-    ));
+    let effective_path = mutations
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            EnvMutation::Set { key, value } if key == "PATH" => Some(Some(value.clone())),
+            EnvMutation::Unset { key } if key == "PATH" => Some(None),
+            EnvMutation::Set { .. } | EnvMutation::Unset { .. } => None,
+        })
+        .unwrap_or_else(|| env::var("PATH").ok());
+
+    let mut command = Command::new(resolve_in_path(program, effective_path.as_deref()));
     command.args(args);
 
     for mutation in &mutations {

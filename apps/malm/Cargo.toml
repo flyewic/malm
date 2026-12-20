@@ -12,18 +12,14 @@ workspace = true
 [dependencies]
 anstream.workspace = true
 anstyle.workspace = true
-clap.workspace = true
-clap_complete.workspace = true
-indicatif.workspace = true
+log.workspace = true
 malm-backend.workspace = true
 malm-backend-nix.workspace = true
 malm-core.workspace = true
 malm-engine.workspace = true
-miette.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

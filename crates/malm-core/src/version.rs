@@ -296,8 +296,28 @@ impl VersionReq {
     pub fn select_best<'a>(&self, candidates: &'a [String]) -> Option<&'a str> {
         let mut matching: Vec<(&'a str, ParsedVersion)> = candidates
             .iter()
-            .filter(|cand| self.matches(cand))
-            .map(|cand| (cand.as_str(), ParsedVersion::parse(cand)))
+            .filter_map(|cand| {
+                let raw = cand.as_str();
+                match self {
+                    Self::Exact { version } => {
+                        let matched = raw == version
+                            || raw.strip_prefix('v') == Some(version.as_str())
+                            || version.strip_prefix('v') == Some(raw);
+                        matched.then(|| (raw, ParsedVersion::parse(raw)))
+                    }
+                    Self::Latest => Some((raw, ParsedVersion::parse(raw))),
+                    Self::Major { major } => {
+                        let parsed = ParsedVersion::parse(raw);
+                        (parsed.numbers.first().copied() == Some(*major)).then_some((raw, parsed))
+                    }
+                    Self::Minor { major, minor } => {
+                        let parsed = ParsedVersion::parse(raw);
+                        (parsed.numbers.first().copied() == Some(*major)
+                            && parsed.numbers.get(1).copied() == Some(*minor))
+                        .then_some((raw, parsed))
+                    }
+                }
+            })
             .collect();
 
         if matching.is_empty() {

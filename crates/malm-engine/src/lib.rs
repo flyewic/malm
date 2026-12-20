@@ -14,13 +14,14 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
+use log::{debug, warn};
 use malm_backend::{BackendError, BackendRegistry, RealizeRequest, ResolveContext, SearchResult};
 use malm_core::config::{
     CONFIG_FILENAME, ConfigError, ConfigFile, LOCKFILE_FILENAME, ResolvedToolSpec, ToolSpec,
 };
 use malm_core::edit;
 use malm_core::env::{
-    ENV_DIFF_VAR, ENV_HASH_VAR, EnvPatch, EnvState, EnvStateError, compute_transition,
+    ENV_DIFF_VAR, ENV_HASH_VAR, EnvLookup, EnvPatch, EnvState, EnvStateError, compute_transition,
 };
 use malm_core::gc::ResolvedGcConfig;
 use malm_core::hash::compute_env_key;
@@ -30,7 +31,6 @@ use malm_core::version::PackageSpec;
 use serde::Serialize;
 use tempfile::NamedTempFile;
 use thiserror::Error;
-use tracing::{debug, warn};
 
 use crate::cache::{
     CACHE_SCHEMA_VERSION, CachedEnv, CleanOptions, CleanReport, EnvCache, EnvSource,
@@ -271,17 +271,18 @@ impl Engine {
     /// # Errors
     ///
     /// Returns [`EngineError::EnvState`] if the revert record cannot be encoded.
-    pub fn hook_env(
+    pub fn hook_env<E: EnvLookup + ?Sized>(
         &self,
         cwd: &Path,
         shell: Shell,
-        current_env: &BTreeMap<String, String>,
+        current_env: &E,
         progress: &dyn Fn(&str),
     ) -> Result<HookOutput, EngineError> {
+        let active_val = current_env.get_var(ENV_HASH_VAR);
         let session = HookSession {
             shell,
             current_env,
-            active: current_env.get(ENV_HASH_VAR).map(String::as_str),
+            active: active_val.as_deref(),
         };
 
         let raw = match discover_raw(&self.paths, cwd) {
@@ -296,32 +297,37 @@ impl Engine {
         }
 
         let marker = raw.env_key.clone();
-        if let Some(env) = self.cache.read_valid(&marker) {
-            if session.active == Some(marker.as_str()) && session.is_still_applied() {
+        if session.active == Some(marker.as_str()) && session.is_still_applied() {
+            if self.cache.is_valid(&marker) {
                 return Ok(HookOutput::default());
             }
-            debug!(env_key = %marker, "hook-env cache hit");
+        } else if let Some(env) = self.cache.read_valid(&marker) {
+            debug!("hook-env cache hit: env_key={marker}");
             return session.activate(&env.patch, &marker);
         }
 
         // Already handled for exactly these files: stay quiet until they or the cache change.
-        let [miss_marker, failed_marker, empty_marker] =
-            [MISS_HASH_PREFIX, FAILED_HASH_PREFIX, EMPTY_HASH_PREFIX]
-                .map(|prefix| format!("{prefix}{marker}"));
-        if session.active.is_some_and(|active| {
-            [&miss_marker, &failed_marker, &empty_marker].contains(&&active.to_owned())
-        }) {
+        if let Some(active) = session.active
+            && [MISS_HASH_PREFIX, FAILED_HASH_PREFIX, EMPTY_HASH_PREFIX]
+                .iter()
+                .any(|prefix| active.strip_prefix(prefix) == Some(marker.as_str()))
+        {
             return Ok(HookOutput::default());
         }
 
         let discovered = match raw.parse() {
             Ok(discovered) => discovered,
-            Err(err) => return Ok(session.deactivate(&failed_marker, failure_notice(&err))),
+            Err(err) => {
+                let failed_marker = format!("{FAILED_HASH_PREFIX}{marker}");
+                return Ok(session.deactivate(&failed_marker, failure_notice(&err)));
+            }
         };
         if discovered.resolved.is_empty() {
+            let empty_marker = format!("{EMPTY_HASH_PREFIX}{marker}");
             return Ok(session.idle(Some(&empty_marker)));
         }
         if !discovered.resolved.auto_build {
+            let miss_marker = format!("{MISS_HASH_PREFIX}{marker}");
             let notice = "malm: env not built, run 'malm install'".to_owned();
             return Ok(session.deactivate(&miss_marker, notice));
         }
@@ -330,6 +336,7 @@ impl Engine {
         match self.auto_build(cwd) {
             Ok(env) => session.activate(&env.patch, &env.env_key),
             Err(err) => {
+                let failed_marker = format!("{FAILED_HASH_PREFIX}{marker}");
                 let notice = format!(
                     "{}\nmalm: run 'malm install' to retry",
                     failure_notice(&err)
@@ -360,11 +367,12 @@ impl Engine {
     pub fn install(&self, cwd: &Path) -> Result<InstallSummary, EngineError> {
         let target = self.nearest_config(cwd)?;
         let guard = self.lock_config(&target)?;
-        let raw = discover_raw(&self.paths, cwd)?;
+        let discovered = discover_raw(&self.paths, cwd)?.parse()?;
+        let gc = discovered.resolved.gc.clone();
         let (_, summary) =
-            self.commit(raw.parse()?, SyncMode::LockMissing, &[], ConfigWrite::Keep)?;
+            self.commit(discovered, SyncMode::LockMissing, &[], ConfigWrite::Keep)?;
         drop(guard);
-        self.maybe_auto_gc();
+        self.maybe_auto_gc(Some(&gc));
         Ok(summary)
     }
 
@@ -394,6 +402,7 @@ impl Engine {
                 Some(_) => {}
             }
         }
+        let gc = discovered.resolved.gc.clone();
         let (_, summary) = self.commit(
             discovered,
             SyncMode::ForceUpdate,
@@ -401,7 +410,7 @@ impl Engine {
             ConfigWrite::Keep,
         )?;
         drop(guard);
-        self.maybe_auto_gc();
+        self.maybe_auto_gc(Some(&gc));
         Ok(summary)
     }
 
@@ -446,15 +455,13 @@ impl Engine {
             .collect();
         let edited = edit_last_layer(raw, |text| edit::set_packages(text, kind, &entries))?;
 
-        let (_, summary) = self.commit(
-            edited.parse()?,
-            SyncMode::LockMissing,
-            &[],
-            ConfigWrite::Replace,
-        )?;
+        let discovered = edited.parse()?;
+        let gc = discovered.resolved.gc.clone();
+        let (_, summary) =
+            self.commit(discovered, SyncMode::LockMissing, &[], ConfigWrite::Replace)?;
         drop(guard);
         self.rebuild_project(inheriting);
-        self.maybe_auto_gc();
+        self.maybe_auto_gc(Some(&gc));
         Ok(summary)
     }
 
@@ -527,7 +534,7 @@ impl Engine {
         let raw = discover_raw(&self.paths, cwd).ok()?;
         (target == ConfigTarget::Global
             && raw.layers.last().is_some_and(|layer| !layer.is_global)
-            && self.cache.read_valid(&raw.env_key).is_some())
+            && self.cache.is_valid(&raw.env_key))
         .then_some(cwd)
     }
 
@@ -535,7 +542,7 @@ impl Engine {
         if let Some(cwd) = project
             && let Err(err) = self.install(cwd)
         {
-            warn!(error = %err, "could not rebuild the current project, run `malm install`");
+            warn!("could not rebuild the current project, run `malm install`: {err}");
         }
     }
 
@@ -555,18 +562,62 @@ impl Engine {
         let default_backend = self.default_backend_name();
         let ctx = ResolveContext::default();
         let gc_lock = self.lock_gc_shared()?;
-        let mut locked = Vec::with_capacity(specs.len());
+        let registry = self.registry();
 
-        for spec in specs {
-            let backend_name = spec
-                .backend
-                .as_deref()
-                .or(backend_override)
-                .unwrap_or(&default_backend);
-            let backend = self.registry().get(backend_name)?;
-            let pkg = backend.resolve(&spec.name, kind, &spec.version, &ctx)?;
-            locked.push(pkg);
-        }
+        let locked: Vec<LockedPackage> = if specs.len() <= 1 {
+            specs
+                .iter()
+                .map(|spec| {
+                    let backend_name = spec
+                        .backend
+                        .as_deref()
+                        .or(backend_override)
+                        .unwrap_or(&default_backend);
+                    Ok(registry.get(backend_name)?.resolve(
+                        &spec.name,
+                        kind,
+                        &spec.version,
+                        &ctx,
+                    )?)
+                })
+                .collect::<Result<Vec<_>, EngineError>>()?
+        } else {
+            std::thread::scope(|scope| {
+                #[expect(
+                    clippy::needless_collect,
+                    reason = "must spawn all worker threads before joining"
+                )]
+                let handles: Vec<_> = specs
+                    .iter()
+                    .map(|spec| {
+                        let backend_name = spec
+                            .backend
+                            .as_deref()
+                            .or(backend_override)
+                            .unwrap_or(&default_backend);
+                        let ctx = &ctx;
+                        scope.spawn(move || -> Result<LockedPackage, EngineError> {
+                            Ok(registry.get(backend_name)?.resolve(
+                                &spec.name,
+                                kind,
+                                &spec.version,
+                                ctx,
+                            )?)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().map_err(|_panic| {
+                            EngineError::Io(std::io::Error::other(
+                                "package resolution worker thread panicked",
+                            ))
+                        })?
+                    })
+                    .collect::<Result<Vec<_>, EngineError>>()
+            })?
+        };
 
         let key_payload = serde_json::to_vec(&locked)
             .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
@@ -591,7 +642,7 @@ impl Engine {
         };
         self.cache.write(&cached)?;
         drop(gc_lock);
-        self.maybe_auto_gc();
+        self.maybe_auto_gc(None);
         Ok(patch)
     }
 
@@ -626,14 +677,16 @@ impl Engine {
     /// Inspects the active environment state for `malm doctor`.
     ///
     /// Never aborts on a broken `malm.toml`/`malm.lock`; surfaces the error in `config_error`.
-    pub fn doctor(&self, cwd: &Path, current_env: &BTreeMap<String, String>) -> DoctorReport {
+    pub fn doctor<E: EnvLookup + ?Sized>(&self, cwd: &Path, current_env: &E) -> DoctorReport {
         let backends = self
             .registry()
             .names()
             .into_iter()
             .map(ToOwned::to_owned)
             .collect();
-        let active_hash = current_env.get(ENV_HASH_VAR).cloned();
+        let active_hash = current_env
+            .get_var(ENV_HASH_VAR)
+            .map(std::borrow::Cow::into_owned);
 
         let raw = match discover_raw(&self.paths, cwd) {
             Ok(r) => r,
@@ -655,7 +708,7 @@ impl Engine {
             Ok(discovered) => {
                 let has_active_env =
                     !discovered.layers.is_empty() && !discovered.resolved.is_empty();
-                let cached = has_active_env && self.cache.read_valid(&discovered.env_key).is_some();
+                let cached = has_active_env && self.cache.is_valid(&discovered.env_key);
                 DoctorReport {
                     config_files,
                     config_error: None,
@@ -707,8 +760,14 @@ impl Engine {
     ///
     /// Callers must have dropped their own locks. If another process is building, cleanup is left
     /// to a later command.
-    fn maybe_auto_gc(&self) {
-        let gc = self.global_gc_config();
+    fn maybe_auto_gc(&self, known_gc: Option<&ResolvedGcConfig>) {
+        let owned_gc;
+        let gc = if let Some(gc) = known_gc {
+            gc
+        } else {
+            owned_gc = self.global_gc_config();
+            &owned_gc
+        };
         if !gc.enabled {
             return;
         }
@@ -727,9 +786,9 @@ impl Engine {
             return;
         }
         drop(write_atomic(&stamp, b""));
-        let opts = CleanOptions::from_gc_config(&gc);
+        let opts = CleanOptions::from_gc_config(gc);
         if let Err(err) = self.cache.clean(&self.paths, &opts) {
-            warn!(error = %err, "automatic cleanup failed");
+            warn!("automatic cleanup failed: {err}");
         }
     }
 
@@ -983,7 +1042,13 @@ fn resolve_section(
     merged_lock: &mut Lockfile,
     should_refresh: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<LockedPackage>, EngineError> {
-    let mut packages = Vec::with_capacity(specs.len());
+    enum Slot<'a> {
+        Cached(LockedPackage),
+        Pending(&'a str, &'a ResolvedToolSpec, bool),
+    }
+
+    let mut slots = Vec::with_capacity(specs.len());
+    let mut pending_count = 0usize;
     for (name, spec) in specs {
         let refresh = should_refresh(name);
         let reusable = merged_lock
@@ -996,22 +1061,101 @@ fn resolve_section(
             })
             .cloned();
 
-        let locked = if let Some(pkg) = reusable {
-            pkg
+        if let Some(pkg) = reusable {
+            slots.push(Slot::Cached(pkg));
         } else {
-            let ctx = ResolveContext {
-                existing_lock: Some(merged_lock),
-                refresh,
-            };
-            let resolved = registry
-                .get(&spec.backend)?
-                .resolve(name, kind, &spec.version, &ctx)?;
-            merged_lock.insert(resolved.clone());
-            resolved
-        };
-        packages.push(locked);
+            pending_count += 1;
+            slots.push(Slot::Pending(name.as_str(), spec, refresh));
+        }
+    }
+
+    if pending_count == 0 {
+        return Ok(slots
+            .into_iter()
+            .filter_map(|slot| match slot {
+                Slot::Cached(pkg) => Some(pkg),
+                Slot::Pending(..) => None,
+            })
+            .collect());
+    }
+
+    if pending_count == 1 {
+        let mut packages = Vec::with_capacity(slots.len());
+        for slot in slots {
+            match slot {
+                Slot::Cached(pkg) => packages.push(pkg),
+                Slot::Pending(name, spec, refresh) => {
+                    let ctx = ResolveContext {
+                        existing_lock: Some(merged_lock),
+                        refresh,
+                    };
+                    let resolved = resolve_one_pkg(registry, name, kind, spec, &ctx)?;
+                    merged_lock.insert(resolved.clone());
+                    packages.push(resolved);
+                }
+            }
+        }
+        return Ok(packages);
+    }
+
+    let existing_lock: &Lockfile = merged_lock;
+    let resolved_pending: Vec<LockedPackage> = std::thread::scope(|scope| {
+        #[expect(
+            clippy::needless_collect,
+            reason = "must spawn all worker threads before joining"
+        )]
+        let handles: Vec<_> = slots
+            .iter()
+            .filter_map(|slot| match *slot {
+                Slot::Cached(_) => None,
+                Slot::Pending(name, spec, refresh) => Some(scope.spawn(move || {
+                    let ctx = ResolveContext {
+                        existing_lock: Some(existing_lock),
+                        refresh,
+                    };
+                    resolve_one_pkg(registry, name, kind, spec, &ctx)
+                })),
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().map_err(|_panic| {
+                    EngineError::Io(std::io::Error::other(
+                        "package resolution worker thread panicked",
+                    ))
+                })?
+            })
+            .collect::<Result<Vec<_>, EngineError>>()
+    })?;
+
+    let mut resolved_iter = resolved_pending.into_iter();
+    let mut packages = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            Slot::Cached(pkg) => packages.push(pkg),
+            Slot::Pending(..) => {
+                if let Some(resolved) = resolved_iter.next() {
+                    merged_lock.insert(resolved.clone());
+                    packages.push(resolved);
+                }
+            }
+        }
     }
     Ok(packages)
+}
+
+fn resolve_one_pkg(
+    registry: &BackendRegistry,
+    name: &str,
+    kind: PackageKind,
+    spec: &ResolvedToolSpec,
+    ctx: &ResolveContext<'_>,
+) -> Result<LockedPackage, EngineError> {
+    Ok(registry
+        .get(&spec.backend)?
+        .resolve(name, kind, &spec.version, ctx)?)
 }
 
 /// Writes a layer's lockfile (and config, if edited).
@@ -1076,13 +1220,13 @@ fn failure_notice(err: &EngineError) -> String {
 }
 
 /// The shell state one `hook-env` call works against.
-struct HookSession<'a> {
+struct HookSession<'a, E: EnvLookup + ?Sized> {
     shell: Shell,
-    current_env: &'a BTreeMap<String, String>,
+    current_env: &'a E,
     active: Option<&'a str>,
 }
 
-impl HookSession<'_> {
+impl<E: EnvLookup + ?Sized> HookSession<'_, E> {
     /// Checks that the active env's `PATH` entries survived, e.g. a login shell resetting `PATH`.
     fn is_still_applied(&self) -> bool {
         let Some(state) = decode_prev_state(self.current_env) else {
@@ -1091,10 +1235,11 @@ impl HookSession<'_> {
         let Some(added) = state.prepended.get("PATH") else {
             return true;
         };
-        let path = self.current_env.get("PATH").map_or_default(String::as_str);
+        let path = self.current_env.get_var("PATH");
+        let path_str = path.as_deref().unwrap_or_default();
         added
             .iter()
-            .all(|entry| path.split(':').any(|segment| segment == entry))
+            .all(|entry| path_str.split(':').any(|segment| segment == entry))
     }
 
     fn activate(&self, patch: &EnvPatch, marker: &str) -> Result<HookOutput, EngineError> {
@@ -1124,7 +1269,7 @@ impl HookSession<'_> {
 
     /// Reverts any previous env when no config asks for one.
     fn idle(&self, marker: Option<&str>) -> HookOutput {
-        if self.active == marker && !self.current_env.contains_key(ENV_DIFF_VAR) {
+        if self.active == marker && !self.current_env.has_var(ENV_DIFF_VAR) {
             return HookOutput::default();
         }
         HookOutput {
@@ -1140,12 +1285,12 @@ impl HookSession<'_> {
     }
 }
 
-fn decode_prev_state(current_env: &BTreeMap<String, String>) -> Option<EnvState> {
-    let encoded = current_env.get(ENV_DIFF_VAR)?;
-    match EnvState::decode(encoded) {
+fn decode_prev_state<E: EnvLookup + ?Sized>(current_env: &E) -> Option<EnvState> {
+    let encoded = current_env.get_var(ENV_DIFF_VAR)?;
+    match EnvState::decode(&encoded) {
         Ok(state) => Some(state),
         Err(err) => {
-            warn!(error = %err, "failed to decode {ENV_DIFF_VAR}, ignoring corrupted diff state");
+            warn!("failed to decode {ENV_DIFF_VAR}, ignoring corrupted diff state: {err}");
             None
         }
     }

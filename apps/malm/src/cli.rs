@@ -1,210 +1,923 @@
-//! Command-line interface definitions for `malm`.
+//! Lean, zero-dependency command-line parser and shell completion scripts for `malm`.
 
 use std::ffi::OsString;
 
-use clap::{Args, Parser, Subcommand};
 use malm_core::shell::Shell;
-use miette::{Result, bail};
+
+use crate::output::{AppError, Result};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const MAIN_HELP: &str = "\
+Fast, Nix-backed dev environment manager with pluggable backends
+
+Usage: malm [OPTIONS] [COMMAND]
+
+Commands:
+  init         Create a starter `malm.toml` in the current directory
+  use          Add or update tools (or `--lib` libraries) in `malm.toml`, lock, and install
+  remove       Remove tools or libraries from `malm.toml`, update `malm.lock`, and refresh cache
+  install      Resolve unlocked packages, realize all backends, and populate the env cache
+  update       Re-resolve version prefixes against backend indexes and rebuild
+  shell        Launch an ephemeral subshell with the requested packages
+  x            Run a one-off command inside an ephemeral environment
+  search       Search a backend's package index
+  versions     List available versions for a package
+  activate     Print the shell hook script to eval in your shell rc file
+  completions  Generate shell tab-completion scripts (`bash`, `zsh`, or `fish`)
+  hook-env     Internal hot-path hook called by `malm activate` on `cd` / prompt
+  doctor       Inspect discovered configs, cache status, and active environment
+  clean        Clean cached environments, GC roots, and index files with granular filters
+  cache        Manage the local environment cache and GC roots
+
+Options:
+      --json   Emit machine-readable JSON on stdout
+      --skill  Print the built-in agent skill manual (Markdown) and exit
+  -h, --help   Print help
+  -V, --version Print version
+";
+
+/// Parsed CLI outcome: either print help/version and exit 0, or run a command.
+#[derive(Debug)]
+pub(crate) enum ParseOutcome {
+    Print(String),
+    Run(Cli),
+}
 
 /// Top-level CLI arguments for `malm`.
-#[derive(Debug, Parser)]
-#[command(
-    name = "malm",
-    version,
-    about = "Fast, Nix-backed dev environment manager with pluggable backends"
-)]
+#[derive(Debug)]
 pub(crate) struct Cli {
     /// Emit machine-readable JSON on stdout.
-    #[arg(long, global = true)]
     pub(crate) json: bool,
-
     /// Print the built-in agent skill manual (Markdown) and exit.
-    #[arg(long, conflicts_with = "json")]
     pub(crate) skill: bool,
-
-    #[command(subcommand)]
     pub(crate) command: Option<Commands>,
 }
 
-impl Cli {
-    /// Validates cross-flag constraints not expressible in clap attributes alone.
-    pub(crate) fn validate(&self) -> Result<()> {
-        if self.skill && self.command.is_some() {
-            bail!("`--skill` cannot be combined with a subcommand");
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Subcommand)]
+#[derive(Debug)]
 pub(crate) enum Commands {
-    /// Create a starter `malm.toml` in the current directory.
     Init,
-    /// Add or update tools (or `--lib` libraries) in `malm.toml`, lock, and install.
     Use {
-        /// Package specs in `[backend:]name[@version]` format.
-        #[arg(required = true)]
         specs: Vec<String>,
-        /// Add packages under `[libraries]` instead of `[tools]`.
-        #[arg(long)]
         lib: bool,
-        /// Explicit backend override (e.g. `nix`).
-        #[arg(long)]
         backend: Option<String>,
-        /// Edit the global `~/.config/malm/config.toml` instead of local `malm.toml`.
-        #[arg(long, short)]
         global: bool,
     },
-    /// Remove tools or libraries from `malm.toml`, update `malm.lock`, and refresh cache.
     Remove {
-        /// Package names to remove.
-        #[arg(required = true)]
         names: Vec<String>,
-        /// Only remove from `[tools]`.
-        #[arg(long, conflicts_with = "lib")]
         tool: bool,
-        /// Only remove from `[libraries]`.
-        #[arg(long, conflicts_with = "tool")]
         lib: bool,
-        /// Edit the global `~/.config/malm/config.toml` instead of local `malm.toml`.
-        #[arg(long, short)]
         global: bool,
     },
-    /// Resolve unlocked packages, realize all backends, and populate the env cache.
     Install,
-    /// Re-resolve version prefixes against backend indexes and rebuild.
     Update {
-        /// Optional package names to update (updates all when omitted).
         packages: Vec<String>,
     },
-    /// Launch an ephemeral subshell with the requested packages.
     Shell {
-        /// Package specs in `[backend:]name[@version]` format.
-        #[arg(required = true)]
         specs: Vec<String>,
-        /// Treat specs as `[libraries]` instead of `[tools]`.
-        #[arg(long)]
         lib: bool,
-        /// Explicit backend override.
-        #[arg(long)]
         backend: Option<String>,
     },
-    /// Run a one-off command inside an ephemeral environment.
     X {
-        /// Package specs followed by `-- <command> [args...]`.
-        #[arg(required = true)]
         specs: Vec<String>,
-        /// Treat specs as `[libraries]` instead of `[tools]`.
-        #[arg(long)]
         lib: bool,
-        /// Explicit backend override.
-        #[arg(long)]
         backend: Option<String>,
-        /// Command and arguments to execute after `--`.
-        #[arg(last = true, required = true)]
         cmd: Vec<OsString>,
     },
-    /// Search a backend's package index.
     Search {
-        /// Search query.
         query: String,
-        /// Explicit backend override.
-        #[arg(long)]
         backend: Option<String>,
     },
-    /// List available versions for a package.
     Versions {
-        /// Package name.
         package: String,
-        /// Explicit backend override.
-        #[arg(long)]
         backend: Option<String>,
     },
-    /// Print the shell hook script to eval in your shell rc file.
     Activate {
-        /// Target shell (`bash`, `zsh`, or `fish`).
         shell: Shell,
     },
-    /// Generate shell tab-completion scripts (`bash`, `zsh`, or `fish`).
     Completions {
-        /// Target shell (`bash`, `zsh`, or `fish`).
         shell: Shell,
     },
-    /// Internal hot-path hook called by `malm activate` on `cd` / prompt.
     HookEnv {
-        /// Target shell (`bash`, `zsh`, or `fish`).
-        #[arg(long)]
         shell: Shell,
     },
-    /// Inspect discovered configs, cache status, and active environment.
     Doctor,
-    /// Clean cached environments, GC roots, and index files with granular filters.
     Clean(CleanArgs),
-    /// Manage the local environment cache and GC roots.
     Cache {
-        #[command(subcommand)]
         action: CacheAction,
     },
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Default)]
 #[expect(clippy::struct_excessive_bools, reason = "CLI flags for `malm clean`")]
 pub(crate) struct CleanArgs {
-    /// Preview what would be cleaned without deleting anything.
-    #[arg(long)]
     pub(crate) dry_run: bool,
-    /// Clean all non-ignored cached envs, GC roots, and index files.
-    #[arg(long)]
     pub(crate) all: bool,
-    /// Clean envs whose project was deleted or whose config/lockfile changed.
-    #[arg(long)]
     pub(crate) stale: bool,
-    /// Clean cached `malm shell` / `malm x` ephemeral environments.
-    #[arg(long)]
     pub(crate) ephemeral: bool,
-    /// Clean envs unused for longer than this duration (e.g. `7d`, `24h`, `30m`).
-    #[arg(long)]
     pub(crate) older_than: Option<String>,
-    /// Clean cached Nixhub index JSON files.
-    #[arg(long)]
     pub(crate) index: bool,
-    /// Restrict cleanup to specific repo path(s) or prefixes (repeatable).
-    #[arg(long = "repo")]
     pub(crate) repos: Vec<String>,
-    /// Protect specific repo path(s) or prefixes from cleanup (repeatable).
-    #[arg(long = "ignore")]
     pub(crate) ignore: Vec<String>,
-    /// Run `nix-collect-garbage` after unpinning GC roots.
-    #[arg(long)]
     pub(crate) nix_gc: bool,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug)]
 pub(crate) enum CacheAction {
-    /// Remove broken or superseded env cache entries and orphaned GC roots.
     Gc,
 }
 
+/// Cursor over raw CLI arguments (after `argv[0]`).
+struct ArgIter<I> {
+    args: I,
+    json: bool,
+}
+
+impl<I: Iterator<Item = OsString>> ArgIter<I> {
+    fn new(mut args: I) -> Self {
+        // Skip program name (`argv[0]`).
+        drop(args.next());
+        Self { args, json: false }
+    }
+
+    fn next_os(&mut self) -> Option<OsString> {
+        self.args.next()
+    }
+
+    fn next_str(&mut self) -> Result<Option<String>> {
+        let Some(raw) = self.args.next() else {
+            return Ok(None);
+        };
+        raw.into_string()
+            .map(Some)
+            .map_err(|bad| AppError::msg(format!("invalid UTF-8 argument: `{}`", bad.display())))
+    }
+
+    fn next_value(&mut self, flag: &str) -> Result<String> {
+        self.next_str()?
+            .ok_or_else(|| AppError::msg(format!("missing value for `{flag}`")))
+    }
+
+    fn rest_os(&mut self) -> Vec<OsString> {
+        self.args.by_ref().collect()
+    }
+}
+
+/// Parses CLI arguments from an iterator starting with `argv[0]`.
+pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<ParseOutcome> {
+    let mut it = ArgIter::new(args.into_iter());
+    let mut skill = false;
+    let mut subcmd: Option<String> = None;
+
+    while let Some(arg) = it.next_str()? {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(ParseOutcome::Print(MAIN_HELP.to_owned())),
+            "-V" | "--version" => return Ok(ParseOutcome::Print(format!("malm {VERSION}\n"))),
+            "--json" => it.json = true,
+            "--skill" => skill = true,
+            s if s.starts_with('-') => {
+                return Err(AppError::msg(format!(
+                    "unexpected option `{s}` (run `malm --help`)"
+                )));
+            }
+            _ => {
+                subcmd = Some(arg);
+                break;
+            }
+        }
+    }
+
+    if skill && it.json {
+        return Err(AppError::msg("`--skill` cannot be combined with `--json`"));
+    }
+    if skill && subcmd.is_some() {
+        return Err(AppError::msg(
+            "`--skill` cannot be combined with a subcommand",
+        ));
+    }
+    if skill {
+        return Ok(ParseOutcome::Run(Cli {
+            json: false,
+            skill: true,
+            command: None,
+        }));
+    }
+
+    let Some(name) = subcmd else {
+        return Ok(ParseOutcome::Run(Cli {
+            json: it.json,
+            skill: false,
+            command: None,
+        }));
+    };
+
+    let command = match parse_subcommand(&name, &mut it)? {
+        SubOutcome::Help(text) => return Ok(ParseOutcome::Print(text)),
+        SubOutcome::Cmd(cmd) => cmd,
+    };
+
+    Ok(ParseOutcome::Run(Cli {
+        json: it.json,
+        skill: false,
+        command: Some(command),
+    }))
+}
+
+enum SubOutcome {
+    Help(String),
+    Cmd(Commands),
+}
+
+fn parse_subcommand<I: Iterator<Item = OsString>>(
+    name: &str,
+    it: &mut ArgIter<I>,
+) -> Result<SubOutcome> {
+    match name {
+        "init" => parse_no_args(
+            it,
+            "Usage: malm init\n\nCreate a starter `malm.toml` in the current directory.\n",
+            Commands::Init,
+        ),
+        "install" => parse_no_args(
+            it,
+            "Usage: malm install\n\nResolve unlocked packages, realize all backends, and populate the env cache.\n",
+            Commands::Install,
+        ),
+        "doctor" => parse_no_args(
+            it,
+            "Usage: malm doctor [--json]\n\nInspect discovered configs, cache status, and active environment.\n",
+            Commands::Doctor,
+        ),
+        "use" => parse_use(it),
+        "remove" => parse_remove(it),
+        "update" => parse_update(it),
+        "shell" => parse_shell(it),
+        "x" => parse_x(it),
+        "search" => parse_search(it),
+        "versions" => parse_versions(it),
+        "activate" => parse_shell_pos(it, "activate", |shell| Commands::Activate { shell }),
+        "completions" => {
+            parse_shell_pos(it, "completions", |shell| Commands::Completions { shell })
+        }
+        "hook-env" => parse_hook_env(it),
+        "clean" => parse_clean(it),
+        "cache" => parse_cache(it),
+        other => Err(AppError::msg(format!(
+            "unrecognized subcommand `{other}` (run `malm --help`)"
+        ))),
+    }
+}
+
+fn parse_no_args<I: Iterator<Item = OsString>>(
+    it: &mut ArgIter<I>,
+    help: &str,
+    cmd: Commands,
+) -> Result<SubOutcome> {
+    while let Some(arg) = it.next_str()? {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(SubOutcome::Help(help.to_owned())),
+            "--json" => it.json = true,
+            other => return Err(AppError::msg(format!("unexpected argument `{other}`"))),
+        }
+    }
+    Ok(SubOutcome::Cmd(cmd))
+}
+
+fn parse_use<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut specs = Vec::new();
+    let mut lib = false;
+    let mut backend = None;
+    let mut global = false;
+    let mut positional_only = false;
+
+    while let Some(arg) = it.next_str()? {
+        if positional_only {
+            specs.push(arg);
+            continue;
+        }
+        match arg.as_str() {
+            "--" => positional_only = true,
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm use [OPTIONS] <SPECS>...\n\nOptions:\n      --lib              Add packages under `[libraries]`\n      --backend <NAME>   Explicit backend override\n  -g, --global           Edit global config\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            "--lib" => lib = true,
+            "-g" | "--global" => global = true,
+            "--backend" => backend = Some(it.next_value("--backend")?),
+            s if s.starts_with("--backend=") => {
+                backend = s.strip_prefix("--backend=").map(ToOwned::to_owned);
+            }
+            s if s.starts_with('-') => {
+                return Err(AppError::msg(format!("unexpected option `{s}` for `use`")));
+            }
+            _ => specs.push(arg),
+        }
+    }
+    if specs.is_empty() {
+        return Err(AppError::msg(
+            "`malm use` requires at least one package spec",
+        ));
+    }
+    Ok(SubOutcome::Cmd(Commands::Use {
+        specs,
+        lib,
+        backend,
+        global,
+    }))
+}
+
+fn parse_remove<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut names = Vec::new();
+    let mut tool = false;
+    let mut lib = false;
+    let mut global = false;
+    let mut positional_only = false;
+
+    while let Some(arg) = it.next_str()? {
+        if positional_only {
+            names.push(arg);
+            continue;
+        }
+        match arg.as_str() {
+            "--" => positional_only = true,
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm remove [OPTIONS] <NAMES>...\n\nOptions:\n      --tool      Only remove from `[tools]`\n      --lib       Only remove from `[libraries]`\n  -g, --global    Edit global config\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            "--tool" => tool = true,
+            "--lib" => lib = true,
+            "-g" | "--global" => global = true,
+            s if s.starts_with('-') => {
+                return Err(AppError::msg(format!(
+                    "unexpected option `{s}` for `remove`"
+                )));
+            }
+            _ => names.push(arg),
+        }
+    }
+    if tool && lib {
+        return Err(AppError::msg("`--tool` and `--lib` cannot be combined"));
+    }
+    if names.is_empty() {
+        return Err(AppError::msg(
+            "`malm remove` requires at least one package name",
+        ));
+    }
+    Ok(SubOutcome::Cmd(Commands::Remove {
+        names,
+        tool,
+        lib,
+        global,
+    }))
+}
+
+fn parse_update<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut packages = Vec::new();
+    let mut positional_only = false;
+    while let Some(arg) = it.next_str()? {
+        if positional_only {
+            packages.push(arg);
+            continue;
+        }
+        match arg.as_str() {
+            "--" => positional_only = true,
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm update [PACKAGES]...\n\nRe-resolve version prefixes against backend indexes and rebuild.\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            s if s.starts_with('-') => {
+                return Err(AppError::msg(format!(
+                    "unexpected option `{s}` for `update`"
+                )));
+            }
+            _ => packages.push(arg),
+        }
+    }
+    Ok(SubOutcome::Cmd(Commands::Update { packages }))
+}
+
+fn parse_shell<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut specs = Vec::new();
+    let mut lib = false;
+    let mut backend = None;
+    let mut positional_only = false;
+
+    while let Some(arg) = it.next_str()? {
+        if positional_only {
+            specs.push(arg);
+            continue;
+        }
+        match arg.as_str() {
+            "--" => positional_only = true,
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm shell [OPTIONS] <SPECS>...\n\nOptions:\n      --lib              Treat specs as `[libraries]`\n      --backend <NAME>   Explicit backend override\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            "--lib" => lib = true,
+            "--backend" => backend = Some(it.next_value("--backend")?),
+            s if s.starts_with("--backend=") => {
+                backend = s.strip_prefix("--backend=").map(ToOwned::to_owned);
+            }
+            s if s.starts_with('-') => {
+                return Err(AppError::msg(format!(
+                    "unexpected option `{s}` for `shell`"
+                )));
+            }
+            _ => specs.push(arg),
+        }
+    }
+    if specs.is_empty() {
+        return Err(AppError::msg(
+            "`malm shell` requires at least one package spec",
+        ));
+    }
+    Ok(SubOutcome::Cmd(Commands::Shell {
+        specs,
+        lib,
+        backend,
+    }))
+}
+
+fn parse_x<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut specs = Vec::new();
+    let mut lib = false;
+    let mut backend = None;
+    let mut cmd = Vec::new();
+
+    while let Some(raw) = it.next_os() {
+        if raw == "--" {
+            cmd = it.rest_os();
+            break;
+        }
+        let arg = raw
+            .into_string()
+            .map_err(|bad| AppError::msg(format!("invalid UTF-8 argument: `{}`", bad.display())))?;
+        match arg.as_str() {
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm x [OPTIONS] <SPECS>... -- <CMD>...\n\nOptions:\n      --lib              Treat specs as `[libraries]`\n      --backend <NAME>   Explicit backend override\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            "--lib" => lib = true,
+            "--backend" => backend = Some(it.next_value("--backend")?),
+            s if s.starts_with("--backend=") => {
+                backend = s.strip_prefix("--backend=").map(ToOwned::to_owned);
+            }
+            s if s.starts_with('-') => {
+                return Err(AppError::msg(format!("unexpected option `{s}` for `x`")));
+            }
+            _ => specs.push(arg),
+        }
+    }
+    if specs.is_empty() {
+        return Err(AppError::msg("`malm x` requires at least one package spec"));
+    }
+    if cmd.is_empty() {
+        return Err(AppError::msg("`malm x` requires `-- <command> [args...]`"));
+    }
+    Ok(SubOutcome::Cmd(Commands::X {
+        specs,
+        lib,
+        backend,
+        cmd,
+    }))
+}
+
+fn parse_search<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut query = None;
+    let mut backend = None;
+    let mut positional_only = false;
+
+    while let Some(arg) = it.next_str()? {
+        if positional_only {
+            if query.is_none() {
+                query = Some(arg);
+                continue;
+            }
+            return Err(AppError::msg(format!("unexpected argument `{arg}`")));
+        }
+        match arg.as_str() {
+            "--" => positional_only = true,
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm search [OPTIONS] <QUERY>\n\nOptions:\n      --backend <NAME>   Explicit backend override\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            "--backend" => backend = Some(it.next_value("--backend")?),
+            s if s.starts_with("--backend=") => {
+                backend = s.strip_prefix("--backend=").map(ToOwned::to_owned);
+            }
+            s if s.starts_with('-') => {
+                return Err(AppError::msg(format!(
+                    "unexpected option `{s}` for `search`"
+                )));
+            }
+            _ if query.is_none() => query = Some(arg),
+            _ => return Err(AppError::msg(format!("unexpected argument `{arg}`"))),
+        }
+    }
+    let query = query.ok_or_else(|| AppError::msg("`malm search` requires a query"))?;
+    Ok(SubOutcome::Cmd(Commands::Search { query, backend }))
+}
+
+fn parse_versions<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut package = None;
+    let mut backend = None;
+    let mut positional_only = false;
+
+    while let Some(arg) = it.next_str()? {
+        if positional_only {
+            if package.is_none() {
+                package = Some(arg);
+                continue;
+            }
+            return Err(AppError::msg(format!("unexpected argument `{arg}`")));
+        }
+        match arg.as_str() {
+            "--" => positional_only = true,
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm versions [OPTIONS] <PACKAGE>\n\nOptions:\n      --backend <NAME>   Explicit backend override\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            "--backend" => backend = Some(it.next_value("--backend")?),
+            s if s.starts_with("--backend=") => {
+                backend = s.strip_prefix("--backend=").map(ToOwned::to_owned);
+            }
+            s if s.starts_with('-') => {
+                return Err(AppError::msg(format!(
+                    "unexpected option `{s}` for `versions`"
+                )));
+            }
+            _ if package.is_none() => package = Some(arg),
+            _ => return Err(AppError::msg(format!("unexpected argument `{arg}`"))),
+        }
+    }
+    let package =
+        package.ok_or_else(|| AppError::msg("`malm versions` requires a package name"))?;
+    Ok(SubOutcome::Cmd(Commands::Versions { package, backend }))
+}
+
+fn parse_shell_pos<I: Iterator<Item = OsString>>(
+    it: &mut ArgIter<I>,
+    name: &str,
+    build: impl FnOnce(Shell) -> Commands,
+) -> Result<SubOutcome> {
+    let mut shell_arg = None;
+    while let Some(arg) = it.next_str()? {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(format!(
+                    "Usage: malm {name} <bash|zsh|fish>\n"
+                )));
+            }
+            "--json" => it.json = true,
+            s if s.starts_with('-') => {
+                return Err(AppError::msg(format!(
+                    "unexpected option `{s}` for `{name}`"
+                )));
+            }
+            _ if shell_arg.is_none() => shell_arg = Some(arg),
+            _ => return Err(AppError::msg(format!("unexpected argument `{arg}`"))),
+        }
+    }
+    let raw = shell_arg.ok_or_else(|| {
+        AppError::msg(format!(
+            "`malm {name}` requires a shell (`bash`, `zsh`, or `fish`)"
+        ))
+    })?;
+    let shell: Shell = raw.parse().map_err(AppError::msg)?;
+    Ok(SubOutcome::Cmd(build(shell)))
+}
+
+fn parse_hook_env<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut shell_arg = None;
+    while let Some(arg) = it.next_str()? {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm hook-env --shell <bash|zsh|fish>\n".to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            "--shell" => shell_arg = Some(it.next_value("--shell")?),
+            s if s.starts_with("--shell=") => {
+                shell_arg = s.strip_prefix("--shell=").map(ToOwned::to_owned);
+            }
+            other => {
+                return Err(AppError::msg(format!(
+                    "unexpected argument `{other}` for `hook-env`"
+                )));
+            }
+        }
+    }
+    let raw = shell_arg
+        .ok_or_else(|| AppError::msg("`malm hook-env` requires `--shell <bash|zsh|fish>`"))?;
+    let shell: Shell = raw.parse().map_err(AppError::msg)?;
+    Ok(SubOutcome::Cmd(Commands::HookEnv { shell }))
+}
+
+fn parse_clean<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut args = CleanArgs::default();
+    while let Some(arg) = it.next_str()? {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm clean [OPTIONS]\n\nOptions:\n      --dry-run             Preview without deleting\n      --all                 Clean all non-ignored caches and index files\n      --stale               Clean stale project caches\n      --ephemeral           Clean ephemeral `shell`/`x` caches\n      --older-than <DUR>    Clean envs unused for longer than duration\n      --index               Clean cached Nixhub index files\n      --repo <PATH>         Restrict cleanup to repo prefix (repeatable)\n      --ignore <PATH>       Protect repo prefix from cleanup (repeatable)\n      --nix-gc              Run `nix-collect-garbage` after unpinning\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            "--dry-run" => args.dry_run = true,
+            "--all" => args.all = true,
+            "--stale" => args.stale = true,
+            "--ephemeral" => args.ephemeral = true,
+            "--index" => args.index = true,
+            "--nix-gc" => args.nix_gc = true,
+            "--older-than" => args.older_than = Some(it.next_value("--older-than")?),
+            s if s.starts_with("--older-than=") => {
+                args.older_than = s.strip_prefix("--older-than=").map(ToOwned::to_owned);
+            }
+            "--repo" => args.repos.push(it.next_value("--repo")?),
+            s if s.starts_with("--repo=") => {
+                if let Some(val) = s.strip_prefix("--repo=") {
+                    args.repos.push(val.to_owned());
+                }
+            }
+            "--ignore" => args.ignore.push(it.next_value("--ignore")?),
+            s if s.starts_with("--ignore=") => {
+                if let Some(val) = s.strip_prefix("--ignore=") {
+                    args.ignore.push(val.to_owned());
+                }
+            }
+            other => {
+                return Err(AppError::msg(format!(
+                    "unexpected argument `{other}` for `clean`"
+                )));
+            }
+        }
+    }
+    Ok(SubOutcome::Cmd(Commands::Clean(args)))
+}
+
+fn parse_cache<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut action = None;
+    while let Some(arg) = it.next_str()? {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm cache <COMMAND>\n\nCommands:\n  gc  Remove broken or superseded env cache entries and orphaned GC roots\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            "gc" if action.is_none() => action = Some(CacheAction::Gc),
+            other => {
+                return Err(AppError::msg(format!(
+                    "unexpected argument `{other}` for `cache` (expected `gc`)"
+                )));
+            }
+        }
+    }
+    let action = action.ok_or_else(|| AppError::msg("`malm cache` requires subcommand `gc`"))?;
+    Ok(SubOutcome::Cmd(Commands::Cache { action }))
+}
+
+/// Static tab-completion scripts for bash, zsh, and fish (replaces `clap_complete`).
+pub(crate) fn render_completions(shell: Shell) -> &'static str {
+    match shell {
+        Shell::Bash => BASH_COMPLETIONS,
+        Shell::Zsh => ZSH_COMPLETIONS,
+        Shell::Fish => FISH_COMPLETIONS,
+    }
+}
+
+const BASH_COMPLETIONS: &str = r#"_malm() {
+    local cur prev words cword
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local cmds="init use remove install update shell x search versions activate completions hook-env doctor clean cache"
+    if [[ ${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "${cmds} --json --skill --help --version" -- "${cur}") )
+        return 0
+    fi
+    case "${COMP_WORDS[1]}" in
+        activate|completions)
+            COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
+            ;;
+        cache)
+            COMPREPLY=( $(compgen -W "gc" -- "${cur}") )
+            ;;
+        use)
+            COMPREPLY=( $(compgen -W "--lib --backend --global -g --json" -- "${cur}") )
+            ;;
+        remove)
+            COMPREPLY=( $(compgen -W "--tool --lib --global -g --json" -- "${cur}") )
+            ;;
+        shell|x)
+            COMPREPLY=( $(compgen -W "--lib --backend --json" -- "${cur}") )
+            ;;
+        search|versions)
+            COMPREPLY=( $(compgen -W "--backend --json" -- "${cur}") )
+            ;;
+        clean)
+            COMPREPLY=( $(compgen -W "--dry-run --all --stale --ephemeral --older-than --index --repo --ignore --nix-gc --json" -- "${cur}") )
+            ;;
+    esac
+}
+complete -F _malm -o bashdefault -o default malm
+"#;
+
+const ZSH_COMPLETIONS: &str = r#"#compdef malm
+
+_malm() {
+    local -a commands
+    commands=(
+        'init:Create a starter malm.toml'
+        'use:Add or update tools or libraries'
+        'remove:Remove tools or libraries'
+        'install:Resolve and realize environment'
+        'update:Re-resolve version prefixes and rebuild'
+        'shell:Launch an ephemeral subshell'
+        'x:Run a one-off command in an ephemeral env'
+        'search:Search a backend package index'
+        'versions:List available versions for a package'
+        'activate:Print shell activation hook'
+        'completions:Generate shell completion scripts'
+        'hook-env:Internal prompt hook'
+        'doctor:Inspect configs, cache, and active env'
+        'clean:Clean cached environments and GC roots'
+        'cache:Manage local cache'
+    )
+    _arguments -C \
+        '--json[Emit machine-readable JSON]' \
+        '--skill[Print agent skill manual]' \
+        '(-h --help)'{-h,--help}'[Print help]' \
+        '(-V --version)'{-V,--version}'[Print version]' \
+        '1:command:->cmd' \
+        '*::arg:->args'
+
+    case "$state" in
+        cmd)
+            _describe -t commands 'malm command' commands
+            ;;
+        args)
+            case "$words[1]" in
+                activate|completions)
+                    _values 'shell' bash zsh fish
+                    ;;
+                cache)
+                    _values 'action' gc
+                    ;;
+                clean)
+                    _arguments \
+                        '--dry-run[Preview without deleting]' \
+                        '--all[Clean all caches]' \
+                        '--stale[Clean stale project caches]' \
+                        '--ephemeral[Clean ephemeral caches]' \
+                        '--older-than[Clean envs older than duration]:duration:' \
+                        '--index[Clean index files]' \
+                        '*--repo[Restrict to repo path]:path:_files -/' \
+                        '*--ignore[Protect repo path]:path:_files -/' \
+                        '--nix-gc[Run nix-collect-garbage]'
+                    ;;
+            esac
+            ;;
+    esac
+}
+
+compdef _malm malm
+"#;
+
+const FISH_COMPLETIONS: &str = r"complete -c malm -f
+complete -c malm -n '__fish_use_subcommand' -a 'init' -d 'Create a starter malm.toml'
+complete -c malm -n '__fish_use_subcommand' -a 'use' -d 'Add or update tools or libraries'
+complete -c malm -n '__fish_use_subcommand' -a 'remove' -d 'Remove tools or libraries'
+complete -c malm -n '__fish_use_subcommand' -a 'install' -d 'Resolve and realize environment'
+complete -c malm -n '__fish_use_subcommand' -a 'update' -d 'Re-resolve version prefixes and rebuild'
+complete -c malm -n '__fish_use_subcommand' -a 'shell' -d 'Launch an ephemeral subshell'
+complete -c malm -n '__fish_use_subcommand' -a 'x' -d 'Run a one-off command in an ephemeral env'
+complete -c malm -n '__fish_use_subcommand' -a 'search' -d 'Search a backend package index'
+complete -c malm -n '__fish_use_subcommand' -a 'versions' -d 'List available versions'
+complete -c malm -n '__fish_use_subcommand' -a 'activate' -d 'Print shell activation hook'
+complete -c malm -n '__fish_use_subcommand' -a 'completions' -d 'Generate shell completions'
+complete -c malm -n '__fish_use_subcommand' -a 'doctor' -d 'Inspect configs, cache, and active env'
+complete -c malm -n '__fish_use_subcommand' -a 'clean' -d 'Clean cached environments and GC roots'
+complete -c malm -n '__fish_use_subcommand' -a 'cache' -d 'Manage local cache'
+complete -c malm -n '__fish_seen_subcommand_from activate completions' -a 'bash zsh fish'
+complete -c malm -n '__fish_seen_subcommand_from cache' -a 'gc'
+complete -c malm -n '__fish_seen_subcommand_from use shell x' -l lib -d 'Treat specs as libraries'
+complete -c malm -n '__fish_seen_subcommand_from use remove' -s g -l global -d 'Edit global config'
+complete -c malm -n '__fish_seen_subcommand_from remove' -l tool -d 'Only remove from tools'
+complete -c malm -n '__fish_seen_subcommand_from remove' -l lib -d 'Only remove from libraries'
+complete -c malm -n '__fish_seen_subcommand_from clean' -l dry-run -d 'Preview without deleting'
+complete -c malm -n '__fish_seen_subcommand_from clean' -l all -d 'Clean all caches'
+complete -c malm -n '__fish_seen_subcommand_from clean' -l stale -d 'Clean stale project caches'
+complete -c malm -n '__fish_seen_subcommand_from clean' -l ephemeral -d 'Clean ephemeral caches'
+complete -c malm -n '__fish_seen_subcommand_from clean' -l index -d 'Clean index files'
+complete -c malm -n '__fish_seen_subcommand_from clean' -l nix-gc -d 'Run nix-collect-garbage'
+";
+
 #[cfg(test)]
 mod tests {
-    use clap::Parser as _;
+    use std::ffi::OsString;
 
-    use super::Cli;
+    use super::{ParseOutcome, parse_args};
+
+    fn parse(args: &[&str]) -> crate::output::Result<super::Cli> {
+        match parse_args(args.iter().map(OsString::from))? {
+            ParseOutcome::Run(cli) => Ok(cli),
+            ParseOutcome::Print(text) => Err(crate::output::AppError::msg(text)),
+        }
+    }
 
     #[test]
     fn parses_skill_and_json_flags() {
-        let skill = Cli::try_parse_from(["malm", "--skill"]).unwrap();
+        let skill = parse(&["malm", "--skill"]).unwrap();
         assert!(skill.skill);
         assert!(skill.command.is_none());
-        assert!(skill.validate().is_ok());
 
-        assert!(Cli::try_parse_from(["malm", "--skill", "--json"]).is_err());
+        assert!(parse(&["malm", "--skill", "--json"]).is_err());
+        assert!(parse(&["malm", "--skill", "doctor"]).is_err());
 
-        let skill_with_sub = Cli::try_parse_from(["malm", "--skill", "doctor"]).unwrap();
-        assert!(skill_with_sub.validate().is_err());
-
-        let doctor_json = Cli::try_parse_from(["malm", "--json", "doctor"]).unwrap();
+        let doctor_json = parse(&["malm", "--json", "doctor"]).unwrap();
         assert!(doctor_json.json);
         assert!(doctor_json.command.is_some());
+
+        let trailing_json = parse(&["malm", "doctor", "--json"]).unwrap();
+        assert!(trailing_json.json);
+    }
+
+    #[test]
+    fn parses_subcommands_flags_and_errors() {
+        use malm_core::shell::Shell;
+
+        assert!(matches!(
+            parse_args(["malm", "--help"].into_iter().map(OsString::from)).unwrap(),
+            ParseOutcome::Print(text) if text.contains("Usage: malm")
+        ));
+        assert!(matches!(
+            parse_args(["malm", "-V"].into_iter().map(OsString::from)).unwrap(),
+            ParseOutcome::Print(text) if text.starts_with("malm ")
+        ));
+
+        let hook = parse(&["malm", "hook-env", "--shell=zsh"]).unwrap();
+        assert!(matches!(
+            hook.command,
+            Some(super::Commands::HookEnv { shell: Shell::Zsh })
+        ));
+
+        let clean = parse(&[
+            "malm",
+            "clean",
+            "--dry-run",
+            "--stale",
+            "--older-than=7d",
+            "--repo",
+            "/a",
+            "--repo=/b",
+            "--ignore=/c",
+            "--nix-gc",
+        ])
+        .unwrap();
+        match clean.command {
+            Some(super::Commands::Clean(args)) => {
+                assert!(args.dry_run && args.stale && args.nix_gc);
+                assert_eq!(args.older_than.as_deref(), Some("7d"));
+                assert_eq!(args.repos, vec!["/a", "/b"]);
+                assert_eq!(args.ignore, vec!["/c"]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let search = parse(&["malm", "search", "--backend=nix", "--", "-foo"]).unwrap();
+        assert!(matches!(
+            search.command,
+            Some(super::Commands::Search { query, backend })
+                if query == "-foo" && backend.as_deref() == Some("nix")
+        ));
+
+        assert!(parse(&["malm", "remove", "--tool", "--lib", "rg"]).is_err());
+        assert!(parse(&["malm", "use"]).is_err());
+        assert!(parse(&["malm", "x", "rg"]).is_err());
+        assert!(parse(&["malm", "cache", "unknown"]).is_err());
     }
 }

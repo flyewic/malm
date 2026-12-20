@@ -1,7 +1,8 @@
 //! Precomputed environment cache and granular garbage collection.
 
-use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -10,7 +11,7 @@ use malm_core::env::EnvPatch;
 use malm_core::gc::ResolvedGcConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::discovery::{discover_global, discover_raw};
+use crate::discovery::{RawLayer, discover_raw_with_global, global_layer};
 use crate::paths::MalmPaths;
 use crate::write_atomic;
 
@@ -20,6 +21,10 @@ pub const CACHE_SCHEMA_VERSION: u32 = 2;
 /// Minimum age before `clean()` removes unreferenced temp files or GC root directories,
 /// protecting concurrent in-flight builds.
 const GC_GRACE_PERIOD: Duration = Duration::from_secs(60);
+
+/// Throttle `mtime` bumps on cache hits so every prompt doesn't issue a write syscall
+/// while keeping short `--older-than` windows (e.g. `30m`) accurate.
+const MTIME_TOUCH_INTERVAL: Duration = Duration::from_mins(5);
 
 /// Tracks where a cached environment originated so cleanup rules can filter by repo or ephemerality.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +43,16 @@ pub enum EnvSource {
         /// Package names included in the ephemeral environment.
         packages: Vec<String>,
     },
+}
+
+/// Minimal header for validating a cache hit without deserializing `EnvPatch` or `EnvSource`.
+#[derive(Deserialize)]
+struct CachedEnvHeader {
+    #[serde(default)]
+    version: u32,
+    env_key: String,
+    #[serde(default)]
+    gc_roots: Vec<PathBuf>,
 }
 
 /// A cached realized environment stored under `<cache_dir>/envs/<env_key>.json`.
@@ -190,12 +205,61 @@ impl EnvCache {
         self.envs_dir.join(format!("{env_key}.json"))
     }
 
+    /// Fast check for no-op prompts: verifies schema, key, and GC roots without deserializing
+    /// `EnvPatch` or `EnvSource`.
+    #[expect(
+        clippy::verbose_file_reads,
+        reason = "reuse open file descriptor to check mtime without an extra stat"
+    )]
+    pub fn is_valid(&self, env_key: &str) -> bool {
+        let path = self.entry_path(env_key);
+        let Ok(mut file) = File::open(&path) else {
+            return false;
+        };
+        let meta = file.metadata().ok();
+        let cap = meta
+            .as_ref()
+            .and_then(|m| usize::try_from(m.len()).ok())
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(cap);
+        if file.read_to_end(&mut bytes).is_err() {
+            return false;
+        }
+        let Ok(header) = serde_json::from_slice::<CachedEnvHeader>(&bytes) else {
+            return false;
+        };
+        if header.version != CACHE_SCHEMA_VERSION || header.env_key != env_key {
+            return false;
+        }
+        if header
+            .gc_roots
+            .iter()
+            .any(|root| fs::metadata(root).is_err())
+        {
+            return false;
+        }
+        maybe_touch_mtime(&path, meta.as_ref());
+        true
+    }
+
     /// Loads a cached environment if it exists, matches the current schema, and all GC roots resolve.
     ///
-    /// Touches the cache file's `mtime` on hit so `--older-than` reflects last-used time.
+    /// Touches the cache file's `mtime` on hit (throttled to [`MTIME_TOUCH_INTERVAL`]) so
+    /// `--older-than` reflects last-used time without writing on every prompt.
+    #[expect(
+        clippy::verbose_file_reads,
+        reason = "reuse open file descriptor to check mtime without an extra stat"
+    )]
     pub fn read_valid(&self, env_key: &str) -> Option<CachedEnv> {
         let path = self.entry_path(env_key);
-        let bytes = fs::read(&path).ok()?;
+        let mut file = File::open(&path).ok()?;
+        let meta = file.metadata().ok();
+        let cap = meta
+            .as_ref()
+            .and_then(|m| usize::try_from(m.len()).ok())
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(cap);
+        file.read_to_end(&mut bytes).ok()?;
         let cached: CachedEnv = serde_json::from_slice(&bytes).ok()?;
         if cached.version != CACHE_SCHEMA_VERSION || cached.env_key != env_key {
             return None;
@@ -205,7 +269,7 @@ impl EnvCache {
                 return None;
             }
         }
-        touch_mtime(&path);
+        maybe_touch_mtime(&path, meta.as_ref());
         Some(cached)
     }
 
@@ -235,6 +299,7 @@ impl EnvCache {
             ..CleanReport::default()
         };
         let mut live_keys = BTreeSet::new();
+        let mut stale_cache = StaleDiscoveryCache::new(paths);
 
         if self.envs_dir.is_dir() {
             for entry in fs::read_dir(&self.envs_dir)? {
@@ -257,7 +322,7 @@ impl EnvCache {
                     .unwrap_or("")
                     .to_owned();
 
-                match evaluate_env_entry(&path, &stem, paths, opts) {
+                match evaluate_env_entry(&path, &stem, &mut stale_cache, opts) {
                     EntryDecision::Keep => {
                         live_keys.insert(stem);
                     }
@@ -324,10 +389,70 @@ enum EntryDecision {
     Remove { label: String, reason: String },
 }
 
+enum CachedGlobalKey {
+    Unloaded,
+    Unavailable,
+    Key(String),
+}
+
+/// Memoizes global config and per-directory `env_key` lookups across a `clean` pass.
+struct StaleDiscoveryCache<'a> {
+    paths: &'a MalmPaths,
+    global_config_path: PathBuf,
+    global: Option<Result<Option<RawLayer>, ()>>,
+    global_key: CachedGlobalKey,
+    dir_keys: BTreeMap<PathBuf, Option<String>>,
+}
+
+impl<'a> StaleDiscoveryCache<'a> {
+    fn new(paths: &'a MalmPaths) -> Self {
+        Self {
+            paths,
+            global_config_path: paths.global_config_file(),
+            global: None,
+            global_key: CachedGlobalKey::Unloaded,
+            dir_keys: BTreeMap::new(),
+        }
+    }
+
+    fn global_layer(&mut self) -> Result<Option<RawLayer>, ()> {
+        self.global
+            .get_or_insert_with(|| global_layer(self.paths).map_err(|_err| ()))
+            .clone()
+    }
+
+    fn current_global_key(&mut self) -> Option<&str> {
+        if matches!(self.global_key, CachedGlobalKey::Unloaded) {
+            self.global_key = match self.global_layer() {
+                Ok(layer) => CachedGlobalKey::Key(
+                    crate::discovery::RawDiscovered::new(layer.into_iter().collect()).env_key,
+                ),
+                Err(()) => CachedGlobalKey::Unavailable,
+            };
+        }
+        match self.global_key {
+            CachedGlobalKey::Key(ref key) => Some(key.as_str()),
+            CachedGlobalKey::Unloaded | CachedGlobalKey::Unavailable => None,
+        }
+    }
+
+    fn current_dir_key(&mut self, dir: &Path) -> Option<&str> {
+        if !self.dir_keys.contains_key(dir) {
+            let key = self
+                .global_layer()
+                .ok()
+                .and_then(|global| discover_raw_with_global(global, dir).ok())
+                .map(|raw| raw.env_key);
+            self.dir_keys.insert(dir.to_path_buf(), key);
+        }
+        self.dir_keys.get(dir).and_then(Option::as_deref)
+    }
+}
+
 fn evaluate_env_entry(
     path: &Path,
     stem: &str,
-    paths: &MalmPaths,
+    stale_cache: &mut StaleDiscoveryCache<'_>,
     opts: &CleanOptions,
 ) -> EntryDecision {
     let Ok(bytes) = fs::read(path) else {
@@ -364,9 +489,14 @@ fn evaluate_env_entry(
     }
 
     match &cached.source {
-        EnvSource::Project { config_paths } => {
-            evaluate_project_entry(path, &cached.env_key, config_paths, label, paths, opts)
-        }
+        EnvSource::Project { config_paths } => evaluate_project_entry(
+            path,
+            &cached.env_key,
+            config_paths,
+            label,
+            stale_cache,
+            opts,
+        ),
         EnvSource::Ephemeral { .. } => {
             if opts.all {
                 return EntryDecision::Remove {
@@ -419,7 +549,7 @@ fn evaluate_project_entry(
     env_key: &str,
     config_paths: &[PathBuf],
     label: String,
-    paths: &MalmPaths,
+    stale_cache: &mut StaleDiscoveryCache<'_>,
     opts: &CleanOptions,
 ) -> EntryDecision {
     if is_ignored_repo(config_paths, &opts.ignore_repos) {
@@ -450,7 +580,7 @@ fn evaluate_project_entry(
             reason: "matched --repo".to_owned(),
         };
     }
-    if opts.stale && is_project_stale(paths, config_paths, env_key) {
+    if opts.stale && is_project_stale(stale_cache, config_paths, env_key) {
         return EntryDecision::Remove {
             label,
             reason: "stale (project removed or config changed)".to_owned(),
@@ -470,7 +600,11 @@ fn evaluate_project_entry(
     EntryDecision::Keep
 }
 
-fn is_project_stale(paths: &MalmPaths, config_paths: &[PathBuf], cached_key: &str) -> bool {
+fn is_project_stale(
+    stale_cache: &mut StaleDiscoveryCache<'_>,
+    config_paths: &[PathBuf],
+    cached_key: &str,
+) -> bool {
     if config_paths.is_empty() {
         return true;
     }
@@ -480,15 +614,12 @@ fn is_project_stale(paths: &MalmPaths, config_paths: &[PathBuf], cached_key: &st
     let Some(primary) = config_paths.last() else {
         return true;
     };
-    let current = if *primary == paths.global_config_file() {
-        discover_global(paths)
+    let current = if *primary == stale_cache.global_config_path {
+        stale_cache.current_global_key()
     } else {
-        discover_raw(paths, primary.parent().unwrap_or(primary))
+        stale_cache.current_dir_key(primary.parent().unwrap_or(primary))
     };
-    match current {
-        Ok(raw) => raw.env_key != cached_key,
-        Err(_) => false,
-    }
+    current.is_some_and(|key| key != cached_key)
 }
 
 fn is_ignored_repo(config_paths: &[PathBuf], ignore: &[PathBuf]) -> bool {
@@ -576,6 +707,16 @@ fn clean_index_dir(
         }
     }
     Ok(count)
+}
+
+fn maybe_touch_mtime(path: &Path, meta: Option<&fs::Metadata>) {
+    let needs_touch = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_none_or(|age| age >= MTIME_TOUCH_INTERVAL);
+    if needs_touch {
+        touch_mtime(path);
+    }
 }
 
 fn touch_mtime(path: &Path) {

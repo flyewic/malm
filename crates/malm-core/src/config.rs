@@ -238,7 +238,73 @@ pub struct ResolvedConfig {
     pub gc: ResolvedGcConfig,
 }
 
+impl Default for ResolvedConfig {
+    fn default() -> Self {
+        Self {
+            default_backend: DEFAULT_BACKEND.to_owned(),
+            auto_build: false,
+            tools: BTreeMap::new(),
+            libraries: BTreeMap::new(),
+            env: BTreeMap::new(),
+            gc: ResolvedGcConfig::default(),
+        }
+    }
+}
+
 impl ResolvedConfig {
+    /// Applies the user's global config layer on top of `self` (honoring `auto_build` and `[gc]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if any version string, env variable name, or `[gc]` duration is
+    /// invalid or blocked.
+    pub fn apply_global_layer(&mut self, layer: &ConfigFile) -> Result<(), ConfigError> {
+        if let Some(auto_build) = layer.settings.auto_build {
+            self.auto_build = auto_build;
+        }
+        self.gc = ResolvedGcConfig::resolve(&layer.gc)?;
+        self.apply_project_layer(layer)
+    }
+
+    /// Applies a project config layer on top of `self`.
+    ///
+    /// Security: `auto_build` and `[gc]` are ignored so an untrusted project `malm.toml` cannot
+    /// force automatic builds or GC on `cd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if any version string or env variable name is invalid or blocked.
+    pub fn apply_project_layer(&mut self, layer: &ConfigFile) -> Result<(), ConfigError> {
+        if let Some(ref backend) = layer.settings.default_backend {
+            self.default_backend.clone_from(backend);
+        }
+        for (name, spec) in &layer.tools {
+            self.tools.insert(
+                name.clone(),
+                resolve_one(name, spec, &self.default_backend)?,
+            );
+        }
+        for (name, spec) in &layer.libraries {
+            self.libraries.insert(
+                name.clone(),
+                resolve_one(name, spec, &self.default_backend)?,
+            );
+        }
+        for (k, v) in &layer.env {
+            if !is_valid_shell_ident(k) {
+                return Err(ConfigError::InvalidEnvKey(k.clone()));
+            }
+            if is_reserved_env_name(k) {
+                return Err(ConfigError::ReservedEnvKey(k.clone()));
+            }
+            if is_blocked_env_key(k) {
+                return Err(ConfigError::BlockedEnvKey(k.clone()));
+            }
+            self.env.insert(k.clone(), v.clone());
+        }
+        Ok(())
+    }
+
     /// Merges an optional global config and project layers (lowest to highest precedence).
     ///
     /// Security: `auto_build` is honored ONLY from `global` so an untrusted project `malm.toml`
@@ -252,49 +318,14 @@ impl ResolvedConfig {
         global: Option<&ConfigFile>,
         project_layers: &[ConfigFile],
     ) -> Result<Self, ConfigError> {
-        let mut default_backend = DEFAULT_BACKEND.to_owned();
-        let auto_build = global.and_then(|g| g.settings.auto_build).unwrap_or(false);
-        let mut tools: BTreeMap<String, ResolvedToolSpec> = BTreeMap::new();
-        let mut libraries: BTreeMap<String, ResolvedToolSpec> = BTreeMap::new();
-        let mut env: BTreeMap<String, String> = BTreeMap::new();
-
-        for layer in global.into_iter().chain(project_layers.iter()) {
-            if let Some(ref backend) = layer.settings.default_backend {
-                default_backend.clone_from(backend);
-            }
-            for (name, spec) in &layer.tools {
-                tools.insert(name.clone(), resolve_one(name, spec, &default_backend)?);
-            }
-            for (name, spec) in &layer.libraries {
-                libraries.insert(name.clone(), resolve_one(name, spec, &default_backend)?);
-            }
-            for (k, v) in &layer.env {
-                if !is_valid_shell_ident(k) {
-                    return Err(ConfigError::InvalidEnvKey(k.clone()));
-                }
-                if is_reserved_env_name(k) {
-                    return Err(ConfigError::ReservedEnvKey(k.clone()));
-                }
-                if is_blocked_env_key(k) {
-                    return Err(ConfigError::BlockedEnvKey(k.clone()));
-                }
-                env.insert(k.clone(), v.clone());
-            }
+        let mut resolved = Self::default();
+        if let Some(g) = global {
+            resolved.apply_global_layer(g)?;
         }
-
-        let gc = match global {
-            Some(g) => ResolvedGcConfig::resolve(&g.gc)?,
-            None => ResolvedGcConfig::default(),
-        };
-
-        Ok(Self {
-            default_backend,
-            auto_build,
-            tools,
-            libraries,
-            env,
-            gc,
-        })
+        for layer in project_layers {
+            resolved.apply_project_layer(layer)?;
+        }
+        Ok(resolved)
     }
 
     /// Returns `true` if the resolved config declares no tools, libraries, or env vars.

@@ -1,11 +1,33 @@
 //! Environment patch and reversible shell transition state machine.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Read-only view of an environment, letting callers avoid cloning every process env var.
+pub trait EnvLookup {
+    /// Returns the value of `key`, if present.
+    fn get_var(&self, key: &str) -> Option<Cow<'_, str>>;
+
+    /// Returns `true` if `key` is set in the environment.
+    fn has_var(&self, key: &str) -> bool {
+        self.get_var(key).is_some()
+    }
+}
+
+impl EnvLookup for BTreeMap<String, String> {
+    fn get_var(&self, key: &str) -> Option<Cow<'_, str>> {
+        self.get(key).map(|v| Cow::Borrowed(v.as_str()))
+    }
+
+    fn has_var(&self, key: &str) -> bool {
+        self.contains_key(key)
+    }
+}
 
 /// Environment variable storing the active `blake3` environment key.
 pub const ENV_HASH_VAR: &str = "__MALM_HASH";
@@ -174,16 +196,56 @@ pub enum EnvMutation {
     },
 }
 
+fn collect_touched_env<E: EnvLookup + ?Sized>(
+    current_env: &E,
+    prev_state: Option<&EnvState>,
+    active_patch: Option<&EnvPatch>,
+) -> BTreeMap<String, String> {
+    let mut touched = BTreeSet::new();
+    if let Some(prev) = prev_state {
+        for key in prev.prepended.keys() {
+            touched.insert(key.as_str());
+        }
+        for key in prev.original_env.keys() {
+            touched.insert(key.as_str());
+        }
+    }
+    if let Some(patch) = active_patch {
+        if !patch.path_prepend.is_empty() {
+            touched.insert("PATH");
+        }
+        for key in patch.env_prepend.keys() {
+            touched.insert(key.as_str());
+        }
+        for key in &patch.env_unset {
+            touched.insert(key.as_str());
+        }
+        for key in patch.env_set.keys() {
+            touched.insert(key.as_str());
+        }
+    }
+
+    let mut slice = BTreeMap::new();
+    for key in touched {
+        if let Some(val) = current_env.get_var(key) {
+            slice.insert(key.to_owned(), val.into_owned());
+        }
+    }
+    slice
+}
+
 /// Computes the minimal shell mutations to transition from `prev_state` to `next_patch`.
 ///
 /// Reverts `prev_state` against `current_env`, applies `next_patch` on top, and returns
 /// only the net mutations plus the new [`EnvState`] to store in `__MALM_DIFF`.
-pub fn compute_transition(
-    current_env: &BTreeMap<String, String>,
+pub fn compute_transition<E: EnvLookup + ?Sized>(
+    current_env: &E,
     prev_state: Option<&EnvState>,
     next_patch: Option<&EnvPatch>,
 ) -> (Vec<EnvMutation>, Option<EnvState>) {
-    let mut working = current_env.clone();
+    let active_patch = next_patch.filter(|p| !p.is_empty());
+    let original_slice = collect_touched_env(current_env, prev_state, active_patch);
+    let mut working = original_slice.clone();
 
     // 1. Revert previous state.
     if let Some(prev) = prev_state {
@@ -215,7 +277,7 @@ pub fn compute_transition(
     let baseline = working.clone();
 
     // 2. Apply next patch and record the new EnvState.
-    let new_state = next_patch.filter(|p| !p.is_empty()).map(|patch| {
+    let new_state = active_patch.map(|patch| {
         let mut state = EnvState::default();
 
         // Combine `path_prepend` and any `env_prepend["PATH"]` into a single `PATH` prepend.
@@ -267,17 +329,17 @@ pub fn compute_transition(
         state
     });
 
-    // 3. Diff `current_env` -> `working` into deterministic mutations.
+    // 3. Diff `original_slice` -> `working` into deterministic mutations.
     let mut mutations = Vec::new();
     for (key, new_val) in &working {
-        if current_env.get(key) != Some(new_val) {
+        if original_slice.get(key) != Some(new_val) {
             mutations.push(EnvMutation::Set {
                 key: key.clone(),
                 value: new_val.clone(),
             });
         }
     }
-    for key in current_env.keys() {
+    for key in original_slice.keys() {
         if !working.contains_key(key) {
             mutations.push(EnvMutation::Unset { key: key.clone() });
         }

@@ -8,42 +8,114 @@ mod commands;
 mod output;
 mod skill;
 
-use std::io;
+use std::env;
 use std::process::ExitCode;
 
-use clap::Parser as _;
+use log::{Level, LevelFilter, Metadata, Record};
 use malm_backend::BackendRegistry;
 use malm_backend_nix::NixBackend;
 use malm_core::lockfile::PackageKind;
 use malm_engine::cache::CleanOptions;
 use malm_engine::paths::MalmPaths;
 use malm_engine::{ConfigTarget, Engine};
-use miette::{Result, bail};
 
-use crate::cli::{CacheAction, Cli, Commands};
-use crate::output::{OutputMode, write_raw_out};
+use crate::cli::{CacheAction, Commands, ParseOutcome, parse_args};
+use crate::output::{AppError, OutputMode, Result, print_error, write_raw_out};
+
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        if metadata.level() > log::max_level() {
+            return false;
+        }
+        metadata.level() <= Level::Warn || metadata.target().starts_with("malm")
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        if self.enabled(record.metadata()) {
+            let level = match record.level() {
+                Level::Error => "error",
+                Level::Warn => "warn",
+                Level::Info => "info",
+                Level::Debug => "debug",
+                Level::Trace => "trace",
+            };
+            eprintln!("malm: {level}: {}", record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static LOGGER: StderrLogger = StderrLogger;
+
+fn init_logger() {
+    let level = env::var("RUST_LOG")
+        .ok()
+        .as_deref()
+        .and_then(parse_rust_log_level)
+        .unwrap_or(LevelFilter::Warn);
+    if log::set_logger(&LOGGER).is_ok() {
+        log::set_max_level(level);
+    }
+}
+
+fn parse_rust_log_level(raw: &str) -> Option<LevelFilter> {
+    let mut best = None;
+    for part in raw.split(',') {
+        let token = part.trim();
+        let level_str = match token.split_once('=') {
+            Some((target, lvl)) if target.starts_with("malm") => lvl.trim(),
+            Some(_) => continue,
+            None => token,
+        };
+        let parsed = match level_str.to_ascii_lowercase().as_str() {
+            "off" => LevelFilter::Off,
+            "error" => LevelFilter::Error,
+            "warn" => LevelFilter::Warn,
+            "info" => LevelFilter::Info,
+            "debug" => LevelFilter::Debug,
+            "trace" => LevelFilter::Trace,
+            _ => continue,
+        };
+        best = Some(best.map_or(parsed, |cur: LevelFilter| cur.max(parsed)));
+    }
+    best
+}
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .with_writer(io::stderr)
-        .init();
+    init_logger();
 
     match run() {
         Ok(code) => code,
-        Err(report) => {
-            eprintln!("{report:?}");
+        Err(err) => {
+            print_error(&err);
             ExitCode::FAILURE
         }
     }
 }
 
+fn build_engine() -> Engine {
+    let paths = MalmPaths::discover();
+    Engine::with_lazy_registry(paths, |cache_dir| {
+        let mut registry = BackendRegistry::new();
+        match NixBackend::with_nixhub(cache_dir) {
+            Ok(nix) => registry.register(Box::new(nix)),
+            Err(err) => eprintln!("malm: warning: {err}"),
+        }
+        registry
+    })
+}
+
 fn run() -> Result<ExitCode> {
-    let cli = Cli::parse();
-    cli.validate()?;
+    let cli = match parse_args(env::args_os())? {
+        ParseOutcome::Print(text) => {
+            write_raw_out(text.as_bytes())?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        ParseOutcome::Run(cli) => cli,
+    };
 
     if cli.skill {
         write_raw_out(skill::SKILL_MANUAL.as_bytes())?;
@@ -51,7 +123,9 @@ fn run() -> Result<ExitCode> {
     }
 
     let Some(command) = cli.command else {
-        bail!("a subcommand (or `--skill`) is required (run `malm --help`)");
+        return Err(AppError::msg(
+            "a subcommand (or `--skill`) is required (run `malm --help`)",
+        ));
     };
 
     let mode = if cli.json {
@@ -60,15 +134,7 @@ fn run() -> Result<ExitCode> {
         OutputMode::Human
     };
 
-    let paths = MalmPaths::discover();
-    let engine = Engine::with_lazy_registry(paths, |cache_dir| {
-        let mut registry = BackendRegistry::new();
-        match NixBackend::with_nixhub(cache_dir) {
-            Ok(nix) => registry.register(Box::new(nix)),
-            Err(err) => eprintln!("malm: warning: {err}"),
-        }
-        registry
-    });
+    let engine = build_engine();
 
     match command {
         Commands::Init => commands::cmd_init(mode),

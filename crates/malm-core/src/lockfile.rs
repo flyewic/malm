@@ -126,15 +126,27 @@ impl Lockfile {
     /// Returns [`LockfileError`] if TOML parsing fails, the schema version is unsupported, or an
     /// entry is filed under the wrong key.
     pub fn from_toml_str(input: &str) -> Result<Self, LockfileError> {
-        // Check the version alone first, since other versions may not match this schema at all.
-        let header: LockfileHeader = toml::from_str(input)?;
-        if header.version != LOCKFILE_VERSION {
+        let lock: Self = match toml::from_str(input) {
+            Ok(lock) => lock,
+            Err(parse_err) => {
+                // Other schema versions may not match `Lockfile`; surface UnsupportedVersion if so.
+                if let Ok(header) = toml::from_str::<LockfileHeader>(input)
+                    && header.version != LOCKFILE_VERSION
+                {
+                    return Err(LockfileError::UnsupportedVersion {
+                        found: header.version,
+                        supported: LOCKFILE_VERSION,
+                    });
+                }
+                return Err(LockfileError::TomlParse(parse_err));
+            }
+        };
+        if lock.version != LOCKFILE_VERSION {
             return Err(LockfileError::UnsupportedVersion {
-                found: header.version,
+                found: lock.version,
                 supported: LOCKFILE_VERSION,
             });
         }
-        let lock: Self = toml::from_str(input)?;
         for (key, pkg) in &lock.packages {
             let expected = Self::key(pkg.kind, &pkg.name);
             if key != &expected {

@@ -3,10 +3,12 @@
 use std::fs;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::OnceLock;
 
+use log::warn;
 use malm_core::config::{CONFIG_FILENAME, ConfigFile, LOCKFILE_FILENAME, ResolvedConfig};
 use malm_core::lockfile::{Lockfile, PackageKind};
-use tracing::warn;
 
 use crate::EngineError;
 use crate::paths::MalmPaths;
@@ -56,6 +58,8 @@ impl RawDiscovered {
     /// Returns [`EngineError`] if any file is invalid UTF-8 or malformed TOML.
     pub fn parse(self) -> Result<DiscoveredEnv, EngineError> {
         let mut parsed_layers = Vec::with_capacity(self.layers.len());
+        let mut resolved = ResolvedConfig::default();
+
         for raw in self.layers {
             let config_str = std::str::from_utf8(&raw.config_bytes).map_err(|source| {
                 EngineError::InvalidUtf8 {
@@ -63,15 +67,20 @@ impl RawDiscovered {
                     source,
                 }
             })?;
-            // Validating each layer alone lets the error name the file it came from.
-            let config = ConfigFile::from_toml_str(config_str)
-                .and_then(|config| {
-                    ResolvedConfig::merge(None, std::slice::from_ref(&config)).map(|_| config)
-                })
-                .map_err(|source| EngineError::ConfigIn {
+            let config =
+                ConfigFile::from_toml_str(config_str).map_err(|source| EngineError::ConfigIn {
                     path: raw.config_path.clone(),
                     source,
                 })?;
+            let apply_res = if raw.is_global {
+                resolved.apply_global_layer(&config)
+            } else {
+                resolved.apply_project_layer(&config)
+            };
+            apply_res.map_err(|source| EngineError::ConfigIn {
+                path: raw.config_path.clone(),
+                source,
+            })?;
 
             let lockfile = match raw.lock_bytes {
                 Some(ref bytes) => {
@@ -100,17 +109,6 @@ impl RawDiscovered {
                 is_global: raw.is_global,
             });
         }
-
-        let global_cfg = parsed_layers
-            .iter()
-            .find(|l| l.is_global)
-            .map(|l| &l.config);
-        let project_cfgs: Vec<ConfigFile> = parsed_layers
-            .iter()
-            .filter(|l| !l.is_global)
-            .map(|l| l.config.clone())
-            .collect();
-        let resolved = ResolvedConfig::merge(global_cfg, &project_cfgs)?;
 
         Ok(DiscoveredEnv {
             layers: parsed_layers,
@@ -180,11 +178,9 @@ impl DiscoveredEnv {
 pub fn find_nearest_config(cwd: &Path) -> Option<PathBuf> {
     let mut cursor = Some(cwd);
     while let Some(dir) = cursor {
-        if is_trusted_dir(dir) {
-            let candidate = dir.join(CONFIG_FILENAME);
-            if candidate.is_file() && is_trusted_file(&candidate) {
-                return Some(candidate);
-            }
+        let candidate = dir.join(CONFIG_FILENAME);
+        if is_trusted_file(&candidate) && is_trusted_dir(dir) {
+            return Some(candidate);
         }
         cursor = dir.parent();
     }
@@ -199,20 +195,34 @@ pub fn find_nearest_config(cwd: &Path) -> Option<PathBuf> {
 ///
 /// Returns [`EngineError`] if an existing file cannot be read.
 pub fn discover_raw(paths: &MalmPaths, cwd: &Path) -> Result<RawDiscovered, EngineError> {
-    let mut layers = global_layer(paths)?;
+    let global = global_layer(paths)?;
+    discover_raw_with_global(global, cwd)
+}
+
+pub(crate) fn discover_raw_with_global(
+    global: Option<RawLayer>,
+    cwd: &Path,
+) -> Result<RawDiscovered, EngineError> {
+    let mut layers = Vec::new();
+    if let Some(layer) = global {
+        layers.push(layer);
+    }
 
     // Walk up from `cwd` to the filesystem root, then reverse so root -> cwd order.
     let mut ancestors = Vec::new();
     let mut cursor = Some(cwd);
     while let Some(dir) = cursor {
         let config_path = dir.join(CONFIG_FILENAME);
-        if is_trusted_dir(dir) && is_trusted_file(&config_path) {
+        if let Some(config_bytes) = read_trusted_in_dir(&config_path, dir)? {
             let lock_path = dir.join(LOCKFILE_FILENAME);
-            let lock_trusted = is_trusted_file(&lock_path);
-            ancestors.extend(read_layer(config_path, lock_path)?.map(|mut layer| {
-                layer.lock_bytes = layer.lock_bytes.filter(|_| lock_trusted);
-                layer
-            }));
+            let lock_bytes = read_trusted_file(&lock_path)?;
+            ancestors.push(RawLayer {
+                config_path,
+                config_bytes,
+                lock_path,
+                lock_bytes,
+                is_global: false,
+            });
         }
         cursor = dir.parent();
     }
@@ -227,18 +237,17 @@ pub fn discover_raw(paths: &MalmPaths, cwd: &Path) -> Result<RawDiscovered, Engi
 ///
 /// Returns [`EngineError`] if the global config or lockfile cannot be read.
 pub fn discover_global(paths: &MalmPaths) -> Result<RawDiscovered, EngineError> {
-    Ok(RawDiscovered::new(global_layer(paths)?))
+    Ok(RawDiscovered::new(
+        global_layer(paths)?.into_iter().collect(),
+    ))
 }
 
-fn global_layer(paths: &MalmPaths) -> Result<Vec<RawLayer>, EngineError> {
+pub(crate) fn global_layer(paths: &MalmPaths) -> Result<Option<RawLayer>, EngineError> {
     let layer = read_layer(paths.global_config_file(), paths.global_lock_file())?;
-    Ok(layer
-        .map(|layer| RawLayer {
-            is_global: true,
-            ..layer
-        })
-        .into_iter()
-        .collect())
+    Ok(layer.map(|layer| RawLayer {
+        is_global: true,
+        ..layer
+    }))
 }
 
 fn read_layer(config_path: PathBuf, lock_path: PathBuf) -> Result<Option<RawLayer>, EngineError> {
@@ -253,6 +262,47 @@ fn read_layer(config_path: PathBuf, lock_path: PathBuf) -> Result<Option<RawLaye
         lock_bytes,
         is_global: false,
     }))
+}
+
+/// Verifies `path` is a trusted regular file in a trusted `dir` BEFORE opening it
+/// (so a malicious FIFO in `/tmp/malm.toml` cannot block `open`), then reads its bytes.
+fn read_trusted_in_dir(path: &Path, dir: &Path) -> Result<Option<Vec<u8>>, EngineError> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(None);
+    };
+    if !is_trusted_file_meta(path, &meta) || !is_trusted_dir(dir) {
+        return Ok(None);
+    }
+    let Some(file) = open_if_exists(path)? else {
+        return Ok(None);
+    };
+    let Ok(open_meta) = file.metadata() else {
+        return Ok(None);
+    };
+    if !is_trusted_file_meta(path, &open_meta) {
+        return Ok(None);
+    }
+    read_open_limited(path, file, &open_meta).map(Some)
+}
+
+/// Verifies `path` is a trusted regular file BEFORE opening it, then reads its bytes.
+fn read_trusted_file(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(None);
+    };
+    if !is_trusted_file_meta(path, &meta) {
+        return Ok(None);
+    }
+    let Some(file) = open_if_exists(path)? else {
+        return Ok(None);
+    };
+    let Ok(open_meta) = file.metadata() else {
+        return Ok(None);
+    };
+    if !is_trusted_file_meta(path, &open_meta) {
+        return Ok(None);
+    }
+    read_open_limited(path, file, &open_meta).map(Some)
 }
 
 #[cfg(unix)]
@@ -281,29 +331,45 @@ fn is_trusted_dir(_dir: &Path) -> bool {
 
 #[cfg(unix)]
 fn is_trusted_file(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
+    is_trusted_file_meta(path, &meta)
+}
+
+#[cfg(not(unix))]
+fn is_trusted_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+#[cfg(unix)]
+fn is_trusted_file_meta(path: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
     if !meta.is_file() {
         return false;
     }
-    if is_writable_by_others(&meta) {
-        warn!(path = %path.display(), "ignoring config file that other users can write to");
+    if is_writable_by_others(meta) {
+        warn!(
+            "ignoring config file that other users can write to: {}",
+            path.display()
+        );
         return false;
     }
     if let Some(my_uid) = current_uid()
         && meta.uid() != my_uid
     {
-        warn!(path = %path.display(), "ignoring malm.toml owned by another user");
+        warn!(
+            "ignoring malm.toml owned by another user: {}",
+            path.display()
+        );
         return false;
     }
     true
 }
 
 #[cfg(not(unix))]
-fn is_trusted_file(_path: &Path) -> bool {
-    true
+fn is_trusted_file_meta(_path: &Path, meta: &fs::Metadata) -> bool {
+    meta.is_file()
 }
 
 /// Group-writable is fine for the user's own group, since a umask of 002 is the default on distros
@@ -317,36 +383,33 @@ fn is_writable_by_others(meta: &fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
+fn process_ids() -> (Option<u32>, Option<u32>) {
+    static IDS: OnceLock<(Option<u32>, Option<u32>)> = OnceLock::new();
+    *IDS.get_or_init(|| {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata("/proc/self")
+            .ok()
+            .or_else(|| dirs::home_dir().and_then(|home| fs::metadata(home).ok()));
+        match meta {
+            Some(m) => (Some(m.uid()), Some(m.gid())),
+            None => (None, None),
+        }
+    })
+}
+
+#[cfg(unix)]
 fn current_gid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt as _;
-    fs::metadata("/proc/self")
-        .ok()
-        .or_else(|| dirs::home_dir().and_then(|home| fs::metadata(home).ok()))
-        .map(|meta| meta.gid())
+    process_ids().1
 }
 
 #[cfg(unix)]
 fn current_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt as _;
-    if let Ok(meta) = fs::metadata("/proc/self") {
-        return Some(meta.uid());
-    }
-    dirs::home_dir()
-        .and_then(|h| fs::metadata(h).ok())
-        .map(|m| m.uid())
+    process_ids().0
 }
 
-/// Reads `path`, treating anything that isn't a readable file there as absent.
-///
-/// Discovery probes every ancestor, so an unsearchable parent or a directory that happens to be
-/// called `malm.toml` must not break everything below it.
-fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
-    match read_limited(path) {
-        Ok(bytes) if bytes.len() > MAX_CONFIG_BYTES => Err(EngineError::ConfigTooLarge {
-            path: path.to_path_buf(),
-            limit: MAX_CONFIG_BYTES,
-        }),
-        Ok(bytes) => Ok(Some(bytes)),
+fn open_if_exists(path: &Path) -> Result<Option<fs::File>, EngineError> {
+    match fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
         Err(err)
             if matches!(
                 err.kind(),
@@ -365,14 +428,63 @@ fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
     }
 }
 
+/// Reads `path`, treating anything that isn't a readable regular file there as absent.
+///
+/// Stats before opening so a FIFO or device file cannot block discovery.
+fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
+    let meta = match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Ok(None),
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::NotFound
+                    | ErrorKind::PermissionDenied
+                    | ErrorKind::IsADirectory
+                    | ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(source) => {
+            return Err(EngineError::IoPath {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let Some(file) = open_if_exists(path)? else {
+        return Ok(None);
+    };
+    read_open_limited(path, file, &meta).map(Some)
+}
+
 /// Reads at most one byte past [`MAX_CONFIG_BYTES`], so oversized files are never loaded whole.
-fn read_limited(path: &Path) -> std::io::Result<Vec<u8>> {
+fn read_open_limited(
+    path: &Path,
+    file: fs::File,
+    meta: &fs::Metadata,
+) -> Result<Vec<u8>, EngineError> {
     let limit = u64::try_from(MAX_CONFIG_BYTES).unwrap_or(u64::MAX);
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
+    if meta.len() > limit {
+        return Err(EngineError::ConfigTooLarge {
+            path: path.to_path_buf(),
+            limit: MAX_CONFIG_BYTES,
+        });
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    match file.take(limit.saturating_add(1)).read_to_end(&mut bytes) {
+        Ok(_) if bytes.len() > MAX_CONFIG_BYTES => Err(EngineError::ConfigTooLarge {
+            path: path.to_path_buf(),
+            limit: MAX_CONFIG_BYTES,
+        }),
+        Ok(_) => Ok(bytes),
+        Err(source) => Err(EngineError::IoPath {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 type LayerBytes<'a> = (&'a PathBuf, &'a Vec<u8>, &'a PathBuf, &'a Option<Vec<u8>>);

@@ -3,12 +3,13 @@
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use log::debug;
 use malm_backend::{BackendError, SearchResult};
 use serde::{Deserialize, Deserializer, Serialize};
 use tempfile::NamedTempFile;
-use tracing::debug;
 
 const DEFAULT_BASE_URL: &str = "https://search.devbox.sh/v2";
 const CACHE_TTL: Duration = Duration::from_hours(6);
@@ -125,7 +126,17 @@ pub struct NixhubClient {
 impl NixhubClient {
     /// Creates a Nixhub client storing cached responses under `cache_dir/index/nixhub`.
     pub fn new(cache_dir: &Path) -> Self {
+        #[expect(
+            deprecated,
+            reason = "ring is chosen over aws-lc-rs for smaller binary size"
+        )]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .unversioned_rustls_crypto_provider(provider)
+            .build();
         let config = ureq::Agent::config_builder()
+            .tls_config(tls)
             .timeout_global(Some(Duration::from_secs(20)))
             .timeout_connect(Some(Duration::from_secs(5)))
             .http_status_as_error(false)
@@ -164,7 +175,7 @@ impl NixhubClient {
             return;
         };
         if let Err(err) = fs::create_dir_all(parent) {
-            debug!(error = %err, "failed creating nixhub cache dir");
+            debug!("failed creating nixhub cache dir: {err}");
             return;
         }
         let Ok(mut tmp) = NamedTempFile::new_in(parent) else {
@@ -172,11 +183,11 @@ impl NixhubClient {
             return;
         };
         if let Err(err) = tmp.write_all(body) {
-            debug!(error = %err, "failed writing nixhub cache temp file");
+            debug!("failed writing nixhub cache temp file: {err}");
             return;
         }
         if let Err(err) = tmp.persist(path) {
-            debug!(error = %err, "failed persisting nixhub cache file");
+            debug!("failed persisting nixhub cache file: {err}");
         }
     }
 }
@@ -191,7 +202,7 @@ impl VersionIndex for NixhubClient {
         if freshness == Freshness::AllowCached
             && let Some(cached) = Self::read_fresh_cache(&cache_file)
         {
-            debug!(package = name, "nixhub cache hit");
+            debug!("nixhub cache hit for {name}");
             return Ok(cached);
         }
 
@@ -200,7 +211,7 @@ impl VersionIndex for NixhubClient {
             Ok(resp) => resp,
             Err(err) => {
                 if let Some(stale) = Self::read_stale_cache(&cache_file) {
-                    debug!(package = name, "nixhub offline, using stale cache");
+                    debug!("nixhub offline for {name}, using stale cache");
                     return Ok(stale);
                 }
                 return Err(BackendError::Index(format!(
@@ -218,10 +229,7 @@ impl VersionIndex for NixhubClient {
         }
         if status == 429 || status >= 500 {
             if let Some(stale) = Self::read_stale_cache(&cache_file) {
-                debug!(
-                    package = name,
-                    status, "nixhub transient error, using stale cache"
-                );
+                debug!("nixhub transient HTTP {status} for {name}, using stale cache");
                 return Ok(stale);
             }
             return Err(BackendError::Index(format!(
@@ -238,7 +246,7 @@ impl VersionIndex for NixhubClient {
             Ok(bytes) => bytes,
             Err(err) => {
                 if let Some(stale) = Self::read_stale_cache(&cache_file) {
-                    debug!(package = name, "nixhub read error, using stale cache");
+                    debug!("nixhub read error for {name}, using stale cache");
                     return Ok(stale);
                 }
                 return Err(BackendError::Index(format!(
@@ -251,11 +259,7 @@ impl VersionIndex for NixhubClient {
             Ok(record) => record,
             Err(err) => {
                 if let Some(stale) = Self::read_stale_cache(&cache_file) {
-                    debug!(
-                        package = name,
-                        error = %err,
-                        "nixhub malformed response, using stale cache"
-                    );
+                    debug!("nixhub malformed response for {name}, using stale cache: {err}");
                     return Ok(stale);
                 }
                 return Err(BackendError::Index(format!(

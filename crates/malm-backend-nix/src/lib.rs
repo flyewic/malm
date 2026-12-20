@@ -12,13 +12,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use log::{debug, warn};
 use malm_backend::{
     Backend, BackendError, RealizeRequest, RealizedEnv, ResolveContext, SearchResult,
 };
 use malm_core::env::EnvPatch;
 use malm_core::lockfile::{LockedPackage, PackageKind};
 use malm_core::version::VersionReq;
-use tracing::{debug, warn};
 
 use crate::nix_expr::{
     NixLockedRef, NixPlatformRef, extract_dev_env_patch, generate_mk_shell_expr,
@@ -249,10 +249,7 @@ impl Backend for NixBackend {
             match realize_store_paths(&items, &gcroot_dir) {
                 Ok(realized) => return Ok(realized),
                 Err(err) => {
-                    warn!(
-                        error = %err,
-                        "direct store-path realization failed, falling back to nix build"
-                    );
+                    warn!("direct store-path realization failed, falling back to nix build: {err}");
                 }
             }
         }
@@ -353,10 +350,7 @@ fn realize_store_paths(
         }
     }
 
-    debug!(
-        count = unique_paths.len(),
-        "realizing nix store paths directly"
-    );
+    debug!("realizing {} nix store paths directly", unique_paths.len());
 
     // Single batched `nix-store --realise --add-root` call (no N+1 spawns, no GC TOCTOU).
     let root_prefix = gcroot_dir.join("item");
@@ -438,6 +432,7 @@ fn with_propagated_libraries(paths: &[(&str, PackageKind)]) -> Vec<(String, Pack
         .iter()
         .map(|(path, kind)| ((*path).to_owned(), *kind))
         .collect();
+    let mut seen: BTreeSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
     let mut next = 0;
     while let Some((path, kind)) = all.get(next).cloned() {
         next += 1;
@@ -449,7 +444,7 @@ fn with_propagated_libraries(paths: &[(&str, PackageKind)]) -> Vec<(String, Pack
             .unwrap_or_default()
             .split_whitespace()
         {
-            if validate_store_path(input).is_ok() && !all.iter().any(|(known, _)| known == input) {
+            if validate_store_path(input).is_ok() && seen.insert(input.to_owned()) {
                 all.push((input.to_owned(), PackageKind::Library));
             }
         }
@@ -509,7 +504,7 @@ fn resolve_executable(name: &str) -> PathBuf {
 }
 
 fn run_nix_build_expr(expr: &str, out_link: &Path) -> Result<(), BackendError> {
-    debug!(out_link = %out_link.display(), "running nix build");
+    debug!("running nix build for {}", out_link.display());
     let nix_bin = resolve_executable("nix");
     let output = Command::new(&nix_bin)
         .args([
@@ -535,7 +530,10 @@ fn run_nix_build_expr(expr: &str, out_link: &Path) -> Result<(), BackendError> {
 }
 
 fn run_nix_print_dev_env(expr: &str, profile_link: &Path) -> Result<Vec<u8>, BackendError> {
-    debug!(profile = %profile_link.display(), "running nix print-dev-env --json");
+    debug!(
+        "running nix print-dev-env --json for {}",
+        profile_link.display()
+    );
     // Resolve `nix` from parent PATH before `env_clear()` so NixOS, macOS, and standard Nix installs work.
     let nix_bin = resolve_executable("nix");
     let mut cmd = Command::new(&nix_bin);
