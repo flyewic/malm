@@ -11,4 +11,5 @@ pub mod gc;
 pub mod hash;
 pub mod lockfile;
 pub mod shell;
+pub mod task;
 pub mod version;

@@ -99,7 +99,11 @@ fn allowed_edges() -> BTreeMap<&'static str, Vec<&'static str>> {
         ("malm-core", vec![]),
         ("malm-backend", vec!["malm-core"]),
         ("malm-backend-nix", vec!["malm-core", "malm-backend"]),
-        ("malm-engine", vec!["malm-core", "malm-backend"]),
+        ("malm-script", vec!["malm-core"]),
+        (
+            "malm-engine",
+            vec!["malm-core", "malm-backend", "malm-script"],
+        ),
         (
             "malm",
             vec![
@@ -107,6 +111,7 @@ fn allowed_edges() -> BTreeMap<&'static str, Vec<&'static str>> {
                 "malm-backend",
                 "malm-backend-nix",
                 "malm-engine",
+                "malm-script",
             ],
         ),
         ("xtask", vec![]),

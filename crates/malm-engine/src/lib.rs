@@ -17,7 +17,8 @@ use std::time::SystemTime;
 use log::{debug, warn};
 use malm_backend::{BackendError, BackendRegistry, RealizeRequest, ResolveContext, SearchResult};
 use malm_core::config::{
-    CONFIG_FILENAME, ConfigError, ConfigFile, LOCKFILE_FILENAME, ResolvedToolSpec, ToolSpec,
+    CONFIG_FILENAME, ConfigError, ConfigFile, LOCKFILE_FILENAME, ResolvedToolSpec, SCRIPT_FILENAME,
+    ToolSpec,
 };
 use malm_core::edit;
 use malm_core::env::{
@@ -27,7 +28,11 @@ use malm_core::gc::ResolvedGcConfig;
 use malm_core::hash::compute_env_key;
 use malm_core::lockfile::{LockedPackage, Lockfile, LockfileError, PackageKind};
 use malm_core::shell::{Shell, render_mutations};
+use malm_core::task::{
+    TaskArgSpec, TaskError, render_command, resolve_execution_order, validate_task_graph,
+};
 use malm_core::version::PackageSpec;
+use malm_script::ScriptError;
 use serde::Serialize;
 use tempfile::NamedTempFile;
 use thiserror::Error;
@@ -38,7 +43,7 @@ use crate::cache::{
 };
 use crate::discovery::{
     DiscoveredEnv, DiscoveredLayer, RawDiscovered, RawLayer, discover_global, discover_raw,
-    find_nearest_config,
+    find_nearest_project_config,
 };
 use crate::paths::MalmPaths;
 
@@ -72,6 +77,18 @@ pub enum EngineError {
         #[source]
         source: ConfigError,
     },
+    /// A `malm.luau` script failed to typecheck, compile, or execute.
+    #[error("`{}`: {source}", path.display())]
+    ScriptIn {
+        /// Path to the failing `malm.luau`.
+        path: PathBuf,
+        /// Underlying Luau error.
+        #[source]
+        source: ScriptError,
+    },
+    /// Task validation, dependency resolution, or argument binding failed.
+    #[error(transparent)]
+    Task(#[from] TaskError),
     /// A specific lockfile failed to parse or validate.
     #[error("`{}`: {source}", path.display())]
     LockfileIn {
@@ -87,8 +104,11 @@ pub enum EngineError {
     /// Shell env state encoding/decoding failed.
     #[error(transparent)]
     EnvState(#[from] EnvStateError),
-    /// No `malm.toml` found when an explicit project config was required.
-    #[error("no `{CONFIG_FILENAME}` found in `{}` or parent directories", .0.display())]
+    /// No `malm.toml` or `malm.luau` found when an explicit project config was required.
+    #[error(
+        "no `{CONFIG_FILENAME}` or `{SCRIPT_FILENAME}` found in `{}` or parent directories",
+        .0.display()
+    )]
     NoConfigFound(PathBuf),
     /// Global config file was not found when requested explicitly.
     #[error("global config `{}` does not exist", .0.display())]
@@ -153,6 +173,104 @@ pub struct InstallSummary {
     pub packages: Vec<LockedPackage>,
     /// Whether any `malm.lock` was updated.
     pub lockfile_updated: bool,
+}
+
+/// Filter for [`Engine::list_tasks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskVisibility {
+    /// Only public tasks (`private = false`).
+    PublicOnly,
+    /// All tasks, including `private = true`.
+    IncludePrivate,
+}
+
+/// Dependency resolution mode for [`Engine::prepare_task_run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskDepsMode {
+    /// Resolve and run task dependencies in topological order.
+    IncludeDeps,
+    /// Run only the requested task without dependencies.
+    SkipDeps,
+}
+
+/// Summary of a single declared tool or library returned by [`Engine::list_packages`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PackageInfo {
+    /// Package name.
+    pub name: String,
+    /// Tool or library.
+    pub kind: PackageKind,
+    /// Requested version spec from config (e.g. `"15.2"` or `"latest"`).
+    pub requested: String,
+    /// Resolved version pinned in `malm.lock`, if locked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked: Option<String>,
+    /// Backend name (e.g. `"nix"`).
+    pub backend: String,
+    /// Path to the config file (`malm.toml`, `malm.luau`, or global `config.toml`) that declared it.
+    pub source: PathBuf,
+}
+
+/// Summary of a single declared task returned by [`Engine::list_tasks`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TaskInfo {
+    /// Task name.
+    pub name: String,
+    /// Optional human-readable description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
+    /// Direct dependency task names.
+    pub depends: Vec<String>,
+    /// Declared positional/named arguments.
+    pub args: Vec<TaskArgSpec>,
+    /// Whether the task requires confirmation unless `--yes` is passed.
+    pub confirm: bool,
+    /// Whether the task is hidden from default listing.
+    pub private: bool,
+    /// Path to the config (`malm.toml` or `malm.luau`) that declared this task.
+    pub source: PathBuf,
+}
+
+/// Validation summary returned by [`Engine::check_project`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckReport {
+    /// Discovered config files that were validated.
+    pub config_files: Vec<PathBuf>,
+    /// Number of resolved tools.
+    pub tools: usize,
+    /// Number of resolved libraries.
+    pub libraries: usize,
+    /// Number of validated tasks.
+    pub tasks: usize,
+    /// Deterministic environment key covering all discovered configs and lockfiles.
+    pub env_key: String,
+}
+
+/// A single rendered task step ready for execution by the CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreparedTaskStep {
+    /// Task name.
+    pub name: String,
+    /// Optional description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
+    /// Working directory where the task's commands should execute.
+    pub working_dir: PathBuf,
+    /// Per-task environment variable overrides.
+    pub env: BTreeMap<String, String>,
+    /// Rendered shell commands to execute sequentially.
+    pub commands: Vec<String>,
+    /// Whether this step requires interactive confirmation.
+    pub confirm: bool,
+}
+
+/// Planned task execution steps returned by [`Engine::plan_task_run`] without realizing the env.
+#[derive(Debug, Clone)]
+pub struct TaskPlan {
+    /// Whether the resolved project environment has no tools, libraries, or `[env]`.
+    pub env_is_empty: bool,
+    /// Ordered execution steps (dependencies first, target last).
+    pub steps: Vec<PreparedTaskStep>,
 }
 
 /// Result of [`Engine::remove_packages`].
@@ -315,6 +433,22 @@ impl Engine {
             return Ok(HookOutput::default());
         }
 
+        // Security: never evaluate project `malm.luau` scripts on `cd` unless `auto_build = true`
+        // is enabled in the user's global config.
+        let has_project_luau = raw.layers.iter().any(|layer| {
+            !layer.is_global
+                && layer
+                    .config_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == SCRIPT_FILENAME)
+        });
+        if has_project_luau && !global_auto_build(&raw) {
+            let miss_marker = format!("{MISS_HASH_PREFIX}{marker}");
+            let notice = "malm: env not built, run 'malm install'".to_owned();
+            return Ok(session.deactivate(&miss_marker, notice));
+        }
+
         let discovered = match raw.parse() {
             Ok(discovered) => discovered,
             Err(err) => {
@@ -384,6 +518,7 @@ impl Engine {
     /// from another config, or realization fails.
     pub fn update(&self, cwd: &Path, packages: &[String]) -> Result<InstallSummary, EngineError> {
         let target = self.nearest_config(cwd)?;
+        let target_lock_path = self.lock_path_for(&target);
         let guard = self.lock_config(&target)?;
         let discovered = discover_raw(&self.paths, cwd)?.parse()?;
         for name in packages {
@@ -393,7 +528,7 @@ impl Engine {
             });
             match owner {
                 None => return Err(EngineError::UnknownPackage(name.clone())),
-                Some(layer) if layer.config_path != target => {
+                Some(layer) if layer.lock_path != target_lock_path => {
                     return Err(EngineError::InheritedPackage {
                         name: name.clone(),
                         path: layer.config_path.clone(),
@@ -434,13 +569,23 @@ impl Engine {
         let inheriting = self.built_project(cwd, target);
         let guard = self.lock_config(target_config)?;
         let mut raw = self.discover_target(target_config, target)?;
-        if raw
+        let target_idx = if let Some(idx) = raw
             .layers
-            .last()
-            .is_none_or(|layer| layer.config_path != target_config)
+            .iter()
+            .position(|layer| layer.config_path == target_config)
         {
-            raw.layers.push(self.new_layer(target_config, target));
-        }
+            idx
+        } else {
+            let new_layer = self.new_layer(target_config, target);
+            // Keep `malm.toml` before any `malm.luau` sharing the same lockfile.
+            let insert_idx = raw
+                .layers
+                .iter()
+                .position(|layer| layer.lock_path == new_layer.lock_path)
+                .unwrap_or(raw.layers.len());
+            raw.layers.insert(insert_idx, new_layer);
+            insert_idx
+        };
 
         let entries: Vec<(String, ToolSpec)> = specs
             .iter()
@@ -453,12 +598,18 @@ impl Engine {
                 (spec.name.clone(), entry)
             })
             .collect();
-        let edited = edit_last_layer(raw, |text| edit::set_packages(text, kind, &entries))?;
+        let edited = edit_layer_at(raw, target_idx, |text| {
+            edit::set_packages(text, kind, &entries)
+        })?;
 
         let discovered = edited.parse()?;
         let gc = discovered.resolved.gc.clone();
-        let (_, summary) =
-            self.commit(discovered, SyncMode::LockMissing, &[], ConfigWrite::Replace)?;
+        let (_, summary) = self.commit(
+            discovered,
+            SyncMode::LockMissing,
+            &[],
+            ConfigWrite::Replace(target_config),
+        )?;
         drop(guard);
         self.rebuild_project(inheriting);
         self.maybe_auto_gc(Some(&gc));
@@ -491,9 +642,21 @@ impl Engine {
         let inheriting = self.built_project(cwd, target);
         let guard = self.lock_config(target_config)?;
         let raw = self.discover_target(target_config, target)?;
+        let Some(target_idx) = raw
+            .layers
+            .iter()
+            .position(|layer| layer.config_path == target_config)
+        else {
+            return Err(match target {
+                ConfigTarget::Global => {
+                    EngineError::GlobalConfigNotFound(target_config.to_path_buf())
+                }
+                ConfigTarget::Project => EngineError::NoConfigFound(cwd.to_path_buf()),
+            });
+        };
 
         let mut removed = Vec::new();
-        let edited = edit_last_layer(raw, |text| {
+        let edited = edit_layer_at(raw, target_idx, |text| {
             let (text, hits) = edit::remove_packages(text, names, kind_filter)?;
             removed = hits;
             Ok(text)
@@ -506,21 +669,30 @@ impl Engine {
         }
 
         let discovered = edited.parse()?;
-        let mut fallback = discovered.layers.last().cloned();
-        let rebuild_error =
-            match self.commit(discovered, SyncMode::LockMissing, &[], ConfigWrite::Replace) {
-                Ok(_) => None,
-                Err(err) => {
-                    if let Some(ref mut layer) = fallback {
-                        let mut lock = layer.lockfile.take().unwrap_or_default();
-                        lock.packages
-                            .retain(|_, pkg| layer.declares(pkg.kind, &pkg.name));
-                        set_layer_lock(layer, lock)?;
-                        write_layer(layer, ConfigWrite::Replace)?;
-                    }
-                    Some(err)
+        let fallback_layers = discovered.layers.clone();
+        let rebuild_error = match self.commit(
+            discovered,
+            SyncMode::LockMissing,
+            &[],
+            ConfigWrite::Replace(target_config),
+        ) {
+            Ok(_) => None,
+            Err(err) => {
+                if let Some(mut layer) = fallback_layers.get(target_idx).cloned() {
+                    let shared_lock_path = layer.lock_path.clone();
+                    let mut lock = layer.lockfile.take().unwrap_or_default();
+                    lock.packages.retain(|_, pkg| {
+                        fallback_layers.iter().any(|sibling| {
+                            sibling.lock_path == shared_lock_path
+                                && sibling.declares(pkg.kind, &pkg.name)
+                        })
+                    });
+                    set_layer_lock(&mut layer, lock)?;
+                    write_layer(&layer, ConfigWrite::Replace(target_config))?;
                 }
-            };
+                Some(err)
+            }
+        };
         drop(guard);
         self.rebuild_project(inheriting);
         Ok(RemoveSummary {
@@ -731,6 +903,244 @@ impl Engine {
         }
     }
 
+    /// Lists all tools and libraries declared in the active config stack for `cwd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if config discovery, Luau evaluation, or lockfile parsing fails.
+    pub fn list_packages(&self, cwd: &Path) -> Result<Vec<PackageInfo>, EngineError> {
+        let discovered = discover_raw(&self.paths, cwd)?.parse()?;
+
+        let mut sources: BTreeMap<(PackageKind, String), PathBuf> = BTreeMap::new();
+        let mut locked: BTreeMap<(PackageKind, String), LockedPackage> = BTreeMap::new();
+        for layer in &discovered.layers {
+            for name in layer.config.tools.keys() {
+                sources.insert((PackageKind::Tool, name.clone()), layer.config_path.clone());
+            }
+            for name in layer.config.libraries.keys() {
+                sources.insert(
+                    (PackageKind::Library, name.clone()),
+                    layer.config_path.clone(),
+                );
+            }
+            if let Some(ref lockfile) = layer.lockfile {
+                for pkg in lockfile.packages.values() {
+                    if layer.declares(pkg.kind, &pkg.name) {
+                        locked.insert((pkg.kind, pkg.name.clone()), pkg.clone());
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(
+            discovered.resolved.tools.len() + discovered.resolved.libraries.len(),
+        );
+        for (kind, map) in [
+            (PackageKind::Tool, &discovered.resolved.tools),
+            (PackageKind::Library, &discovered.resolved.libraries),
+        ] {
+            for (name, spec) in map {
+                let key = (kind, name.clone());
+                let requested = spec.version.to_string();
+                let locked_ver = locked.get(&key).and_then(|entry| {
+                    let valid = entry.backend == spec.backend
+                        && entry.requested == requested
+                        && spec.version.matches(&entry.resolved_version);
+                    valid.then(|| entry.resolved_version.clone())
+                });
+                out.push(PackageInfo {
+                    name: name.clone(),
+                    kind,
+                    requested,
+                    locked: locked_ver,
+                    backend: spec.backend.clone(),
+                    source: sources
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_else(|| cwd.to_path_buf()),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists all tasks declared in the active config stack for `cwd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if config discovery, Luau evaluation, or task validation fails.
+    pub fn list_tasks(
+        &self,
+        cwd: &Path,
+        visibility: TaskVisibility,
+    ) -> Result<Vec<TaskInfo>, EngineError> {
+        let discovered = discover_raw(&self.paths, cwd)?.parse()?;
+        validate_task_graph(&discovered.resolved.tasks)?;
+
+        let mut sources = BTreeMap::new();
+        for layer in &discovered.layers {
+            for name in layer.config.tasks.keys() {
+                sources.insert(name.clone(), layer.config_path.clone());
+            }
+        }
+
+        let mut out = Vec::new();
+        for (name, spec) in &discovered.resolved.tasks {
+            if spec.private && visibility == TaskVisibility::PublicOnly {
+                continue;
+            }
+            out.push(TaskInfo {
+                name: name.clone(),
+                desc: spec.desc.clone(),
+                depends: spec.depends.clone(),
+                args: spec.args.clone(),
+                confirm: spec.confirm,
+                private: spec.private,
+                source: sources
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| cwd.to_path_buf()),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Validates all discovered `malm.toml` and `malm.luau` files (including Luau static
+    /// typechecking) and verifies the task dependency graph is acyclic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if no config is found or any config, script, or task is invalid.
+    pub fn check_project(&self, cwd: &Path) -> Result<CheckReport, EngineError> {
+        let raw = discover_raw(&self.paths, cwd)?;
+        if raw.layers.is_empty() {
+            return Err(EngineError::NoConfigFound(cwd.to_path_buf()));
+        }
+        let discovered = raw.parse()?;
+        validate_task_graph(&discovered.resolved.tasks)?;
+        Ok(CheckReport {
+            config_files: discovered
+                .layers
+                .iter()
+                .map(|l| l.config_path.clone())
+                .collect(),
+            tools: discovered.resolved.tools.len(),
+            libraries: discovered.resolved.libraries.len(),
+            tasks: discovered.resolved.tasks.len(),
+            env_key: discovered.env_key,
+        })
+    }
+
+    /// Plans a task (and optionally its DAG dependencies) without realizing or mutating the
+    /// environment or lockfiles. Safe for `--dry-run` and pre-confirmation checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if config discovery, script evaluation, task resolution,
+    /// or argument binding fails.
+    pub fn plan_task_run(
+        &self,
+        cwd: &Path,
+        task_name: &str,
+        raw_args: &[String],
+        deps_mode: TaskDepsMode,
+    ) -> Result<TaskPlan, EngineError> {
+        let raw = discover_raw(&self.paths, cwd)?;
+        if raw.layers.is_empty() {
+            return Err(EngineError::NoConfigFound(cwd.to_path_buf()));
+        }
+        let discovered = raw.parse()?;
+        validate_task_graph(&discovered.resolved.tasks)?;
+
+        let order: Vec<String> = if deps_mode == TaskDepsMode::SkipDeps {
+            if !discovered.resolved.tasks.contains_key(task_name) {
+                return Err(TaskError::UnknownTask(task_name.to_owned()).into());
+            }
+            vec![task_name.to_owned()]
+        } else {
+            resolve_execution_order(&discovered.resolved.tasks, task_name)?
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        };
+
+        // Project tasks default to their config's directory; global tasks run in `cwd`.
+        let mut task_roots = BTreeMap::new();
+        for layer in &discovered.layers {
+            if layer.is_global {
+                continue;
+            }
+            let root = config_parent_dir(&layer.config_path);
+            for name in layer.config.tasks.keys() {
+                task_roots.insert(name.clone(), root.clone());
+            }
+        }
+
+        let mut steps = Vec::with_capacity(order.len());
+        for name in &order {
+            let Some(spec) = discovered.resolved.tasks.get(name) else {
+                return Err(TaskError::UnknownTask(name.clone()).into());
+            };
+            let provided = if name == task_name { raw_args } else { &[] };
+            let bound = spec.bind_args(name, provided)?;
+            let commands = spec
+                .run
+                .commands()
+                .iter()
+                .map(|tpl| render_command(name, tpl, &bound))
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let base_dir = task_roots
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| cwd.to_path_buf());
+            let working_dir = match spec.dir {
+                Some(ref rel) => base_dir.join(rel),
+                None => base_dir,
+            };
+
+            steps.push(PreparedTaskStep {
+                name: name.clone(),
+                desc: spec.desc.clone(),
+                working_dir,
+                env: spec.env.clone(),
+                commands,
+                confirm: spec.confirm,
+            });
+        }
+
+        Ok(TaskPlan {
+            env_is_empty: discovered.resolved.is_empty(),
+            steps,
+        })
+    }
+
+    /// Resolves and returns the active project's [`EnvPatch`], reusing the cache when valid
+    /// or building and locking the environment on demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if config discovery, resolution, or realization fails.
+    pub fn resolve_project_env(&self, cwd: &Path) -> Result<EnvPatch, EngineError> {
+        let raw = discover_raw(&self.paths, cwd)?;
+        if raw.layers.is_empty() {
+            return Ok(EnvPatch::default());
+        }
+        if let Some(cached) = self.cache.read_valid(&raw.env_key) {
+            return Ok(cached.patch);
+        }
+        let discovered = raw.parse()?;
+        if discovered.resolved.is_empty() {
+            return Ok(EnvPatch::default());
+        }
+        let target = self.nearest_config(cwd)?;
+        let guard = self.lock_config(&target)?;
+        let fresh = discover_raw(&self.paths, cwd)?.parse()?;
+        let (cached, _) = self.commit(fresh, SyncMode::LockMissing, &[], ConfigWrite::Keep)?;
+        drop(guard);
+        Ok(cached.patch)
+    }
+
     /// Runs granular cleanup of cached environments, GC roots, and index files, waiting for running
     /// builds first.
     ///
@@ -828,9 +1238,9 @@ impl Engine {
         }
     }
 
-    /// Returns the nearest project config, or the global one outside any project.
+    /// Returns the nearest project config (`malm.luau` or `malm.toml`), or the global one outside any project.
     fn nearest_config(&self, cwd: &Path) -> Result<PathBuf, EngineError> {
-        find_nearest_config(cwd)
+        find_nearest_project_config(cwd)
             .or_else(|| Some(self.paths.global_config_file()).filter(|path| path.is_file()))
             .ok_or_else(|| EngineError::NoConfigFound(cwd.to_path_buf()))
     }
@@ -856,9 +1266,22 @@ impl Engine {
         Ok(lock)
     }
 
+    /// Returns the lockfile path paired with `config_path`.
+    fn lock_path_for(&self, config_path: &Path) -> PathBuf {
+        if config_path == self.paths.global_config_file() {
+            self.paths.global_lock_file()
+        } else {
+            config_path.with_file_name(LOCKFILE_FILENAME)
+        }
+    }
+
     /// Serializes processes that read, build, and rewrite the same config and lockfile.
+    ///
+    /// Hashes the paired lockfile path so `malm.toml` and `malm.luau` in the same directory
+    /// coordinate on the exact same lock.
     fn lock_config(&self, config_path: &Path) -> Result<(File, File), EngineError> {
-        let id = blake3::hash(config_path.as_os_str().as_encoded_bytes()).to_hex();
+        let lock_path = self.lock_path_for(config_path);
+        let id = blake3::hash(lock_path.as_os_str().as_encoded_bytes()).to_hex();
         let lock = self.open_lock(id.as_str())?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -879,7 +1302,7 @@ impl Engine {
         mut discovered: DiscoveredEnv,
         mode: SyncMode,
         update_filter: &[String],
-        config_write: ConfigWrite,
+        config_write: ConfigWrite<'_>,
     ) -> Result<(CachedEnv, InstallSummary), EngineError> {
         // Each layer pins only what it declares itself, and the closest one wins.
         let mut merged_lock = Lockfile::default();
@@ -894,10 +1317,16 @@ impl Engine {
             }
         }
 
-        let primary = discovered.layers.last().cloned();
+        let primary_lock_path = discovered.layers.last().map(|l| l.lock_path.clone());
+        let primary_layers: Vec<DiscoveredLayer> = discovered
+            .layers
+            .iter()
+            .filter(|l| primary_lock_path.as_deref() == Some(l.lock_path.as_path()))
+            .cloned()
+            .collect();
         let should_refresh = |kind: PackageKind, name: &str| {
             mode == SyncMode::ForceUpdate
-                && primary.as_ref().is_some_and(|p| p.declares(kind, name))
+                && primary_layers.iter().any(|p| p.declares(kind, name))
                 && (update_filter.is_empty() || update_filter.iter().any(|n| n == name))
         };
 
@@ -915,35 +1344,8 @@ impl Engine {
             )?);
         }
 
-        // Every package is pinned next to the closest config that declares it. A pin that a closer
-        // config overrides stays, since the directories above still use it.
-        let owners: Vec<Option<usize>> = active_packages
-            .iter()
-            .map(|pkg| {
-                discovered
-                    .layers
-                    .iter()
-                    .rposition(|layer| layer.declares(pkg.kind, &pkg.name))
-            })
-            .collect();
-        let mut lockfile_updated = false;
-        for (idx, layer) in discovered.layers.iter_mut().enumerate() {
-            let existing = layer.lockfile.clone().unwrap_or_default();
-            let mut desired = Lockfile::default();
-            for (pkg, owner) in active_packages.iter().zip(&owners) {
-                if *owner == Some(idx) {
-                    desired.insert(pkg.clone());
-                } else if layer.declares(pkg.kind, &pkg.name)
-                    && let Some(shadowed) = existing.get(pkg.kind, &pkg.name)
-                {
-                    desired.insert(shadowed.clone());
-                }
-            }
-            if existing != desired {
-                set_layer_lock(layer, desired)?;
-                lockfile_updated = true;
-            }
-        }
+        let (distinct_lock_paths, lockfile_updated) =
+            sync_layer_lockfiles(&mut discovered, &active_packages)?;
         if lockfile_updated {
             discovered.recompute_key();
         }
@@ -970,10 +1372,18 @@ impl Engine {
         if !discovered.resolved.is_empty() {
             self.cache.write(&cached)?;
         }
-        if let Some((own, inherited)) = discovered.layers.split_last() {
-            write_layer(own, config_write)?;
-            for layer in inherited {
-                write_layer(layer, ConfigWrite::Keep)?;
+
+        if let ConfigWrite::Replace(target_path) = config_write
+            && let Some(layer) = discovered
+                .layers
+                .iter()
+                .find(|l| l.config_path == target_path)
+        {
+            write_file(&layer.config_path, &layer.config_bytes)?;
+        }
+        for lp in &distinct_lock_paths {
+            if let Some(layer) = discovered.layers.iter().find(|l| l.lock_path == *lp) {
+                write_layer_lock(layer)?;
             }
         }
 
@@ -1030,9 +1440,9 @@ enum SyncMode {
 
 /// Whether [`Engine::commit`] also rewrites the config file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConfigWrite {
+enum ConfigWrite<'a> {
     Keep,
-    Replace,
+    Replace(&'a Path),
 }
 
 fn resolve_section(
@@ -1159,10 +1569,14 @@ fn resolve_one_pkg(
 }
 
 /// Writes a layer's lockfile (and config, if edited).
-fn write_layer(layer: &DiscoveredLayer, config_write: ConfigWrite) -> Result<(), EngineError> {
-    if config_write == ConfigWrite::Replace {
+fn write_layer(layer: &DiscoveredLayer, config_write: ConfigWrite<'_>) -> Result<(), EngineError> {
+    if matches!(config_write, ConfigWrite::Replace(path) if path == layer.config_path) {
         write_file(&layer.config_path, &layer.config_bytes)?;
     }
+    write_layer_lock(layer)
+}
+
+fn write_layer_lock(layer: &DiscoveredLayer) -> Result<(), EngineError> {
     match layer.lock_bytes {
         Some(ref bytes) => {
             if fs::read(&layer.lock_path).ok().as_ref() != Some(bytes) {
@@ -1182,6 +1596,79 @@ fn write_layer(layer: &DiscoveredLayer, config_write: ConfigWrite) -> Result<(),
     Ok(())
 }
 
+/// Checks whether the global layer in `raw` sets `settings.auto_build = true` without
+/// parsing or evaluating any project `malm.luau` files.
+fn global_auto_build(raw: &RawDiscovered) -> bool {
+    let Some(global) = raw.layers.iter().find(|l| l.is_global) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&global.config_bytes) else {
+        return false;
+    };
+    ConfigFile::from_toml_str(text)
+        .ok()
+        .and_then(|cfg| cfg.settings.auto_build)
+        .unwrap_or(false)
+}
+
+/// Aggregates desired lockfile pins per distinct `lock_path` (so `malm.toml` and `malm.luau`
+/// in the same directory share one consistent lockfile) and updates all layers in each group.
+fn sync_layer_lockfiles(
+    discovered: &mut DiscoveredEnv,
+    active_packages: &[LockedPackage],
+) -> Result<(Vec<PathBuf>, bool), EngineError> {
+    let owner_lock_paths: Vec<Option<PathBuf>> = active_packages
+        .iter()
+        .map(|pkg| {
+            discovered
+                .layers
+                .iter()
+                .rfind(|layer| layer.declares(pkg.kind, &pkg.name))
+                .map(|layer| layer.lock_path.clone())
+        })
+        .collect();
+
+    let mut distinct_lock_paths: Vec<PathBuf> = Vec::new();
+    for layer in &discovered.layers {
+        if !distinct_lock_paths.contains(&layer.lock_path) {
+            distinct_lock_paths.push(layer.lock_path.clone());
+        }
+    }
+
+    let mut lockfile_updated = false;
+    for lp in &distinct_lock_paths {
+        let existing = discovered
+            .layers
+            .iter()
+            .find(|l| l.lock_path == *lp)
+            .and_then(|l| l.lockfile.clone())
+            .unwrap_or_default();
+        let mut desired = Lockfile::default();
+        for (pkg, owner_lp) in active_packages.iter().zip(&owner_lock_paths) {
+            if owner_lp.as_ref() == Some(lp) {
+                desired.insert(pkg.clone());
+            } else {
+                let declared_here = discovered
+                    .layers
+                    .iter()
+                    .any(|l| l.lock_path == *lp && l.declares(pkg.kind, &pkg.name));
+                if declared_here && let Some(shadowed) = existing.get(pkg.kind, &pkg.name) {
+                    desired.insert(shadowed.clone());
+                }
+            }
+        }
+        if existing != desired {
+            for layer in &mut discovered.layers {
+                if layer.lock_path == *lp {
+                    set_layer_lock(layer, desired.clone())?;
+                }
+            }
+            lockfile_updated = true;
+        }
+    }
+    Ok((distinct_lock_paths, lockfile_updated))
+}
+
 /// Replaces a layer's lockfile in memory. An empty lockfile means no file at all.
 fn set_layer_lock(layer: &mut DiscoveredLayer, lock: Lockfile) -> Result<(), EngineError> {
     if lock.packages.is_empty() {
@@ -1194,12 +1681,13 @@ fn set_layer_lock(layer: &mut DiscoveredLayer, lock: Lockfile) -> Result<(), Eng
     Ok(())
 }
 
-/// Applies `edit` to the text of the closest layer's config.
-fn edit_last_layer(
+/// Applies `edit` to the text of the layer at `idx`.
+fn edit_layer_at(
     mut raw: RawDiscovered,
+    idx: usize,
     edit: impl FnOnce(&str) -> Result<String, ConfigError>,
 ) -> Result<RawDiscovered, EngineError> {
-    if let Some(layer) = raw.layers.last_mut() {
+    if let Some(layer) = raw.layers.get_mut(idx) {
         let text = std::str::from_utf8(&layer.config_bytes).map_err(|source| {
             EngineError::InvalidUtf8 {
                 path: layer.config_path.clone(),
@@ -1381,7 +1869,10 @@ mod tests {
     use malm_core::version::{PackageSpec, VersionReq};
     use tempfile::TempDir;
 
-    use super::{ConfigTarget, EMPTY_HASH_PREFIX, Engine, EngineError, HookOutput, InstallSummary};
+    use super::{
+        ConfigTarget, EMPTY_HASH_PREFIX, Engine, EngineError, HookOutput, InstallSummary,
+        TaskDepsMode, TaskVisibility,
+    };
     use crate::cache::CleanOptions;
     use crate::paths::MalmPaths;
 
@@ -1893,5 +2384,112 @@ mod tests {
         });
         let lock = Lockfile::from_toml_str(&read(&dir, "malm.lock")).unwrap();
         assert_eq!(lock.packages.len(), 8);
+    }
+
+    #[test]
+    fn luau_overlays_toml_and_prepares_task_dag() {
+        let fx = Fixture::new();
+        let dir = fx.project(
+            "hybrid",
+            r#"
+[tools]
+demo = "1"
+"#,
+        );
+        fs::write(
+            dir.join("malm.luau"),
+            r#"
+--!strict
+local cfg: MalmConfig = {
+    env = { MODE = "scripted" },
+    tasks = {
+        prep = {
+            desc = "Prepare",
+            run = "echo prep",
+            private = true,
+        },
+        build = {
+            desc = "Build",
+            depends = { "prep" },
+            args = {
+                { name = "target", default = "debug" },
+            },
+            run = "echo build {{target}}",
+        },
+    },
+}
+return cfg
+"#,
+        )
+        .unwrap();
+
+        let report = fx.engine.check_project(&dir).unwrap();
+        assert_eq!(report.tools, 1);
+        assert_eq!(report.tasks, 2);
+        // Global config.toml + project malm.toml + project malm.luau (toml before luau).
+        assert_eq!(report.config_files.len(), 3);
+        assert!(report.config_files[1].ends_with("malm.toml"));
+        assert!(report.config_files[2].ends_with("malm.luau"));
+
+        let public_tasks = fx
+            .engine
+            .list_tasks(&dir, TaskVisibility::PublicOnly)
+            .unwrap();
+        assert_eq!(public_tasks.len(), 1);
+        assert_eq!(public_tasks[0].name, "build");
+
+        let all_tasks = fx
+            .engine
+            .list_tasks(&dir, TaskVisibility::IncludePrivate)
+            .unwrap();
+        assert_eq!(all_tasks.len(), 2);
+
+        let plan = fx
+            .engine
+            .plan_task_run(
+                &dir,
+                "build",
+                &["release".into()],
+                TaskDepsMode::IncludeDeps,
+            )
+            .unwrap();
+        assert_eq!(plan.steps.len(), 2);
+        assert_eq!(plan.steps[0].name, "prep");
+        assert_eq!(plan.steps[1].name, "build");
+        assert_eq!(plan.steps[1].commands, vec!["echo build 'release'"]);
+        // Planning alone must not write malm.lock.
+        assert!(!dir.join("malm.lock").exists());
+
+        let env_patch = fx.engine.resolve_project_env(&dir).unwrap();
+        assert_eq!(
+            env_patch.env_set.get("MODE").map(String::as_str),
+            Some("scripted")
+        );
+        // After resolving, the cache key must match `discover_raw` and `malm use` must preserve `malm.toml`.
+        let doc = fx.engine.doctor(&dir, &BTreeMap::new());
+        assert!(doc.cached, "hybrid dir must hit cache after install");
+        fx.use_tool(&dir, "second").unwrap();
+        let toml_text = read(&dir, "malm.toml");
+        assert!(toml_text.contains("demo"));
+        assert!(toml_text.contains("second"));
+        // Updating a package declared in `malm.toml` must work even when `malm.luau` coexists.
+        fx.engine.update(&dir, &["demo".into()]).unwrap();
+    }
+
+    #[test]
+    fn hook_env_does_not_evaluate_malm_luau_when_auto_build_is_false() {
+        let mut fx = Fixture::new();
+        let dir = fx.tmp.path().join("untrusted-luau");
+        fs::create_dir_all(&dir).unwrap();
+        // Syntax error in malm.luau would produce `failed:` if evaluated; with auto_build=false it must be `miss:`.
+        fs::write(dir.join("malm.luau"), "local broken = (").unwrap();
+        let out = fx.prompt(&dir);
+        assert!(
+            out.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("run 'malm install'")),
+            "expected miss notice without evaluating malm.luau, got: {:?}",
+            out.notice
+        );
     }
 }

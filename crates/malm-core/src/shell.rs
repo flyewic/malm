@@ -199,7 +199,7 @@ fn write_line(out: &mut String, args: std::fmt::Arguments<'_>) {
     }
 }
 
-fn posix_quote(input: &str) -> String {
+pub(crate) fn posix_quote(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 2);
     out.push('\'');
     for ch in input.chars() {

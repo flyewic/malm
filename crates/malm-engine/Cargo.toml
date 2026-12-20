@@ -14,6 +14,7 @@ dirs.workspace = true
 log.workspace = true
 malm-backend.workspace = true
 malm-core.workspace = true
+malm-script.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

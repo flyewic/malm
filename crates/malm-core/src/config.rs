@@ -7,6 +7,7 @@ use thiserror::Error;
 
 use crate::gc::{DurationError, GcConfig, ResolvedGcConfig};
 use crate::shell::{is_reserved_env_name, is_valid_shell_ident};
+use crate::task::{TaskError, TaskSpec};
 use crate::version::{VersionError, VersionReq};
 
 /// Default backend name when none is configured.
@@ -15,7 +16,10 @@ pub const DEFAULT_BACKEND: &str = "nix";
 /// Project config filename discovered when walking parent directories.
 pub const CONFIG_FILENAME: &str = "malm.toml";
 
-/// Project lockfile filename paired with `malm.toml`.
+/// Optional programmable project script filename discovered alongside `malm.toml`.
+pub const SCRIPT_FILENAME: &str = "malm.luau";
+
+/// Project lockfile filename paired with `malm.toml` / `malm.luau`.
 pub const LOCKFILE_FILENAME: &str = "malm.lock";
 
 /// Errors returned when parsing or validating a config file.
@@ -54,6 +58,9 @@ pub enum ConfigError {
     /// Invalid duration string in `[gc]`.
     #[error("invalid [gc] duration: {0}")]
     InvalidGcDuration(#[from] DurationError),
+    /// Invalid task definition in `[tasks]` or `malm.luau`.
+    #[error(transparent)]
+    Task(#[from] TaskError),
 }
 
 /// Environment variables that cannot be set via `[env]` in `malm.toml` to prevent
@@ -183,6 +190,9 @@ pub struct ConfigFile {
     /// Extra environment variables exported when the environment is active.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Named tasks runnable via `malm run <task>`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tasks: BTreeMap<String, TaskSpec>,
     /// Automatic cleanup policy (global `config.toml` only; ignored in project `malm.toml`).
     #[serde(skip_serializing_if = "GcConfig::is_empty")]
     pub gc: GcConfig,
@@ -234,6 +244,8 @@ pub struct ResolvedConfig {
     pub libraries: BTreeMap<String, ResolvedToolSpec>,
     /// Merged environment variables.
     pub env: BTreeMap<String, String>,
+    /// Merged project tasks.
+    pub tasks: BTreeMap<String, TaskSpec>,
     /// Resolved automatic cleanup policy (from global config only).
     pub gc: ResolvedGcConfig,
 }
@@ -246,6 +258,7 @@ impl Default for ResolvedConfig {
             tools: BTreeMap::new(),
             libraries: BTreeMap::new(),
             env: BTreeMap::new(),
+            tasks: BTreeMap::new(),
             gc: ResolvedGcConfig::default(),
         }
     }
@@ -301,6 +314,10 @@ impl ResolvedConfig {
                 return Err(ConfigError::BlockedEnvKey(k.clone()));
             }
             self.env.insert(k.clone(), v.clone());
+        }
+        for (name, task) in &layer.tasks {
+            task.validate(name)?;
+            self.tasks.insert(name.clone(), task.clone());
         }
         Ok(())
     }

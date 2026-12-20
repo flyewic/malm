@@ -209,10 +209,12 @@ pub(crate) fn engine_err_to_report(err: EngineError) -> AppError {
     match err {
         EngineError::NoConfigFound(dir) => diagnostic(
             format_args!(
-                "no `malm.toml` found in `{}` or parent directories",
+                "no `malm.toml` or `malm.luau` found in `{}` or parent directories",
                 dir.display()
             ),
-            Some("run `malm init` to create a starter `malm.toml` in this directory"),
+            Some(
+                "run `malm init` (or `malm init --luau`) to create a starter config in this directory",
+            ),
         ),
         EngineError::GlobalConfigNotFound(path) => diagnostic(
             format_args!("global config `{}` does not exist", path.display()),
@@ -262,6 +264,16 @@ pub(crate) fn engine_err_to_report(err: EngineError) -> AppError {
             path,
             source: ConfigError::TomlParse(toml_err),
         } => toml_parse_report(&toml_err, Some(&path)),
+        EngineError::ScriptIn { path, source } => diagnostic(
+            format_args!("`{}`: {source}", path.display()),
+            Some(
+                "run `malm types > malm.d.luau` for editor autocomplete, or `malm check` to validate",
+            ),
+        ),
+        EngineError::Task(err) => diagnostic(
+            err,
+            Some("run `malm tasks` to list declared tasks and their arguments"),
+        ),
         other @ (EngineError::Config(_)
         | EngineError::ConfigIn { .. }
         | EngineError::Lockfile(_)

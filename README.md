@@ -52,10 +52,16 @@ see unexported shell variables with the same name, so those are lost.
 Common commands:
 
 ```sh
-malm init
+malm init                  # create starter malm.toml
+malm init --luau           # create starter malm.luau (type-checked Luau)
 malm use ripgrep@15.2 fd@latest
 malm use --lib openssl@3.6 pkg-config@latest
 malm install
+malm list                  # list active tools and libraries
+malm check                 # validate configs, typecheck malm.luau, check task DAG
+malm tasks                 # list declared tasks
+malm run test              # run task + dependencies inside the project env
+malm types > malm.d.luau   # generate Luau type definitions for luau-lsp
 malm shell node@22
 malm x ripgrep@15.2 -- rg --version
 malm search ripgrep
@@ -63,6 +69,28 @@ malm versions ripgrep
 malm cache gc
 malm clean --dry-run
 malm clean --older-than 30d --ephemeral --ignore ~/Projects/malm
+```
+
+### Programmable configs & tasks (`malm.luau`)
+
+For conditional setups (OS/arch branching) and DAG tasks, add a `malm.luau` (standalone or overlaying `malm.toml`). `malm` statically typechecks `malm.luau` inside a pure-Rust sandboxed Luau VM (`ruau`) before running it, while `hook-env` hashes raw bytes and never runs Luau on cache hits.
+
+```luau
+--!strict
+local libraries: { [string]: ToolSpec } = { openssl = "3.6" }
+if args.os == "linux" then
+    libraries.alsa = "1.2"
+end
+
+local cfg: MalmConfig = {
+    tools = { ripgrep = "15.2", fd = "latest" },
+    libraries = libraries,
+    tasks = {
+        fmt = { desc = "Check formatting", run = "cargo fmt --all -- --check" },
+        test = { desc = "Run tests", depends = { "fmt" }, run = "cargo test --workspace" },
+    },
+}
+return cfg
 ```
 
 ### Automatic granular cleanup (`~/.config/malm/config.toml`)

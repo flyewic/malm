@@ -7,8 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use log::warn;
-use malm_core::config::{CONFIG_FILENAME, ConfigFile, LOCKFILE_FILENAME, ResolvedConfig};
+use malm_core::config::{
+    CONFIG_FILENAME, ConfigFile, LOCKFILE_FILENAME, ResolvedConfig, SCRIPT_FILENAME,
+};
 use malm_core::lockfile::{Lockfile, PackageKind};
+use malm_script::{HostContext, eval_malm_luau};
 
 use crate::EngineError;
 use crate::paths::MalmPaths;
@@ -67,11 +70,25 @@ impl RawDiscovered {
                     source,
                 }
             })?;
-            let config =
+            let is_luau = raw
+                .config_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == SCRIPT_FILENAME);
+            let config = if is_luau {
+                let filename = raw.config_path.display().to_string();
+                eval_malm_luau(config_str, &filename, &HostContext::default()).map_err(
+                    |source| EngineError::ScriptIn {
+                        path: raw.config_path.clone(),
+                        source,
+                    },
+                )?
+            } else {
                 ConfigFile::from_toml_str(config_str).map_err(|source| EngineError::ConfigIn {
                     path: raw.config_path.clone(),
                     source,
-                })?;
+                })?
+            };
             let apply_res = if raw.is_global {
                 resolved.apply_global_layer(&config)
             } else {
@@ -187,6 +204,27 @@ pub fn find_nearest_config(cwd: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Finds the nearest trusted `malm.luau` or `malm.toml` in `cwd` or any ancestor directory.
+///
+/// When a directory contains both files, returns `malm.luau` (the highest-precedence layer).
+pub fn find_nearest_project_config(cwd: &Path) -> Option<PathBuf> {
+    let mut cursor = Some(cwd);
+    while let Some(dir) = cursor {
+        if is_trusted_dir(dir) {
+            let script = dir.join(SCRIPT_FILENAME);
+            if is_trusted_file(&script) {
+                return Some(script);
+            }
+            let toml = dir.join(CONFIG_FILENAME);
+            if is_trusted_file(&toml) {
+                return Some(toml);
+            }
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
 /// Discovers global and ancestor `malm.toml` files without parsing TOML.
 ///
 /// Skips configs in world-writable directories (such as `/tmp/malm.toml`) or owned by another user.
@@ -209,20 +247,37 @@ pub(crate) fn discover_raw_with_global(
     }
 
     // Walk up from `cwd` to the filesystem root, then reverse so root -> cwd order.
+    // Within a single directory, push `malm.luau` before `malm.toml` so after reversing,
+    // `malm.toml` applies first and `malm.luau` overlays on top.
     let mut ancestors = Vec::new();
     let mut cursor = Some(cwd);
     while let Some(dir) = cursor {
-        let config_path = dir.join(CONFIG_FILENAME);
-        if let Some(config_bytes) = read_trusted_in_dir(&config_path, dir)? {
-            let lock_path = dir.join(LOCKFILE_FILENAME);
+        let lock_path = dir.join(LOCKFILE_FILENAME);
+        let script_path = dir.join(SCRIPT_FILENAME);
+        let toml_path = dir.join(CONFIG_FILENAME);
+        let script_bytes = read_trusted_in_dir(&script_path, dir)?;
+        let toml_bytes = read_trusted_in_dir(&toml_path, dir)?;
+
+        if script_bytes.is_some() || toml_bytes.is_some() {
             let lock_bytes = read_trusted_file(&lock_path)?;
-            ancestors.push(RawLayer {
-                config_path,
-                config_bytes,
-                lock_path,
-                lock_bytes,
-                is_global: false,
-            });
+            if let Some(config_bytes) = script_bytes {
+                ancestors.push(RawLayer {
+                    config_path: script_path,
+                    config_bytes,
+                    lock_path: lock_path.clone(),
+                    lock_bytes: lock_bytes.clone(),
+                    is_global: false,
+                });
+            }
+            if let Some(config_bytes) = toml_bytes {
+                ancestors.push(RawLayer {
+                    config_path: toml_path,
+                    config_bytes,
+                    lock_path,
+                    lock_bytes,
+                    is_global: false,
+                });
+            }
         }
         cursor = dir.parent();
     }

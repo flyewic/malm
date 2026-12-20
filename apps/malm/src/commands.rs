@@ -7,9 +7,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
-use malm_core::config::CONFIG_FILENAME;
+use malm_core::config::{CONFIG_FILENAME, SCRIPT_FILENAME};
 use malm_core::env::{EnvLookup, EnvMutation, EnvPatch, compute_transition};
 use malm_core::gc::parse_duration;
 use malm_core::lockfile::PackageKind;
@@ -19,18 +19,29 @@ use malm_engine::cache::{CleanOptions, expand_tilde};
 use malm_engine::discovery::find_nearest_config;
 use malm_engine::{
     ConfigTarget, EMPTY_HASH_PREFIX, Engine, FAILED_HASH_PREFIX, InstallSummary, MISS_HASH_PREFIX,
+    TaskDepsMode, TaskVisibility,
 };
+use malm_script::{STARTER_LUAU, malm_d_luau};
 use serde::Serialize;
 
-use crate::cli::{CleanArgs, render_completions};
+use crate::cli::{CleanArgs, RunArgs, render_completions};
 use crate::output::{
     AppError, OutputMode, Result, cyan, dim, engine_err_to_report, green_bold, print_json,
     print_out, sanitize_terminal, with_spinner, write_raw_out, write_styled_out, yellow,
 };
 
-pub(crate) fn cmd_init(mode: OutputMode) -> Result<ExitCode> {
-    let dest = current_dir()?.join(CONFIG_FILENAME);
-    let template = "\
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InitFormat {
+    Toml,
+    Luau,
+}
+
+pub(crate) fn cmd_init(format: InitFormat, mode: OutputMode) -> Result<ExitCode> {
+    let (filename, template) = match format {
+        InitFormat::Luau => (SCRIPT_FILENAME, STARTER_LUAU),
+        InitFormat::Toml => (
+            CONFIG_FILENAME,
+            "\
 # [settings]
 # default_backend = \"nix\"
 # auto_build = false
@@ -45,7 +56,14 @@ pub(crate) fn cmd_init(mode: OutputMode) -> Result<ExitCode> {
 
 [env]
 # RUST_LOG = \"info\"
-";
+
+# [tasks.hello]
+# desc = \"Example task\"
+# run = \"echo hello\"
+",
+        ),
+    };
+    let dest = current_dir()?.join(filename);
     let mut file = fs::File::options()
         .write(true)
         .create_new(true)
@@ -156,6 +174,307 @@ pub(crate) fn cmd_install(engine: &Engine, mode: OutputMode) -> Result<ExitCode>
     let summary = with_spinner(mode, "installing environment...", || engine.install(&cwd))
         .map_err(engine_err_to_report)?;
     render_summary("installed", &summary, mode)
+}
+
+pub(crate) fn cmd_list(engine: &Engine, mode: OutputMode) -> Result<ExitCode> {
+    let cwd = current_dir()?;
+    let packages = engine.list_packages(&cwd).map_err(engine_err_to_report)?;
+
+    if mode == OutputMode::Json {
+        print_json(&packages)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if packages.is_empty() {
+        let d = dim();
+        return print_out(&format!("{d}no tools or libraries declared{d:#}\n"));
+    }
+
+    let c = cyan();
+    let d = dim();
+    let y = yellow();
+    let mut out = String::new();
+    for pkg in &packages {
+        let name = sanitize_terminal(&pkg.name);
+        let kind_label = match pkg.kind {
+            PackageKind::Tool => "tool",
+            PackageKind::Library => "lib",
+        };
+        let requested = sanitize_terminal(&pkg.requested);
+        let (version_col, visible_len) = if let Some(ref resolved) = pkg.locked {
+            let res = sanitize_terminal(resolved);
+            let text = format!("{requested} -> {res}");
+            let len = text.chars().count();
+            (text, len)
+        } else {
+            let len = requested.chars().count() + " (unlocked)".len();
+            (format!("{requested} {y}(unlocked){y:#}"), len)
+        };
+        let pad = " ".repeat(24usize.saturating_sub(visible_len));
+        writeln!(
+            out,
+            "{c}{name:<22}{c:#} {d}{kind_label:<5}{d:#} {version_col}{pad} {d}[{}] {}{d:#}",
+            sanitize_terminal(&pkg.backend),
+            pkg.source.display(),
+        )?;
+    }
+    print_out(&out)
+}
+
+pub(crate) fn cmd_tasks(
+    engine: &Engine,
+    visibility: TaskVisibility,
+    mode: OutputMode,
+) -> Result<ExitCode> {
+    let cwd = current_dir()?;
+    let tasks = engine
+        .list_tasks(&cwd, visibility)
+        .map_err(engine_err_to_report)?;
+
+    if mode == OutputMode::Json {
+        print_json(&tasks)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if tasks.is_empty() {
+        let d = dim();
+        return print_out(&format!("{d}no tasks declared{d:#}\n"));
+    }
+
+    let c = cyan();
+    let d = dim();
+    let mut out = String::new();
+    for task in &tasks {
+        let name = sanitize_terminal(&task.name);
+        let args_suffix = if task.args.is_empty() {
+            String::new()
+        } else {
+            let formatted: Vec<String> = task
+                .args
+                .iter()
+                .map(|a| {
+                    if let Some(ref def) = a.default {
+                        format!(
+                            "[{}={}]",
+                            sanitize_terminal(&a.name),
+                            sanitize_terminal(def)
+                        )
+                    } else {
+                        format!("<{}>", sanitize_terminal(&a.name))
+                    }
+                })
+                .collect();
+            format!(" {}", formatted.join(" "))
+        };
+        let label = format!("{name}{args_suffix}");
+        let desc = task.desc.as_deref().map_or_default(sanitize_terminal);
+        if desc.is_empty() {
+            writeln!(out, "{c}{label}{c:#}")?;
+        } else {
+            writeln!(out, "{c}{label:<28}{c:#} {d}{desc}{d:#}")?;
+        }
+    }
+    print_out(&out)
+}
+
+pub(crate) fn cmd_check(engine: &Engine, mode: OutputMode) -> Result<ExitCode> {
+    let cwd = current_dir()?;
+    let report = engine.check_project(&cwd).map_err(engine_err_to_report)?;
+
+    if mode == OutputMode::Json {
+        print_json(&report)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let g = green_bold();
+    let d = dim();
+    let mut out = String::new();
+    writeln!(
+        out,
+        "{g}ok{g:#} {} tools, {} libraries, {} tasks {d}({}){d:#}",
+        report.tools,
+        report.libraries,
+        report.tasks,
+        short_key(&report.env_key),
+    )?;
+    for path in &report.config_files {
+        writeln!(out, "  {d}{}{d:#}", path.display())?;
+    }
+    print_out(&out)
+}
+
+pub(crate) fn cmd_types() -> Result<ExitCode> {
+    write_raw_out(malm_d_luau().as_bytes())?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Serialize)]
+struct RunOut<'a> {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_step: Option<&'a str>,
+    steps: &'a [malm_engine::PreparedTaskStep],
+}
+
+pub(crate) fn cmd_run(engine: &Engine, args: &RunArgs, mode: OutputMode) -> Result<ExitCode> {
+    let cwd = current_dir()?;
+    let deps_mode = if args.no_deps {
+        TaskDepsMode::SkipDeps
+    } else {
+        TaskDepsMode::IncludeDeps
+    };
+    let plan = engine
+        .plan_task_run(&cwd, &args.task, &args.args, deps_mode)
+        .map_err(engine_err_to_report)?;
+
+    if args.dry_run {
+        return render_task_dry_run(&plan.steps, mode);
+    }
+
+    confirm_task_steps(&plan.steps, args.yes, mode)?;
+
+    let env_patch = if plan.env_is_empty {
+        EnvPatch::default()
+    } else {
+        with_spinner(mode, "preparing environment...", || {
+            engine.resolve_project_env(&cwd)
+        })
+        .map_err(engine_err_to_report)?
+    };
+
+    validate_path_utf8()?;
+    let (mutations, _) = compute_transition(&ProcessEnv, None, Some(&env_patch));
+
+    let last_idx = plan.steps.len().saturating_sub(1);
+    for (idx, step) in plan.steps.iter().enumerate() {
+        let is_target = idx == last_idx;
+        for cmd in &step.commands {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(cmd);
+            if is_target && !args.passthrough.is_empty() {
+                command.arg("_").args(&args.passthrough);
+            }
+            command.current_dir(&step.working_dir);
+            if mode == OutputMode::Json {
+                command.stdout(Stdio::from(io::stderr()));
+            }
+            for mutation in &mutations {
+                match mutation {
+                    EnvMutation::Set { key, value } => {
+                        command.env(key, value);
+                    }
+                    EnvMutation::Unset { key } => {
+                        command.env_remove(key);
+                    }
+                }
+            }
+            for (k, v) in &step.env {
+                command.env(k, v);
+            }
+
+            let status = command.status().map_err(|err| {
+                AppError::msg(format!(
+                    "failed to execute task `{}` command `{cmd}`: {err}",
+                    sanitize_terminal(&step.name)
+                ))
+            })?;
+            if !status.success() {
+                let code = status
+                    .code()
+                    .and_then(|c| u8::try_from(c).ok())
+                    .unwrap_or(1);
+                if mode == OutputMode::Json {
+                    print_json(&RunOut {
+                        ok: false,
+                        exit_code: Some(code),
+                        failed_step: Some(&step.name),
+                        steps: &plan.steps,
+                    })?;
+                }
+                return Ok(ExitCode::from(code));
+            }
+        }
+    }
+
+    if mode == OutputMode::Json {
+        print_json(&RunOut {
+            ok: true,
+            exit_code: Some(0),
+            failed_step: None,
+            steps: &plan.steps,
+        })?;
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn render_task_dry_run(
+    steps: &[malm_engine::PreparedTaskStep],
+    mode: OutputMode,
+) -> Result<ExitCode> {
+    if mode == OutputMode::Json {
+        #[derive(Serialize)]
+        struct DryRunOut<'a> {
+            dry_run: bool,
+            steps: &'a [malm_engine::PreparedTaskStep],
+        }
+        print_json(&DryRunOut {
+            dry_run: true,
+            steps,
+        })?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let c = cyan();
+    let d = dim();
+    let mut out = String::new();
+    for step in steps {
+        writeln!(
+            out,
+            "{c}{}{c:#} {d}({}){d:#}",
+            sanitize_terminal(&step.name),
+            step.working_dir.display()
+        )?;
+        for cmd in &step.commands {
+            writeln!(out, "  $ {}", sanitize_terminal(cmd))?;
+        }
+    }
+    print_out(&out)
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "CLI --yes flag forwarded to confirmation helper"
+)]
+fn confirm_task_steps(
+    steps: &[malm_engine::PreparedTaskStep],
+    auto_yes: bool,
+    mode: OutputMode,
+) -> Result<()> {
+    for step in steps {
+        if step.confirm && !auto_yes {
+            if mode == OutputMode::Json {
+                return Err(AppError::msg(format!(
+                    "task `{}` requires confirmation; pass `--yes` in non-interactive mode",
+                    step.name
+                )));
+            }
+            let safe_name = sanitize_terminal(&step.name);
+            let y = yellow();
+            anstream::eprint!("{y}malm:{y:#} run task `{safe_name}`? [y/N] ");
+            let mut answer = String::new();
+            io::stdin()
+                .read_line(&mut answer)
+                .map_err(|err| AppError::msg(format!("failed to read confirmation: {err}")))?;
+            let trimmed = answer.trim();
+            if !trimmed.eq_ignore_ascii_case("y") && !trimmed.eq_ignore_ascii_case("yes") {
+                return Err(AppError::msg(format!("aborted task `{safe_name}`")));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn cmd_update(

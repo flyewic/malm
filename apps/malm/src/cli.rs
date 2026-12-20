@@ -9,16 +9,19 @@ use crate::output::{AppError, Result};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAIN_HELP: &str = "\
-Fast, Nix-backed dev environment manager with pluggable backends
-
 Usage: malm [OPTIONS] [COMMAND]
 
 Commands:
-  init         Create a starter `malm.toml` in the current directory
+  init         Create a starter `malm.toml` (or `--luau` for `malm.luau`)
   use          Add or update tools (or `--lib` libraries) in `malm.toml`, lock, and install
   remove       Remove tools or libraries from `malm.toml`, update `malm.lock`, and refresh cache
   install      Resolve unlocked packages, realize all backends, and populate the env cache
   update       Re-resolve version prefixes against backend indexes and rebuild
+  list         List tools and libraries declared in the active environment
+  run          Run a declared task (and its dependencies) inside the project environment
+  tasks        List tasks declared in `malm.toml` or `malm.luau`
+  check        Validate `malm.toml`, typecheck `malm.luau`, and check the task DAG
+  types        Print `malm.d.luau` type definitions for `luau-lsp`
   shell        Launch an ephemeral subshell with the requested packages
   x            Run a one-off command inside an ephemeral environment
   search       Search a backend's package index
@@ -29,6 +32,7 @@ Commands:
   doctor       Inspect discovered configs, cache status, and active environment
   clean        Clean cached environments, GC roots, and index files with granular filters
   cache        Manage the local environment cache and GC roots
+  help         Print this message or the help of the given subcommand
 
 Options:
       --json   Emit machine-readable JSON on stdout
@@ -56,7 +60,9 @@ pub(crate) struct Cli {
 
 #[derive(Debug)]
 pub(crate) enum Commands {
-    Init,
+    Init {
+        luau: bool,
+    },
     Use {
         specs: Vec<String>,
         lib: bool,
@@ -73,6 +79,13 @@ pub(crate) enum Commands {
     Update {
         packages: Vec<String>,
     },
+    List,
+    Run(RunArgs),
+    Tasks {
+        all: bool,
+    },
+    Check,
+    Types,
     Shell {
         specs: Vec<String>,
         lib: bool,
@@ -106,6 +119,16 @@ pub(crate) enum Commands {
     Cache {
         action: CacheAction,
     },
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RunArgs {
+    pub(crate) task: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) dry_run: bool,
+    pub(crate) yes: bool,
+    pub(crate) no_deps: bool,
+    pub(crate) passthrough: Vec<OsString>,
 }
 
 #[derive(Debug, Default)]
@@ -233,15 +256,29 @@ fn parse_subcommand<I: Iterator<Item = OsString>>(
     it: &mut ArgIter<I>,
 ) -> Result<SubOutcome> {
     match name {
-        "init" => parse_no_args(
-            it,
-            "Usage: malm init\n\nCreate a starter `malm.toml` in the current directory.\n",
-            Commands::Init,
-        ),
+        "init" => parse_init(it),
         "install" => parse_no_args(
             it,
             "Usage: malm install\n\nResolve unlocked packages, realize all backends, and populate the env cache.\n",
             Commands::Install,
+        ),
+        "list" | "ls" => parse_no_args(
+            it,
+            "Usage: malm list [--json]\n\nList tools and libraries declared in the active environment.\n",
+            Commands::List,
+        ),
+        "help" => parse_help(it),
+        "run" => parse_run(it),
+        "tasks" => parse_tasks(it),
+        "check" => parse_no_args(
+            it,
+            "Usage: malm check [--json]\n\nValidate `malm.toml`, typecheck `malm.luau`, and verify the task DAG.\n",
+            Commands::Check,
+        ),
+        "types" => parse_no_args(
+            it,
+            "Usage: malm types\n\nPrint `malm.d.luau` type definitions for `luau-lsp`.\n",
+            Commands::Types,
         ),
         "doctor" => parse_no_args(
             it,
@@ -266,6 +303,116 @@ fn parse_subcommand<I: Iterator<Item = OsString>>(
             "unrecognized subcommand `{other}` (run `malm --help`)"
         ))),
     }
+}
+
+fn parse_help<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut target: Option<String> = None;
+    while let Some(arg) = it.next_str()? {
+        match arg.as_str() {
+            "--json" => it.json = true,
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm help [COMMAND]\n\nPrint this message or the help of the given subcommand.\n"
+                        .to_owned(),
+                ));
+            }
+            _ => {
+                if target.is_some() {
+                    return Err(AppError::msg(format!("unexpected argument `{arg}`")));
+                }
+                target = Some(arg);
+            }
+        }
+    }
+    let Some(cmd) = target else {
+        return Ok(SubOutcome::Help(MAIN_HELP.to_owned()));
+    };
+    if cmd == "help" {
+        return Ok(SubOutcome::Help(
+            "Usage: malm help [COMMAND]\n\nPrint this message or the help of the given subcommand.\n"
+                .to_owned(),
+        ));
+    }
+    let mut help_it = ArgIter::new([OsString::from("malm"), OsString::from("--help")].into_iter());
+    parse_subcommand(&cmd, &mut help_it)
+}
+
+fn parse_init<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut luau = false;
+    while let Some(arg) = it.next_str()? {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm init [--luau]\n\nCreate a starter `malm.toml` (or `malm.luau` with `--luau`) in the current directory.\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            "--luau" => luau = true,
+            other => return Err(AppError::msg(format!("unexpected argument `{other}`"))),
+        }
+    }
+    Ok(SubOutcome::Cmd(Commands::Init { luau }))
+}
+
+fn parse_tasks<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut all = false;
+    while let Some(arg) = it.next_str()? {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm tasks [--all] [--json]\n\nList tasks declared in `malm.toml` or `malm.luau`.\n\nOptions:\n  -a, --all   Include private tasks\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            "-a" | "--all" => all = true,
+            other => return Err(AppError::msg(format!("unexpected argument `{other}`"))),
+        }
+    }
+    Ok(SubOutcome::Cmd(Commands::Tasks { all }))
+}
+
+fn parse_run<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut out = RunArgs::default();
+    let mut task: Option<String> = None;
+
+    while let Some(arg) = it.next_str()? {
+        match arg.as_str() {
+            "--" => {
+                out.passthrough = it.rest_os();
+                break;
+            }
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm run [OPTIONS] <TASK> [ARGS...] [-- <PASSTHROUGH>...]\n\nRun a task (and its dependencies) inside the project's resolved environment.\n\nOptions:\n      --dry-run   Print planned steps and commands without executing\n  -y, --yes       Skip interactive confirmation prompts\n      --no-deps   Run only the named task without its dependencies\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            "--dry-run" => out.dry_run = true,
+            "-y" | "--yes" => out.yes = true,
+            "--no-deps" => out.no_deps = true,
+            s if s.starts_with('-') && task.is_none() => {
+                return Err(AppError::msg(format!("unexpected option `{s}`")));
+            }
+            _ => {
+                if task.is_none() {
+                    task = Some(arg);
+                } else {
+                    out.args.push(arg);
+                }
+            }
+        }
+    }
+
+    let Some(task_name) = task else {
+        return Err(AppError::msg(
+            "missing task name (run `malm tasks` to list available tasks)",
+        ));
+    };
+    out.task = task_name;
+    Ok(SubOutcome::Cmd(Commands::Run(out)))
 }
 
 fn parse_no_args<I: Iterator<Item = OsString>>(
@@ -714,12 +861,24 @@ const BASH_COMPLETIONS: &str = r#"_malm() {
     local cur prev words cword
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local cmds="init use remove install update shell x search versions activate completions hook-env doctor clean cache"
+    local cmds="init use remove install update list run tasks check types shell x search versions activate completions hook-env doctor clean cache help"
     if [[ ${COMP_CWORD} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "${cmds} --json --skill --help --version" -- "${cur}") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
+        init)
+            COMPREPLY=( $(compgen -W "--luau --json" -- "${cur}") )
+            ;;
+        run)
+            COMPREPLY=( $(compgen -W "--dry-run -y --yes --no-deps --json" -- "${cur}") )
+            ;;
+        tasks)
+            COMPREPLY=( $(compgen -W "-a --all --json" -- "${cur}") )
+            ;;
+        help)
+            COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
+            ;;
         activate|completions)
             COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
             ;;
@@ -751,11 +910,16 @@ const ZSH_COMPLETIONS: &str = r#"#compdef malm
 _malm() {
     local -a commands
     commands=(
-        'init:Create a starter malm.toml'
+        'init:Create a starter malm.toml or malm.luau'
         'use:Add or update tools or libraries'
         'remove:Remove tools or libraries'
         'install:Resolve and realize environment'
         'update:Re-resolve version prefixes and rebuild'
+        'list:List active tools and libraries'
+        'run:Run a project task'
+        'tasks:List project tasks'
+        'check:Validate configs and typecheck malm.luau'
+        'types:Print malm.d.luau for luau-lsp'
         'shell:Launch an ephemeral subshell'
         'x:Run a one-off command in an ephemeral env'
         'search:Search a backend package index'
@@ -766,6 +930,7 @@ _malm() {
         'doctor:Inspect configs, cache, and active env'
         'clean:Clean cached environments and GC roots'
         'cache:Manage local cache'
+        'help:Print help for malm or a subcommand'
     )
     _arguments -C \
         '--json[Emit machine-readable JSON]' \
@@ -781,6 +946,21 @@ _malm() {
             ;;
         args)
             case "$words[1]" in
+                init)
+                    _arguments '--luau[Create starter malm.luau]'
+                    ;;
+                run)
+                    _arguments \
+                        '--dry-run[Preview steps without executing]' \
+                        '(-y --yes)'{-y,--yes}'[Skip confirmation prompts]' \
+                        '--no-deps[Skip task dependencies]'
+                    ;;
+                tasks)
+                    _arguments '(-a --all)'{-a,--all}'[Include private tasks]'
+                    ;;
+                help)
+                    _describe -t commands 'malm command' commands
+                    ;;
                 activate|completions)
                     _values 'shell' bash zsh fish
                     ;;
@@ -808,11 +988,17 @@ compdef _malm malm
 "#;
 
 const FISH_COMPLETIONS: &str = r"complete -c malm -f
-complete -c malm -n '__fish_use_subcommand' -a 'init' -d 'Create a starter malm.toml'
+complete -c malm -n '__fish_use_subcommand' -a 'init' -d 'Create a starter malm.toml or malm.luau'
 complete -c malm -n '__fish_use_subcommand' -a 'use' -d 'Add or update tools or libraries'
 complete -c malm -n '__fish_use_subcommand' -a 'remove' -d 'Remove tools or libraries'
 complete -c malm -n '__fish_use_subcommand' -a 'install' -d 'Resolve and realize environment'
 complete -c malm -n '__fish_use_subcommand' -a 'update' -d 'Re-resolve version prefixes and rebuild'
+complete -c malm -n '__fish_use_subcommand' -a 'list' -d 'List active tools and libraries'
+complete -c malm -n '__fish_use_subcommand' -a 'run' -d 'Run a project task'
+complete -c malm -n '__fish_use_subcommand' -a 'tasks' -d 'List project tasks'
+complete -c malm -n '__fish_use_subcommand' -a 'check' -d 'Validate configs and typecheck malm.luau'
+complete -c malm -n '__fish_use_subcommand' -a 'types' -d 'Print malm.d.luau for luau-lsp'
+complete -c malm -n '__fish_use_subcommand' -a 'help' -d 'Print help for malm or a subcommand'
 complete -c malm -n '__fish_use_subcommand' -a 'shell' -d 'Launch an ephemeral subshell'
 complete -c malm -n '__fish_use_subcommand' -a 'x' -d 'Run a one-off command in an ephemeral env'
 complete -c malm -n '__fish_use_subcommand' -a 'search' -d 'Search a backend package index'
@@ -822,6 +1008,12 @@ complete -c malm -n '__fish_use_subcommand' -a 'completions' -d 'Generate shell 
 complete -c malm -n '__fish_use_subcommand' -a 'doctor' -d 'Inspect configs, cache, and active env'
 complete -c malm -n '__fish_use_subcommand' -a 'clean' -d 'Clean cached environments and GC roots'
 complete -c malm -n '__fish_use_subcommand' -a 'cache' -d 'Manage local cache'
+complete -c malm -n '__fish_seen_subcommand_from init' -l luau -d 'Create starter malm.luau'
+complete -c malm -n '__fish_seen_subcommand_from run' -l dry-run -d 'Preview steps without executing'
+complete -c malm -n '__fish_seen_subcommand_from run' -s y -l yes -d 'Skip confirmation prompts'
+complete -c malm -n '__fish_seen_subcommand_from run' -l no-deps -d 'Skip task dependencies'
+complete -c malm -n '__fish_seen_subcommand_from tasks' -s a -l all -d 'Include private tasks'
+complete -c malm -n '__fish_seen_subcommand_from help' -a 'init use remove install update list run tasks check types shell x search versions activate completions doctor clean cache help'
 complete -c malm -n '__fish_seen_subcommand_from activate completions' -a 'bash zsh fish'
 complete -c malm -n '__fish_seen_subcommand_from cache' -a 'gc'
 complete -c malm -n '__fish_seen_subcommand_from use shell x' -l lib -d 'Treat specs as libraries'
@@ -919,5 +1111,67 @@ mod tests {
         assert!(parse(&["malm", "use"]).is_err());
         assert!(parse(&["malm", "x", "rg"]).is_err());
         assert!(parse(&["malm", "cache", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn parses_tasks_list_and_help_commands() {
+        let init_luau = parse(&["malm", "init", "--luau"]).unwrap();
+        assert!(matches!(
+            init_luau.command,
+            Some(super::Commands::Init { luau: true })
+        ));
+
+        let run_cmd = parse(&[
+            "malm",
+            "run",
+            "--dry-run",
+            "--yes",
+            "--no-deps",
+            "build",
+            "release",
+            "--",
+            "--nocapture",
+        ])
+        .unwrap();
+        match run_cmd.command {
+            Some(super::Commands::Run(args)) => {
+                assert_eq!(args.task, "build");
+                assert_eq!(args.args, vec!["release"]);
+                assert!(args.dry_run && args.yes && args.no_deps);
+                assert_eq!(args.passthrough, vec![OsString::from("--nocapture")]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let tasks_all = parse(&["malm", "tasks", "--all", "--json"]).unwrap();
+        assert!(tasks_all.json);
+        assert!(matches!(
+            tasks_all.command,
+            Some(super::Commands::Tasks { all: true })
+        ));
+        assert!(matches!(
+            parse(&["malm", "check"]).unwrap().command,
+            Some(super::Commands::Check)
+        ));
+        assert!(matches!(
+            parse(&["malm", "types"]).unwrap().command,
+            Some(super::Commands::Types)
+        ));
+        assert!(matches!(
+            parse(&["malm", "list"]).unwrap().command,
+            Some(super::Commands::List)
+        ));
+        assert!(matches!(
+            parse(&["malm", "ls", "--json"]).unwrap().command,
+            Some(super::Commands::List)
+        ));
+        assert!(matches!(
+            parse_args(["malm", "help"].into_iter().map(OsString::from)).unwrap(),
+            ParseOutcome::Print(text) if text.starts_with("Usage: malm")
+        ));
+        assert!(matches!(
+            parse_args(["malm", "help", "run"].into_iter().map(OsString::from)).unwrap(),
+            ParseOutcome::Print(text) if text.starts_with("Usage: malm run")
+        ));
     }
 }
