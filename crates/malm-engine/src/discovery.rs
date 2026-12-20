@@ -258,9 +258,9 @@ fn is_trusted_dir(dir: &Path) -> bool {
     let Ok(meta) = fs::metadata(dir) else {
         return false;
     };
-    // Reject group/world-writable directories (e.g. `/tmp` itself) and directories not owned by
+    // Reject directories other users can write to (e.g. `/tmp` itself) and directories not owned by
     // the current user so another local user cannot plant a config file.
-    if (meta.mode() & 0o022) != 0 {
+    if is_writable_by_others(&meta) {
         return false;
     }
     if let Some(my_uid) = current_uid()
@@ -285,8 +285,8 @@ fn is_trusted_file(path: &Path) -> bool {
     if !meta.is_file() {
         return false;
     }
-    if (meta.mode() & 0o022) != 0 {
-        warn!(path = %path.display(), "ignoring group/world-writable config file");
+    if is_writable_by_others(&meta) {
+        warn!(path = %path.display(), "ignoring config file that other users can write to");
         return false;
     }
     if let Some(my_uid) = current_uid()
@@ -301,6 +301,25 @@ fn is_trusted_file(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_trusted_file(_path: &Path) -> bool {
     true
+}
+
+/// Group-writable is fine for the user's own group, since a umask of 002 is the default on distros
+/// that give every user a private group.
+#[cfg(unix)]
+fn is_writable_by_others(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let world = (meta.mode() & 0o002) != 0;
+    let group = (meta.mode() & 0o020) != 0;
+    world || (group && current_gid() != Some(meta.gid()))
+}
+
+#[cfg(unix)]
+fn current_gid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::metadata("/proc/self")
+        .ok()
+        .or_else(|| dirs::home_dir().and_then(|home| fs::metadata(home).ok()))
+        .map(|meta| meta.gid())
 }
 
 #[cfg(unix)]
@@ -386,4 +405,34 @@ fn feed_file(hasher: &mut blake3::Hasher, path: &Path, bytes: &[u8]) {
     let data_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     hasher.update(&data_len.to_le_bytes());
     hasher.update(bytes);
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use tempfile::TempDir;
+
+    use super::find_nearest_config;
+
+    #[test]
+    fn trusts_own_group_but_not_world_writable_paths() {
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("malm.toml");
+        fs::write(&config, "").unwrap();
+        let set_mode =
+            |path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+
+        set_mode(tmp.path(), 0o775);
+        set_mode(config.as_path(), 0o664);
+        assert_eq!(find_nearest_config(tmp.path()), Some(config.clone()));
+
+        set_mode(config.as_path(), 0o666);
+        assert_eq!(find_nearest_config(tmp.path()), None);
+        set_mode(config.as_path(), 0o664);
+        set_mode(tmp.path(), 0o777);
+        assert_eq!(find_nearest_config(tmp.path()), None);
+    }
 }

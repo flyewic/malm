@@ -457,9 +457,6 @@ fn emit_ref_outputs(
 }
 
 fn output_ref(attr: &str, output: &str) -> Result<String, BackendError> {
-    if output == "out" {
-        return Ok(attr.to_owned());
-    }
     if output.is_empty()
         || !output
             .bytes()
@@ -625,7 +622,8 @@ mod tests {
         }];
         let join = generate_symlink_join_expr("x86_64-linux", &refs).unwrap();
         assert!(join.contains("pkgs_0.\"openssl\".\"bin\""));
-        assert!(join.contains("(pkgs_0.\"openssl\")"));
+        // The bare attribute is `openssl.bin`, so `out` has to be spelled out.
+        assert!(join.contains("pkgs_0.\"openssl\".\"out\""));
         let shell = generate_mk_shell_expr("x86_64-linux", &refs).unwrap();
         assert!(shell.contains("pkgs_0.\"openssl\".\"bin\""));
     }

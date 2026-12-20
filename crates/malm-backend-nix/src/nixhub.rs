@@ -129,7 +129,7 @@ impl NixhubClient {
         self.cache_dir.join(format!("{}.json", url_encode(name)))
     }
 
-    fn read_fresh_cache(path: &Path, name: &str) -> Option<PackageRecord> {
+    fn read_fresh_cache(path: &Path) -> Option<PackageRecord> {
         let meta = fs::metadata(path).ok()?;
         let modified = meta.modified().ok()?;
         let age = SystemTime::now().duration_since(modified).ok()?;
@@ -137,14 +137,12 @@ impl NixhubClient {
             return None;
         }
         let bytes = fs::read(path).ok()?;
-        let record: PackageRecord = serde_json::from_slice(&bytes).ok()?;
-        (record.name == name).then_some(record)
+        serde_json::from_slice(&bytes).ok()
     }
 
-    fn read_stale_cache(path: &Path, name: &str) -> Option<PackageRecord> {
+    fn read_stale_cache(path: &Path) -> Option<PackageRecord> {
         let bytes = fs::read(path).ok()?;
-        let record: PackageRecord = serde_json::from_slice(&bytes).ok()?;
-        (record.name == name).then_some(record)
+        serde_json::from_slice(&bytes).ok()
     }
 
     fn write_cache(path: &Path, body: &[u8]) {
@@ -172,7 +170,7 @@ impl NixhubClient {
 impl VersionIndex for NixhubClient {
     fn fetch_package(&self, name: &str) -> Result<PackageRecord, BackendError> {
         let cache_file = self.cache_path(name);
-        if let Some(cached) = Self::read_fresh_cache(&cache_file, name) {
+        if let Some(cached) = Self::read_fresh_cache(&cache_file) {
             debug!(package = name, "nixhub cache hit");
             return Ok(cached);
         }
@@ -181,7 +179,7 @@ impl VersionIndex for NixhubClient {
         let response = match self.agent.get(&url).call() {
             Ok(resp) => resp,
             Err(err) => {
-                if let Some(stale) = Self::read_stale_cache(&cache_file, name) {
+                if let Some(stale) = Self::read_stale_cache(&cache_file) {
                     debug!(package = name, "nixhub offline, using stale cache");
                     return Ok(stale);
                 }
@@ -199,7 +197,7 @@ impl VersionIndex for NixhubClient {
             });
         }
         if status == 429 || status >= 500 {
-            if let Some(stale) = Self::read_stale_cache(&cache_file, name) {
+            if let Some(stale) = Self::read_stale_cache(&cache_file) {
                 debug!(
                     package = name,
                     status, "nixhub transient error, using stale cache"
@@ -219,7 +217,7 @@ impl VersionIndex for NixhubClient {
         let body = match response.into_body().read_to_vec() {
             Ok(bytes) => bytes,
             Err(err) => {
-                if let Some(stale) = Self::read_stale_cache(&cache_file, name) {
+                if let Some(stale) = Self::read_stale_cache(&cache_file) {
                     debug!(package = name, "nixhub read error, using stale cache");
                     return Ok(stale);
                 }
@@ -232,7 +230,7 @@ impl VersionIndex for NixhubClient {
         let record: PackageRecord = match serde_json::from_slice(&body) {
             Ok(record) => record,
             Err(err) => {
-                if let Some(stale) = Self::read_stale_cache(&cache_file, name) {
+                if let Some(stale) = Self::read_stale_cache(&cache_file) {
                     debug!(
                         package = name,
                         error = %err,
@@ -245,21 +243,6 @@ impl VersionIndex for NixhubClient {
                 )));
             }
         };
-        if record.name.as_str() != name {
-            if let Some(stale) = Self::read_stale_cache(&cache_file, name) {
-                debug!(
-                    package = name,
-                    returned = %record.name,
-                    "nixhub returned mismatched package name, using stale cache"
-                );
-                return Ok(stale);
-            }
-            return Err(BackendError::Index(format!(
-                "nixhub returned package `{}` for requested `{name}`",
-                record.name
-            )));
-        }
-
         Self::write_cache(&cache_file, &body);
         Ok(record)
     }
