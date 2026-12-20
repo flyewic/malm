@@ -1072,6 +1072,10 @@ impl Engine {
     /// # Errors
     ///
     /// Returns [`EngineError`] if no config is found or any config/script/task fails to parse.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "aggregates config, backend, lockfile, and host diagnostics into one report"
+    )]
     pub fn validate_project(
         &self,
         cwd: &Path,
@@ -1083,17 +1087,6 @@ impl Engine {
         }
         let discovered = raw.parse()?;
         validate_task_graph(&discovered.resolved.tasks)?;
-
-        let mut locked: BTreeMap<(PackageKind, String), LockedPackage> = BTreeMap::new();
-        for layer in &discovered.layers {
-            if let Some(ref lockfile) = layer.lockfile {
-                for pkg in lockfile.packages.values() {
-                    if layer.declares(pkg.kind, &pkg.name) {
-                        locked.insert((pkg.kind, pkg.name.clone()), pkg.clone());
-                    }
-                }
-            }
-        }
 
         let registry = self.registry();
         let mut diagnostics = Vec::new();
@@ -1132,9 +1125,33 @@ impl Engine {
                     continue;
                 }
 
-                if let Some(entry) = locked.get(&(kind, name.clone())) {
+                let locked_entry = discovered
+                    .layers
+                    .iter()
+                    .rev()
+                    .find(|layer| layer.declares(kind, name))
+                    .and_then(|layer| {
+                        layer
+                            .lockfile
+                            .as_ref()
+                            .and_then(|lockfile| lockfile.get(kind, name))
+                    });
+                if let Some(entry) = locked_entry {
                     if entry.backend == target_backend {
-                        diagnostics.extend(backend.validate_locked(entry));
+                        let requested = spec.version.to_string();
+                        if entry.requested != requested
+                            || !spec.version.matches(&entry.resolved_version)
+                        {
+                            diagnostics.push(BackendDiagnostic::warning(
+                                "stale_lock",
+                                format!(
+                                    "`{name}` is locked at `{}` as `{}@{}` but config requests `{requested}` (run `malm install`)",
+                                    entry.backend, entry.name, entry.resolved_version
+                                ),
+                            ));
+                        } else {
+                            diagnostics.extend(backend.validate_locked(entry));
+                        }
                     } else {
                         diagnostics.push(BackendDiagnostic::warning(
                             "backend_mismatch",

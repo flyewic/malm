@@ -49,7 +49,7 @@ pub(crate) fn cmd_init(format: InitFormat, mode: OutputMode) -> Result<ExitCode>
             "\
 # [settings]
 # default_backend = \"nix\"
-# default_task = \"test\"
+# default_task = \"hello\"
 # auto_build = false
 
 [tools]

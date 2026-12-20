@@ -205,7 +205,9 @@ pub struct ConfigFile {
 }
 
 fn is_default_settings(settings: &Settings) -> bool {
-    settings.default_backend.is_none() && settings.auto_build.is_none()
+    settings.default_backend.is_none()
+        && settings.auto_build.is_none()
+        && settings.default_task.is_none()
 }
 
 impl ConfigFile {
@@ -466,6 +468,20 @@ run = "echo ok"
         .unwrap();
         let merged = ResolvedConfig::merge(None, &[project]).unwrap();
         assert_eq!(merged.default_task.as_deref(), Some("test"));
+
+        let only_default = ConfigFile::from_toml_str(
+            r#"
+[settings]
+default_task = "test"
+
+[tasks.test]
+run = "echo ok"
+"#,
+        )
+        .unwrap();
+        let rendered = only_default.to_toml_string().unwrap();
+        assert!(rendered.contains("default_task = \"test\""));
+        assert_eq!(ConfigFile::from_toml_str(&rendered).unwrap(), only_default);
 
         let missing = ConfigFile::from_toml_str("[settings]\ndefault_task = \"nope\"\n").unwrap();
         assert!(matches!(

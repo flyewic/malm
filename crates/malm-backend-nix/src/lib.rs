@@ -306,7 +306,7 @@ impl Backend for NixBackend {
         let mut diags = Vec::new();
         match NixLockedRef::from_locked(pkg) {
             Ok(locked) => {
-                if !locked.platforms.contains_key(&self.system) {
+                if locked.commit_and_attr_for(&self.system).is_err() {
                     diags.push(BackendDiagnostic::error(
                         "missing_platform",
                         format!(

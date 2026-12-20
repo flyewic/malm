@@ -23,6 +23,9 @@ use crate::BackendError;
 /// Default download / decompressed size cap (512 MiB) to guard against archive bombs.
 pub const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Maximum number of entries accepted from a single archive.
+const MAX_ARCHIVE_ENTRIES: usize = 200_000;
+
 /// Supported cryptographic checksum algorithms for artifact verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChecksumAlgo {
@@ -251,7 +254,11 @@ fn filename_matches(candidate: &str, asset_name: &str) -> bool {
 }
 
 /// Validates that an archive entry path stays strictly inside `dest_dir` (no `..` or absolute paths).
-fn safe_join(dest_dir: &Path, entry_path: &Path) -> Result<PathBuf, BackendError> {
+///
+/// # Errors
+///
+/// Returns [`BackendError::Realize`] if `entry_path` is absolute or contains `..`.
+pub fn safe_join(dest_dir: &Path, entry_path: &Path) -> Result<PathBuf, BackendError> {
     let mut clean = PathBuf::new();
     for comp in entry_path.components() {
         match comp {
@@ -282,12 +289,19 @@ pub fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), Backen
     let decoder = GzDecoder::new(file);
     let mut archive = Archive::new(decoder);
     let mut total_written: u64 = 0;
+    let mut entry_count: usize = 0;
 
     let entries = archive
         .entries()
         .map_err(|err| BackendError::Realize(format!("failed to read tar.gz entries: {err}")))?;
 
     for entry_res in entries {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(BackendError::Realize(format!(
+                "archive has more than {MAX_ARCHIVE_ENTRIES} entries"
+            )));
+        }
         let mut entry = entry_res
             .map_err(|err| BackendError::Realize(format!("corrupt tar.gz entry: {err}")))?;
         let rel = entry
@@ -298,20 +312,26 @@ pub fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), Backen
         let entry_type = entry.header().entry_type();
 
         if entry_type.is_dir() {
+            reject_symlink_components(dest_dir, &target)?;
             fs::create_dir_all(&target)?;
         } else if entry_type.is_file() {
             if let Some(parent) = target.parent() {
+                reject_symlink_components(dest_dir, parent)?;
                 fs::create_dir_all(parent)?;
             }
-            let size = entry.header().size().unwrap_or(0);
-            total_written = total_written.saturating_add(size);
-            if total_written > MAX_ARTIFACT_BYTES {
+            reject_symlink_components(dest_dir, &target)?;
+            let remaining = MAX_ARTIFACT_BYTES.saturating_sub(total_written);
+            let mut out = File::create(&target)?;
+            let copied = io::copy(
+                &mut entry.by_ref().take(remaining.saturating_add(1)),
+                &mut out,
+            )?;
+            if copied > remaining {
                 return Err(BackendError::Realize(format!(
                     "extracted tar.gz exceeds maximum allowed size ({MAX_ARTIFACT_BYTES} bytes)"
                 )));
             }
-            let mut out = File::create(&target)?;
-            io::copy(&mut entry.by_ref().take(MAX_ARTIFACT_BYTES), &mut out)?;
+            total_written = total_written.saturating_add(copied);
             #[cfg(unix)]
             if let Ok(mode) = entry.header().mode() {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -325,11 +345,19 @@ pub fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), Backen
             if let Some(link_path) = link_target {
                 validate_symlink_target(dest_dir, &target, &link_path)?;
                 if let Some(parent) = target.parent() {
+                    reject_symlink_components(dest_dir, parent)?;
                     fs::create_dir_all(parent)?;
                 }
                 #[cfg(unix)]
                 {
                     if target.exists() || target.symlink_metadata().is_ok() {
+                        let meta = fs::symlink_metadata(&target)?;
+                        if meta.is_dir() {
+                            return Err(BackendError::Realize(format!(
+                                "refusing to replace directory `{}` with a symlink",
+                                target.display()
+                            )));
+                        }
                         let _ignored = fs::remove_file(&target);
                     }
                     std::os::unix::fs::symlink(&link_path, &target)?;
@@ -354,6 +382,11 @@ pub fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), BackendEr
     let mut total_written: u64 = 0;
 
     for idx in 0..archive.len() {
+        if idx >= MAX_ARCHIVE_ENTRIES {
+            return Err(BackendError::Realize(format!(
+                "archive has more than {MAX_ARCHIVE_ENTRIES} entries"
+            )));
+        }
         let mut entry = archive
             .by_index(idx)
             .map_err(|err| BackendError::Realize(format!("corrupt zip entry: {err}")))?;
@@ -366,19 +399,26 @@ pub fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), BackendEr
         let target = safe_join(dest_dir, &enclosed)?;
 
         if entry.is_dir() {
+            reject_symlink_components(dest_dir, &target)?;
             fs::create_dir_all(&target)?;
         } else {
             if let Some(parent) = target.parent() {
+                reject_symlink_components(dest_dir, parent)?;
                 fs::create_dir_all(parent)?;
             }
-            total_written = total_written.saturating_add(entry.size());
-            if total_written > MAX_ARTIFACT_BYTES {
+            reject_symlink_components(dest_dir, &target)?;
+            let remaining = MAX_ARTIFACT_BYTES.saturating_sub(total_written);
+            let mut out = File::create(&target)?;
+            let copied = io::copy(
+                &mut entry.by_ref().take(remaining.saturating_add(1)),
+                &mut out,
+            )?;
+            if copied > remaining {
                 return Err(BackendError::Realize(format!(
                     "extracted zip exceeds maximum allowed size ({MAX_ARTIFACT_BYTES} bytes)"
                 )));
             }
-            let mut out = File::create(&target)?;
-            io::copy(&mut entry.by_ref().take(MAX_ARTIFACT_BYTES), &mut out)?;
+            total_written = total_written.saturating_add(copied);
             #[cfg(unix)]
             if let Some(mode) = entry.unix_mode() {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -388,6 +428,40 @@ pub fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), BackendEr
         }
     }
 
+    Ok(())
+}
+
+/// Rejects paths whose existing components under `root` include a symlink, so archive writes
+/// cannot escape through a previously extracted symlink chain.
+fn reject_symlink_components(root: &Path, path: &Path) -> Result<(), BackendError> {
+    let relative = path.strip_prefix(root).map_err(|err| {
+        BackendError::Realize(format!(
+            "archive path `{}` escapes destination directory: {err}",
+            path.display()
+        ))
+    })?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err(BackendError::Realize(format!(
+                "archive path `{}` contains an invalid component",
+                path.display()
+            )));
+        };
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(BackendError::Realize(format!(
+                    "archive path `{}` traverses symlink `{}`",
+                    path.display(),
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(BackendError::Io(err)),
+        }
+    }
     Ok(())
 }
 
@@ -403,31 +477,27 @@ fn validate_symlink_target(
             link_target.display()
         )));
     }
-    let parent = link_location.parent().unwrap_or(dest_dir);
-    let mut normalized = Vec::new();
-    let rel_parent = parent
-        .strip_prefix(dest_dir)
-        .unwrap_or_else(|_| Path::new(""));
-    for comp in rel_parent.components().chain(link_target.components()) {
-        match comp {
-            Component::Normal(part) => normalized.push(part),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if normalized.pop().is_none() {
-                    return Err(BackendError::Realize(format!(
-                        "symlink `{}` -> `{}` escapes extraction root",
-                        link_location.display(),
-                        link_target.display()
-                    )));
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {
+    if let Some(parent) = link_location.parent() {
+        reject_symlink_components(dest_dir, parent)?;
+    }
+    let mut has_component = false;
+    for component in link_target.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => has_component = true,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(BackendError::Realize(format!(
-                    "refusing symlink target `{}` inside archive",
+                    "symlink `{}` -> `{}` may escape extraction root",
+                    link_location.display(),
                     link_target.display()
                 )));
             }
         }
+    }
+    if !has_component {
+        return Err(BackendError::Realize(format!(
+            "symlink `{}` has an empty target",
+            link_location.display()
+        )));
     }
     Ok(())
 }
@@ -462,11 +532,16 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::Path;
 
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use tempfile::TempDir;
+
     use super::{
-        ChecksumAlgo, ensure_https_url, is_valid_hex_digest, parse_checksum_file, safe_join,
-        validate_symlink_target,
+        ChecksumAlgo, ensure_https_url, extract_tar_gz, is_valid_hex_digest, parse_checksum_file,
+        safe_join, validate_symlink_target,
     };
 
     #[test]
@@ -515,12 +590,16 @@ mod tests {
         assert!(safe_join(root, Path::new("bin/rg")).is_ok());
 
         assert!(
+            validate_symlink_target(root, Path::new("/tmp/extract/bin/rg"), Path::new("lib/a"))
+                .is_ok()
+        );
+        assert!(
             validate_symlink_target(
                 root,
                 Path::new("/tmp/extract/bin/rg"),
                 Path::new("../lib/a")
             )
-            .is_ok()
+            .is_err()
         );
         assert!(
             validate_symlink_target(
@@ -530,5 +609,48 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rejects_tar_symlink_chain_traversal() {
+        let tmp = TempDir::new().unwrap();
+        let archive = tmp.path().join("chain.tar.gz");
+        let dest = tmp.path().join("dest");
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+
+        let mut link_header = tar::Header::new_gnu();
+        link_header.set_entry_type(tar::EntryType::Symlink);
+        link_header.set_size(0);
+        link_header.set_mode(0o777);
+        builder.append_link(&mut link_header, "link", ".").unwrap();
+
+        let mut file_header = tar::Header::new_gnu();
+        file_header.set_size(4);
+        file_header.set_mode(0o644);
+        builder
+            .append_data(&mut file_header, "link/escape", &b"evil"[..])
+            .unwrap();
+        let finished = builder.into_inner().unwrap();
+        fs::write(&archive, finished.finish().unwrap()).unwrap();
+
+        let err = extract_tar_gz(&archive, &dest).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!dest.join("escape").exists());
+
+        let escape_archive = tmp.path().join("escape.tar.gz");
+        let escape_encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut escape_builder = tar::Builder::new(escape_encoder);
+        let mut escape_header = tar::Header::new_gnu();
+        escape_header.set_entry_type(tar::EntryType::Symlink);
+        escape_header.set_size(0);
+        escape_header.set_mode(0o777);
+        escape_builder
+            .append_link(&mut escape_header, "escape", "../outside")
+            .unwrap();
+        let escape_finished = escape_builder.into_inner().unwrap();
+        fs::write(&escape_archive, escape_finished.finish().unwrap()).unwrap();
+        let dest2 = tmp.path().join("dest2");
+        assert!(extract_tar_gz(&escape_archive, &dest2).is_err());
     }
 }
