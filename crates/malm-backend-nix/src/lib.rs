@@ -21,8 +21,8 @@ use malm_core::version::VersionReq;
 use tracing::{debug, warn};
 
 use crate::nix_expr::{
-    NixLockedRef, extract_dev_env_patch, generate_mk_shell_expr, generate_symlink_join_expr,
-    validate_store_path,
+    NixLockedRef, NixPlatformRef, extract_dev_env_patch, generate_mk_shell_expr,
+    generate_symlink_join_expr, validate_store_path,
 };
 use crate::nixhub::{NixhubClient, OutputRecord, PlatformRecord, VersionIndex};
 
@@ -42,11 +42,16 @@ impl fmt::Debug for NixBackend {
 
 impl NixBackend {
     /// Creates a [`NixBackend`] using the current host Nix system tuple and Nixhub client.
-    pub fn with_nixhub(cache_dir: &Path) -> Self {
-        Self {
-            system: detect_nix_system().to_owned(),
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Realize`] if the current host arch/OS is not supported by Nix.
+    pub fn with_nixhub(cache_dir: &Path) -> Result<Self, BackendError> {
+        let system = detect_nix_system()?.to_owned();
+        Ok(Self {
+            system,
             index: Box::new(NixhubClient::new(cache_dir)),
-        }
+        })
     }
 
     /// Creates a [`NixBackend`] with a custom system tuple and [`VersionIndex`] (for testing).
@@ -61,12 +66,19 @@ impl NixBackend {
 }
 
 /// Detects the current Nix system tuple (e.g. `x86_64-linux`, `aarch64-darwin`).
-pub fn detect_nix_system() -> &'static str {
+///
+/// # Errors
+///
+/// Returns [`BackendError::Realize`] for unsupported arch/OS combinations.
+pub fn detect_nix_system() -> Result<&'static str, BackendError> {
     match (env::consts::ARCH, env::consts::OS) {
-        ("aarch64", "linux") => "aarch64-linux",
-        ("x86_64", "macos") => "x86_64-darwin",
-        ("aarch64", "macos") => "aarch64-darwin",
-        _ => "x86_64-linux",
+        ("x86_64", "linux") => Ok("x86_64-linux"),
+        ("aarch64", "linux") => Ok("aarch64-linux"),
+        ("x86_64", "macos") => Ok("x86_64-darwin"),
+        ("aarch64", "macos") => Ok("aarch64-darwin"),
+        (arch, os) => Err(BackendError::Realize(format!(
+            "unsupported host platform `{arch}-{os}` for Nix backend"
+        ))),
     }
 }
 
@@ -126,20 +138,20 @@ impl Backend for NixBackend {
             });
         };
 
-        let matching_releases: Vec<_> = host_releases
+        let matching_host_releases: Vec<_> = host_releases
             .into_iter()
             .filter(|r| r.version == chosen_version)
             .collect();
 
         // Prefer a release whose commit is already pinned in `malm.lock`.
-        let chosen_release = matching_releases
+        let chosen_release = matching_host_releases
             .iter()
             .find(|rel| {
                 rel.platforms
                     .iter()
                     .any(|p| p.system == self.system && existing_commits.contains(&p.commit_hash))
             })
-            .or_else(|| matching_releases.first())
+            .or_else(|| matching_host_releases.first())
             .copied()
             .ok_or_else(|| BackendError::UnsupportedPlatform {
                 name: name.to_owned(),
@@ -157,20 +169,20 @@ impl Backend for NixBackend {
                 system: self.system.clone(),
             })?;
 
-        let mut store_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for plat in &chosen_release.platforms {
-            let paths = select_output_paths(plat, kind);
-            if !paths.is_empty() {
-                store_paths.insert(plat.system.clone(), paths);
-            }
-        }
+        let platforms = collect_platform_refs(
+            &record.releases,
+            chosen_version,
+            chosen_release,
+            &self.system,
+            kind,
+        );
 
         let locked_ref = NixLockedRef {
             name: name.to_owned(),
             kind,
             commit: host_platform.commit_hash.clone(),
             attr: host_platform.attribute_path.clone(),
-            store_paths,
+            platforms,
         };
 
         Ok(LockedPackage {
@@ -208,33 +220,41 @@ impl Backend for NixBackend {
             .map(NixLockedRef::from_locked)
             .collect::<Result<Vec<_>, _>>()?;
 
-        let has_libraries = refs.iter().any(|r| r.kind == PackageKind::Library);
         let gcroot_dir = req.cache_dir.join("gcroots").join(req.env_key);
         fs::create_dir_all(&gcroot_dir)?;
 
-        if !has_libraries {
-            // Fast path: realize precomputed `/nix/store/...` paths directly from binary cache.
-            let direct_paths: Option<Vec<String>> = refs
-                .iter()
-                .map(|r| r.store_paths.get(&self.system).cloned())
-                .collect::<Option<Vec<_>>>()
-                .map(|nested| nested.into_iter().flatten().collect());
+        // Fast path for BOTH tools and libraries when precomputed store paths are available:
+        // single batched `nix-store --realise --add-root` call, zero nixpkgs eval, zero stdenvNoCC PATH pollution.
+        let all_direct: Option<Vec<(PackageKind, String)>> = refs
+            .iter()
+            .map(|r| {
+                r.store_paths_for(&self.system).map(|paths| {
+                    paths
+                        .iter()
+                        .map(|p| (r.kind, p.clone()))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|nested| nested.into_iter().flatten().collect());
 
-            if let Some(paths) = direct_paths
-                && !paths.is_empty()
-            {
-                match realize_store_paths(&paths, &gcroot_dir) {
-                    Ok(realized) => return Ok(realized),
-                    Err(err) => {
-                        warn!(
-                            error = %err,
-                            "direct store-path realization failed, falling back to nix build"
-                        );
-                    }
+        if let Some(items) = all_direct
+            && !items.is_empty()
+        {
+            match realize_store_paths(&items, &gcroot_dir, &self.system) {
+                Ok(realized) => return Ok(realized),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "direct store-path realization failed, falling back to nix build"
+                    );
                 }
             }
+        }
 
-            // Fallback: evaluate symlinkJoin via `nix build`.
+        let has_libraries = refs.iter().any(|r| r.kind == PackageKind::Library);
+
+        if !has_libraries {
             let expr = generate_symlink_join_expr(&self.system, &refs)?;
             let out_link = gcroot_dir.join("profile");
             run_nix_build_expr(&expr, &out_link)?;
@@ -251,8 +271,7 @@ impl Backend for NixBackend {
             });
         }
 
-        // Library-aware path: capture `mkShellNoCC` env diff via `nix print-dev-env --json`
-        // while pinning the full dev-env closure (including `.dev`/`.lib` outputs) via `--profile`.
+        // Fallback library path when store paths aren't cached: evaluate `mkShellNoCC`.
         let shell_expr = generate_mk_shell_expr(&self.system, &refs)?;
         let profile_link = gcroot_dir.join("dev-profile");
         let dev_env_json = run_nix_print_dev_env(&shell_expr, &profile_link)?;
@@ -295,16 +314,39 @@ fn is_useful_default(out: &OutputRecord) -> bool {
     out.default && out.name != "man" && out.name != "doc"
 }
 
-fn realize_store_paths(paths: &[String], gcroot_dir: &Path) -> Result<RealizedEnv, BackendError> {
-    for path in paths {
+fn realize_store_paths(
+    items: &[(PackageKind, String)],
+    gcroot_dir: &Path,
+    system: &str,
+) -> Result<RealizedEnv, BackendError> {
+    let mut unique_paths: Vec<(&str, PackageKind)> = Vec::new();
+    for (kind, path) in items {
         validate_store_path(path)?;
+        if let Some(existing) = unique_paths.iter_mut().find(|(p, _)| *p == path.as_str()) {
+            // If requested as both Tool and Library, keep Library so lib/header dirs are also exposed.
+            if *kind == PackageKind::Library {
+                existing.1 = PackageKind::Library;
+            }
+        } else {
+            unique_paths.push((path.as_str(), *kind));
+        }
     }
-    debug!(count = paths.len(), "realizing nix store paths directly");
 
-    // Batched realization of all paths in a single nix-store call.
-    let output = Command::new("nix-store")
+    debug!(
+        count = unique_paths.len(),
+        "realizing nix store paths directly"
+    );
+
+    // Single batched `nix-store --realise --add-root` call (no N+1 spawns, no GC TOCTOU).
+    let root_prefix = gcroot_dir.join("item");
+    let nix_store_bin = resolve_executable("nix-store");
+    let path_args: Vec<&str> = unique_paths.iter().map(|(p, _)| *p).collect();
+
+    let output = Command::new(&nix_store_bin)
         .arg("--realise")
-        .args(paths)
+        .arg("--add-root")
+        .arg(&root_prefix)
+        .args(&path_args)
         .output()
         .map_err(|e| BackendError::Realize(format!("failed to spawn nix-store: {e}")))?;
 
@@ -317,44 +359,111 @@ fn realize_store_paths(paths: &[String], gcroot_dir: &Path) -> Result<RealizedEn
     }
 
     let mut patch = EnvPatch::default();
-    let mut gc_roots = Vec::new();
+    let mut gc_roots = Vec::with_capacity(unique_paths.len());
+    let dyn_lib_var = if system.ends_with("-darwin") {
+        "DYLD_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    };
 
-    for (idx, store_path) in paths.iter().enumerate() {
-        let root_link = gcroot_dir.join(format!("item-{idx}"));
-        let root_out = Command::new("nix-store")
-            .args(["--realise", store_path, "--add-root"])
-            .arg(&root_link)
-            .output()
-            .map_err(|e| BackendError::Realize(format!("failed creating GC root: {e}")))?;
-
-        if !root_out.status.success() {
-            for created in &gc_roots {
-                drop(fs::remove_file(created));
-            }
-            let stderr = String::from_utf8_lossy(&root_out.stderr);
-            return Err(BackendError::Realize(format!(
-                "failed adding GC root for `{store_path}`: {}",
-                stderr.trim()
-            )));
+    for (idx, (store_path, kind)) in unique_paths.iter().enumerate() {
+        let root_link = if idx == 0 {
+            root_prefix.clone()
+        } else {
+            gcroot_dir.join(format!("item-{idx}"))
+        };
+        if fs::symlink_metadata(&root_link).is_ok() {
+            gc_roots.push(root_link);
         }
 
-        let bin_dir = PathBuf::from(store_path).join("bin");
+        let base = Path::new(store_path);
+        let bin_dir = base.join("bin");
         if bin_dir.is_dir() {
-            let bin_str = bin_dir.display().to_string();
-            if !patch.path_prepend.contains(&bin_str) {
-                patch.path_prepend.push(bin_str);
-            }
+            push_unique(&mut patch.path_prepend, bin_dir.display().to_string());
         }
 
-        gc_roots.push(root_link);
+        if *kind == PackageKind::Library {
+            for sub in ["lib/pkgconfig", "share/pkgconfig"] {
+                let dir = base.join(sub);
+                if dir.is_dir() {
+                    push_prepend(&mut patch, "PKG_CONFIG_PATH", &dir);
+                }
+            }
+            let inc = base.join("include");
+            if inc.is_dir() {
+                push_prepend(&mut patch, "CPATH", &inc);
+            }
+            let lib_dir = base.join("lib");
+            if lib_dir.is_dir() {
+                push_prepend(&mut patch, "LIBRARY_PATH", &lib_dir);
+                push_prepend(&mut patch, dyn_lib_var, &lib_dir);
+                if lib_dir.join("cmake").is_dir() {
+                    push_prepend(&mut patch, "CMAKE_PREFIX_PATH", base);
+                }
+            }
+            let aclocal = base.join("share/aclocal");
+            if aclocal.is_dir() {
+                push_prepend(&mut patch, "ACLOCAL_PATH", &aclocal);
+            }
+        }
     }
 
     Ok(RealizedEnv { patch, gc_roots })
 }
 
+fn collect_platform_refs(
+    releases: &[nixhub::ReleaseRecord],
+    chosen_version: &str,
+    chosen_release: &nixhub::ReleaseRecord,
+    host_system: &str,
+    kind: PackageKind,
+) -> BTreeMap<String, NixPlatformRef> {
+    let mut platforms = BTreeMap::new();
+    for rel in releases.iter().filter(|r| r.version == chosen_version) {
+        for plat in &rel.platforms {
+            let is_host_chosen = std::ptr::eq(rel, chosen_release) && plat.system == host_system;
+            if is_host_chosen || !platforms.contains_key(&plat.system) {
+                platforms.insert(
+                    plat.system.clone(),
+                    NixPlatformRef {
+                        commit: plat.commit_hash.clone(),
+                        attr: plat.attribute_path.clone(),
+                        store_paths: select_output_paths(plat, kind),
+                    },
+                );
+            }
+        }
+    }
+    platforms
+}
+
+fn push_unique(list: &mut Vec<String>, val: String) {
+    if !list.contains(&val) {
+        list.push(val);
+    }
+}
+
+fn push_prepend(patch: &mut EnvPatch, var: &str, dir: &Path) {
+    let slot = patch.env_prepend.entry(var.to_owned()).or_default();
+    push_unique(slot, dir.display().to_string());
+}
+
+fn resolve_executable(name: &str) -> PathBuf {
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
 fn run_nix_build_expr(expr: &str, out_link: &Path) -> Result<(), BackendError> {
     debug!(out_link = %out_link.display(), "running nix build");
-    let output = Command::new("nix")
+    let nix_bin = resolve_executable("nix");
+    let output = Command::new(&nix_bin)
         .args([
             "build",
             "--extra-experimental-features",
@@ -379,19 +488,25 @@ fn run_nix_build_expr(expr: &str, out_link: &Path) -> Result<(), BackendError> {
 
 fn run_nix_print_dev_env(expr: &str, profile_link: &Path) -> Result<Vec<u8>, BackendError> {
     debug!(profile = %profile_link.display(), "running nix print-dev-env --json");
-    let mut cmd = Command::new("nix");
-    // Run with a sanitized minimal env so host `PATH`/`PKG_CONFIG_PATH`/`XDG_DATA_DIRS`/`CC`
-    // do not leak into the cached environment patch.
+    // Resolve `nix` from parent PATH before `env_clear()` so NixOS, macOS, and standard Nix installs work.
+    let nix_bin = resolve_executable("nix");
+    let mut cmd = Command::new(&nix_bin);
     cmd.env_clear();
     for key in [
         "HOME",
         "USER",
         "XDG_CACHE_HOME",
         "XDG_CONFIG_HOME",
-        "NIX_CONF_DIR",
         "NIX_SSL_CERT_FILE",
         "SSL_CERT_FILE",
+        "CURL_CA_BUNDLE",
         "NIX_REMOTE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
         "TMPDIR",
     ] {
         if let Some(val) = env::var_os(key) {
@@ -433,6 +548,10 @@ mod tests {
     use super::NixBackend;
     use crate::nixhub::{OutputRecord, PackageRecord, PlatformRecord, ReleaseRecord, VersionIndex};
 
+    const COMMIT_1: &str = "1111111111111111111111111111111111111111";
+    const COMMIT_2: &str = "2222222222222222222222222222222222222222";
+    const COMMIT_DARWIN: &str = "3333333333333333333333333333333333333333";
+
     struct FakeIndex {
         record: PackageRecord,
     }
@@ -458,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_minor_prefix_to_latest_patch_and_stores_paths() {
+    fn resolves_minor_prefix_and_merges_cross_platform_siblings() {
         let index = FakeIndex {
             record: PackageRecord {
                 name: "ripgrep".to_owned(),
@@ -469,8 +588,13 @@ mod tests {
                         platforms: vec![PlatformRecord {
                             system: "aarch64-darwin".to_owned(),
                             attribute_path: "ripgrep".to_owned(),
-                            commit_hash: "darwin_only".to_owned(),
-                            outputs: vec![],
+                            commit_hash: COMMIT_DARWIN.to_owned(),
+                            outputs: vec![OutputRecord {
+                                name: "out".to_owned(),
+                                path: "/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-rg-darwin"
+                                    .to_owned(),
+                                default: true,
+                            }],
                         }],
                     },
                     ReleaseRecord {
@@ -478,10 +602,11 @@ mod tests {
                         platforms: vec![PlatformRecord {
                             system: "x86_64-linux".to_owned(),
                             attribute_path: "ripgrep".to_owned(),
-                            commit_hash: "aaaaaaa".to_owned(),
+                            commit_hash: COMMIT_1.to_owned(),
                             outputs: vec![OutputRecord {
                                 name: "out".to_owned(),
-                                path: "/nix/store/111-rg-15.1.0".to_owned(),
+                                path: "/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-rg-15.1.0"
+                                    .to_owned(),
                                 default: true,
                             }],
                         }],
@@ -491,10 +616,11 @@ mod tests {
                         platforms: vec![PlatformRecord {
                             system: "x86_64-linux".to_owned(),
                             attribute_path: "ripgrep".to_owned(),
-                            commit_hash: "bbbbbbb".to_owned(),
+                            commit_hash: COMMIT_2.to_owned(),
                             outputs: vec![OutputRecord {
                                 name: "out".to_owned(),
-                                path: "/nix/store/222-rg-15.1.4".to_owned(),
+                                path: "/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-rg-15.1.4"
+                                    .to_owned(),
                                 default: true,
                             }],
                         }],
@@ -516,6 +642,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(locked.resolved_version, "15.1.4");
-        assert_eq!(locked.backend_data["commit"].as_str(), Some("bbbbbbb"));
+        assert_eq!(locked.backend_data["commit"].as_str(), Some(COMMIT_2));
+        let plats = locked.backend_data["platforms"].as_table().unwrap();
+        assert!(plats.contains_key("x86_64-linux"));
+        assert!(plats.contains_key("aarch64-darwin"));
+        assert_eq!(
+            plats["aarch64-darwin"]["commit"].as_str(),
+            Some(COMMIT_DARWIN)
+        );
     }
 }

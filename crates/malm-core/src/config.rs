@@ -38,6 +38,40 @@ pub enum ConfigError {
     /// Invalid shell variable name inside `[env]`.
     #[error("invalid environment variable name `{0}` in [env]")]
     InvalidEnvKey(String),
+    /// Disallowed high-risk environment variable inside `[env]`.
+    #[error("environment variable `{0}` is blocked in [env] for security")]
+    BlockedEnvKey(String),
+}
+
+/// Environment variables that cannot be set via `[env]` in `malm.toml` to prevent
+/// loader/shell/Nix hijacking on `cd`.
+const BLOCKED_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "PROMPT_COMMAND",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "FPATH",
+    "IFS",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "NIX_CONFIG",
+    "NIX_CONF_DIR",
+    "NIX_USER_CONF_FILES",
+    "__MALM_HASH",
+    "__MALM_DIFF",
+];
+
+/// Returns `true` if `key` is blocked from being set in `[env]`.
+pub fn is_blocked_env_key(key: &str) -> bool {
+    BLOCKED_ENV_KEYS.contains(&key)
 }
 
 /// Optional settings block in `malm.toml` or `~/.config/malm/config.toml`.
@@ -166,27 +200,28 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
-    /// Merges config layers in order from lowest precedence (global) to highest (closest project).
+    /// Merges an optional global config and project layers (lowest to highest precedence).
     ///
-    /// Each layer's shorthand specs bind to that layer's active `default_backend` so a child
-    /// `default_backend` never retroactively rebinds inherited parent/global tools.
+    /// Security: `auto_build` is honored ONLY from `global` so an untrusted project `malm.toml`
+    /// cannot force automatic builds or code execution on `cd`.
+    /// Each layer's shorthand specs bind to that layer's active `default_backend`.
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError`] if any version string or env variable name is invalid.
-    pub fn merge(layers: &[ConfigFile]) -> Result<Self, ConfigError> {
+    /// Returns [`ConfigError`] if any version string or env variable name is invalid or blocked.
+    pub fn merge(
+        global: Option<&ConfigFile>,
+        project_layers: &[ConfigFile],
+    ) -> Result<Self, ConfigError> {
         let mut default_backend = DEFAULT_BACKEND.to_owned();
-        let mut auto_build = false;
+        let auto_build = global.and_then(|g| g.settings.auto_build).unwrap_or(false);
         let mut tools: BTreeMap<String, ResolvedToolSpec> = BTreeMap::new();
         let mut libraries: BTreeMap<String, ResolvedToolSpec> = BTreeMap::new();
         let mut env: BTreeMap<String, String> = BTreeMap::new();
 
-        for layer in layers {
+        for layer in global.into_iter().chain(project_layers.iter()) {
             if let Some(ref backend) = layer.settings.default_backend {
                 default_backend.clone_from(backend);
-            }
-            if let Some(ab) = layer.settings.auto_build {
-                auto_build = ab;
             }
             for (name, spec) in &layer.tools {
                 tools.insert(name.clone(), resolve_one(name, spec, &default_backend)?);
@@ -197,6 +232,9 @@ impl ResolvedConfig {
             for (k, v) in &layer.env {
                 if !is_valid_shell_ident(k) {
                     return Err(ConfigError::InvalidEnvKey(k.clone()));
+                }
+                if is_blocked_env_key(k) {
+                    return Err(ConfigError::BlockedEnvKey(k.clone()));
                 }
                 env.insert(k.clone(), v.clone());
             }
@@ -273,8 +311,9 @@ FOO = "project"
         )
         .unwrap();
 
-        let merged = ResolvedConfig::merge(&[global, project]).unwrap();
-        assert!(merged.auto_build);
+        let merged = ResolvedConfig::merge(Some(&global), &[project]).unwrap();
+        // Project `auto_build = true` cannot override global `auto_build = false`.
+        assert!(!merged.auto_build);
         assert_eq!(merged.default_backend, "custom");
         assert_eq!(merged.tools["ripgrep"].backend, "custom");
         assert_eq!(
@@ -291,9 +330,11 @@ FOO = "project"
     }
 
     #[test]
-    fn rejects_unknown_fields_and_invalid_env_keys() {
+    fn rejects_unknown_fields_and_invalid_or_blocked_env_keys() {
         assert!(ConfigFile::from_toml_str("[settings]\nautobuild = true\n").is_err());
         let bad_env = ConfigFile::from_toml_str("[env]\n\"FOO;id\" = \"x\"\n").unwrap();
-        assert!(ResolvedConfig::merge(&[bad_env]).is_err());
+        assert!(ResolvedConfig::merge(None, &[bad_env]).is_err());
+        let blocked = ConfigFile::from_toml_str("[env]\nLD_PRELOAD = \"/tmp/evil.so\"\n").unwrap();
+        assert!(ResolvedConfig::merge(None, &[blocked]).is_err());
     }
 }

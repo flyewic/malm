@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use malm_core::config::{CONFIG_FILENAME, ConfigFile, LOCKFILE_FILENAME, ResolvedConfig};
 use malm_core::lockfile::Lockfile;
+use tracing::warn;
 
 use crate::EngineError;
 use crate::paths::MalmPaths;
@@ -13,6 +14,8 @@ use crate::paths::MalmPaths;
 /// Raw unparsed config + lockfile bytes collected during fast-path discovery.
 #[derive(Debug, Clone)]
 pub struct RawLayer {
+    /// Whether this layer is the user's global `~/.config/malm/config.toml`.
+    pub is_global: bool,
     /// Path to `malm.toml` (or global `config.toml`).
     pub config_path: PathBuf,
     /// Raw bytes of the config file.
@@ -62,6 +65,7 @@ impl RawDiscovered {
             };
 
             parsed_layers.push(DiscoveredLayer {
+                is_global: raw.is_global,
                 config_path: raw.config_path,
                 config_bytes: raw.config_bytes,
                 config,
@@ -71,8 +75,16 @@ impl RawDiscovered {
             });
         }
 
-        let configs: Vec<ConfigFile> = parsed_layers.iter().map(|l| l.config.clone()).collect();
-        let resolved = ResolvedConfig::merge(&configs)?;
+        let global_cfg = parsed_layers
+            .iter()
+            .find(|l| l.is_global)
+            .map(|l| &l.config);
+        let project_cfgs: Vec<ConfigFile> = parsed_layers
+            .iter()
+            .filter(|l| !l.is_global)
+            .map(|l| l.config.clone())
+            .collect();
+        let resolved = ResolvedConfig::merge(global_cfg, &project_cfgs)?;
 
         Ok(DiscoveredEnv {
             layers: parsed_layers,
@@ -85,6 +97,8 @@ impl RawDiscovered {
 /// A single discovered config file layer and its optional paired lockfile.
 #[derive(Debug, Clone)]
 pub struct DiscoveredLayer {
+    /// Whether this layer is the user's global `~/.config/malm/config.toml`.
+    pub is_global: bool,
     /// Path to `malm.toml` (or global `config.toml`).
     pub config_path: PathBuf,
     /// Raw bytes of the config file (used for fast `blake3` hashing).
@@ -122,13 +136,15 @@ impl DiscoveredEnv {
     }
 }
 
-/// Finds the nearest `malm.toml` in `cwd` or any ancestor directory.
+/// Finds the nearest trusted `malm.toml` in `cwd` or any ancestor directory.
 pub fn find_nearest_config(cwd: &Path) -> Option<PathBuf> {
     let mut cursor = Some(cwd);
     while let Some(dir) = cursor {
-        let candidate = dir.join(CONFIG_FILENAME);
-        if candidate.is_file() {
-            return Some(candidate);
+        if is_trusted_dir(dir) {
+            let candidate = dir.join(CONFIG_FILENAME);
+            if candidate.is_file() && is_trusted_file(&candidate) {
+                return Some(candidate);
+            }
         }
         cursor = dir.parent();
     }
@@ -137,9 +153,11 @@ pub fn find_nearest_config(cwd: &Path) -> Option<PathBuf> {
 
 /// Discovers global and ancestor `malm.toml` files without parsing TOML (for the `hook-env` fast path).
 ///
+/// Skips configs in world-writable directories (such as `/tmp/malm.toml`) or owned by another user.
+///
 /// # Errors
 ///
-/// Returns [`EngineError`] if an existing file cannot be read.
+/// Returns [`EngineError`] if an existing trusted file cannot be read.
 pub fn discover_raw(paths: &MalmPaths, cwd: &Path) -> Result<RawDiscovered, EngineError> {
     let mut raw_layers = Vec::new();
 
@@ -149,6 +167,7 @@ pub fn discover_raw(paths: &MalmPaths, cwd: &Path) -> Result<RawDiscovered, Engi
         let lock_path = paths.global_lock_file();
         let lock_bytes = read_if_exists(&lock_path)?;
         raw_layers.push(RawLayer {
+            is_global: true,
             config_path: global_cfg,
             config_bytes,
             lock_path,
@@ -160,11 +179,18 @@ pub fn discover_raw(paths: &MalmPaths, cwd: &Path) -> Result<RawDiscovered, Engi
     let mut ancestors = Vec::new();
     let mut cursor = Some(cwd);
     while let Some(dir) = cursor {
+        if !is_trusted_dir(dir) {
+            cursor = dir.parent();
+            continue;
+        }
         let candidate = dir.join(CONFIG_FILENAME);
-        if let Some(config_bytes) = read_if_exists(&candidate)? {
+        if is_trusted_file(&candidate)
+            && let Some(config_bytes) = read_if_exists(&candidate)?
+        {
             let lock_path = dir.join(LOCKFILE_FILENAME);
             let lock_bytes = read_if_exists(&lock_path)?;
             ancestors.push(RawLayer {
+                is_global: false,
                 config_path: candidate,
                 config_bytes,
                 lock_path,
@@ -195,6 +221,7 @@ pub fn discover_global(paths: &MalmPaths) -> Result<DiscoveredEnv, EngineError> 
         let lock_path = paths.global_lock_file();
         let lock_bytes = read_if_exists(&lock_path)?;
         raw_layers.push(RawLayer {
+            is_global: true,
             config_path: global_cfg,
             config_bytes,
             lock_path,
@@ -216,6 +243,53 @@ pub fn discover_global(paths: &MalmPaths) -> Result<DiscoveredEnv, EngineError> 
 /// Returns [`EngineError`] if a discovered config or lockfile cannot be read or parsed.
 pub fn discover(paths: &MalmPaths, cwd: &Path) -> Result<DiscoveredEnv, EngineError> {
     discover_raw(paths, cwd)?.parse()
+}
+
+#[cfg(unix)]
+fn is_trusted_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(meta) = fs::metadata(dir) else {
+        return false;
+    };
+    // Reject world-writable directories (e.g. `/tmp` itself) so another local user cannot plant
+    // `/tmp/malm.toml` for everyone. User-owned subdirectories inside `/tmp` (mode 0755/0700) pass.
+    (meta.mode() & 0o002) == 0
+}
+
+#[cfg(not(unix))]
+fn is_trusted_dir(_dir: &Path) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn is_trusted_file(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(meta) = fs::metadata(path) else {
+        return true;
+    };
+    if let Some(my_uid) = current_uid()
+        && meta.uid() != my_uid
+    {
+        warn!(path = %path.display(), "ignoring malm.toml owned by another user");
+        return false;
+    }
+    true
+}
+
+#[cfg(not(unix))]
+fn is_trusted_file(_path: &Path) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    if let Ok(meta) = fs::metadata("/proc/self") {
+        return Some(meta.uid());
+    }
+    dirs::home_dir()
+        .and_then(|h| fs::metadata(h).ok())
+        .map(|m| m.uid())
 }
 
 fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {

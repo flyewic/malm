@@ -21,13 +21,23 @@ build:
     cargo build --release -p malm
 
 install: build
-    install -d "{{ bindir }}"
-    install -m 755 target/release/malm "{{ bindir }}/malm"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bindir="${BINDIR:-${PREFIX:-${HOME}/.local}/bin}"
+    install -d "$bindir"
+    install -m 755 target/release/malm "$bindir/malm"
 
 install-shell $shell="":
     #!/usr/bin/env bash
     set -euo pipefail
-    malm_bin="{{ bindir }}/malm"
+    bindir="${BINDIR:-${PREFIX:-${HOME}/.local}/bin}"
+    malm_bin="$bindir/malm"
+    # Single-quote the binary path safely for POSIX/fish rc snippets.
+    posix_bin="'${malm_bin//\'/\'\\\'\'}'"
+    fish_escaped="${malm_bin//\\/\\\\}"
+    fish_escaped="${fish_escaped//\'/\\\'}"
+    fish_bin="'${fish_escaped}'"
+
     target_shell="${shell:-}"
     if [[ -z "$target_shell" ]]; then
       target_shell="$(basename "${SHELL:-}")"
@@ -36,7 +46,7 @@ install-shell $shell="":
       zsh)
         rc_dir="${ZDOTDIR:-$HOME}"
         rc="$rc_dir/.zshrc"
-        line="[[ -x \"$malm_bin\" ]] && eval \"\$(\"$malm_bin\" activate zsh)\""
+        line="if [[ -x $posix_bin ]]; then eval \"\$($posix_bin activate zsh)\"; fi"
         mkdir -p "$rc_dir"
         touch "$rc"
         if grep -Eq '^[[:space:]]*[^#]*malm["'\'']?[[:space:]]+activate[[:space:]]+zsh' "$rc"; then
@@ -48,7 +58,7 @@ install-shell $shell="":
         ;;
       bash)
         rc="$HOME/.bashrc"
-        line="[[ -x \"$malm_bin\" ]] && eval \"\$(\"$malm_bin\" activate bash)\""
+        line="if [[ -x $posix_bin ]]; then eval \"\$($posix_bin activate bash)\"; fi"
         touch "$rc"
         if grep -Eq '^[[:space:]]*[^#]*malm["'\'']?[[:space:]]+activate[[:space:]]+bash' "$rc"; then
           echo "malm bash hook already present in $rc"
@@ -61,7 +71,7 @@ install-shell $shell="":
         conf_dir="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d"
         conf="$conf_dir/malm.fish"
         mkdir -p "$conf_dir"
-        printf 'if test -x "%s"\n  "%s" activate fish | source\nend\n' "$malm_bin" "$malm_bin" > "$conf"
+        printf 'if test -x %s\n  %s activate fish | source\nend\n' "$fish_bin" "$fish_bin" > "$conf"
         echo "wrote malm fish hook to $conf (restart your shell or run: source $conf)"
         ;;
       *)
@@ -71,4 +81,7 @@ install-shell $shell="":
     esac
 
 uninstall:
-    rm -f "{{ bindir }}/malm"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bindir="${BINDIR:-${PREFIX:-${HOME}/.local}/bin}"
+    rm -f "$bindir/malm"

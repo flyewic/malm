@@ -1,18 +1,17 @@
 //! Nixhub v2 version index client with local atomic disk caching.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use malm_backend::{BackendError, SearchResult};
 use serde::{Deserialize, Deserializer, Serialize};
+use tempfile::NamedTempFile;
 use tracing::debug;
 
 const DEFAULT_BASE_URL: &str = "https://search.devbox.sh/v2";
 const CACHE_TTL: Duration = Duration::from_hours(6);
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -153,15 +152,16 @@ impl NixhubClient {
             debug!(error = %err, "failed creating nixhub cache dir");
             return;
         }
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".nixhub-{}-{seq}.tmp", process::id()));
-        if let Err(err) = fs::write(&tmp, body) {
+        let Ok(mut tmp) = NamedTempFile::new_in(parent) else {
+            debug!("failed creating nixhub cache temp file");
+            return;
+        };
+        if let Err(err) = tmp.write_all(body) {
             debug!(error = %err, "failed writing nixhub cache temp file");
             return;
         }
-        if let Err(err) = fs::rename(&tmp, path) {
-            debug!(error = %err, "failed renaming nixhub cache file");
-            drop(fs::remove_file(&tmp));
+        if let Err(err) = tmp.persist(path) {
+            debug!(error = %err, "failed persisting nixhub cache file");
         }
     }
 }

@@ -70,9 +70,15 @@ impl EnvPatch {
         }
 
         for (k, entries) in other.env_prepend {
+            let non_empty: Vec<String> = entries.into_iter().filter(|e| !e.is_empty()).collect();
+            if non_empty.is_empty() {
+                continue;
+            }
+            self.env_unset.retain(|u| u != &k);
+            self.env_set.remove(&k);
             let slot = self.env_prepend.entry(k).or_default();
-            let mut merged = Vec::with_capacity(entries.len() + slot.len());
-            for entry in entries.into_iter().chain(slot.drain(..)) {
+            let mut merged = Vec::with_capacity(non_empty.len() + slot.len());
+            for entry in non_empty.into_iter().chain(slot.drain(..)) {
                 if !entry.is_empty() && !merged.contains(&entry) {
                     merged.push(entry);
                 }

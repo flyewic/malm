@@ -1,17 +1,20 @@
 //! Precomputed environment cache and garbage collection.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use malm_core::env::EnvPatch;
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 /// Current on-disk cache schema version.
 pub const CACHE_SCHEMA_VERSION: u32 = 1;
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Minimum age before `gc()` removes unreferenced temp files or GC root directories,
+/// protecting concurrent in-flight builds.
+const GC_GRACE_PERIOD: Duration = Duration::from_secs(60);
 
 /// A cached realized environment stored under `<cache_dir>/envs/<env_key>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,29 +78,23 @@ impl EnvCache {
         Some(cached)
     }
 
-    /// Atomically writes a [`CachedEnv`] to disk using a unique temp file.
+    /// Atomically writes a [`CachedEnv`] to disk using `O_CREAT | O_EXCL` temp files.
     ///
     /// # Errors
     ///
-    /// Returns an [`std::io::Error`] if writing or renaming fails.
+    /// Returns an [`std::io::Error`] if writing or persisting fails.
     pub fn write(&self, cached: &CachedEnv) -> std::io::Result<()> {
         fs::create_dir_all(&self.envs_dir)?;
         let target = self.entry_path(&cached.env_key);
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .envs_dir
-            .join(format!(".{}-{}-{seq}.tmp", cached.env_key, process::id()));
         let bytes = serde_json::to_vec(cached)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(&tmp, bytes)?;
-        if let Err(err) = fs::rename(&tmp, &target) {
-            drop(fs::remove_file(&tmp));
-            return Err(err);
-        }
+        let mut tmp = NamedTempFile::new_in(&self.envs_dir)?;
+        tmp.write_all(&bytes)?;
+        tmp.persist(&target).map_err(|e| e.error)?;
         Ok(())
     }
 
-    /// Removes broken env cache entries, stale `.tmp` files, and orphaned GC root directories.
+    /// Removes broken env cache entries, aged `.tmp` files, and orphaned GC root directories.
     ///
     /// # Errors
     ///
@@ -112,7 +109,7 @@ impl EnvCache {
                 let path = entry.path();
                 let ext = path.extension().and_then(|e| e.to_str());
                 if ext == Some("tmp") {
-                    if fs::remove_file(&path).is_ok() {
+                    if is_older_than(&path, GC_GRACE_PERIOD) && fs::remove_file(&path).is_ok() {
                         report.removed_envs += 1;
                     }
                     continue;
@@ -137,7 +134,7 @@ impl EnvCache {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|name| live_keys.contains(name));
-                if !keep && remove_path(&path).is_ok() {
+                if !keep && is_older_than(&path, GC_GRACE_PERIOD) && remove_path(&path).is_ok() {
                     report.removed_gcroots += 1;
                 }
             }
@@ -145,6 +142,18 @@ impl EnvCache {
 
         Ok(report)
     }
+}
+
+fn is_older_than(path: &Path, grace: Duration) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age >= grace)
 }
 
 fn is_entry_valid(path: &Path, expected_key: &str) -> bool {

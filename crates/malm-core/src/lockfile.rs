@@ -25,6 +25,14 @@ pub enum LockfileError {
         /// Version supported by this binary.
         supported: u32,
     },
+    /// Lockfile map key does not match the entry's `kind` and `name`.
+    #[error("lockfile key `{key}` does not match entry `{expected}`")]
+    KeyMismatch {
+        /// Map key present in `malm.lock`.
+        key: String,
+        /// Canonical key expected from `kind` and `name`.
+        expected: String,
+    },
 }
 
 /// Distinguishes CLI tools from native libraries.
@@ -118,6 +126,15 @@ impl Lockfile {
                 found: lock.version,
                 supported: LOCKFILE_VERSION,
             });
+        }
+        for (key, pkg) in &lock.packages {
+            let expected = Self::key(pkg.kind, &pkg.name);
+            if key != &expected {
+                return Err(LockfileError::KeyMismatch {
+                    key: key.clone(),
+                    expected,
+                });
+            }
         }
         Ok(lock)
     }

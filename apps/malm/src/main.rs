@@ -9,11 +9,12 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 use malm_backend::BackendRegistry;
 use malm_backend_nix::NixBackend;
@@ -26,7 +27,7 @@ use malm_core::shell::{Shell, render_activate};
 use malm_core::version::PackageSpec;
 use malm_engine::discovery::find_nearest_config;
 use malm_engine::paths::MalmPaths;
-use malm_engine::{ConfigTarget, Engine};
+use malm_engine::{ConfigTarget, EMPTY_HASH_PREFIX, Engine, MISS_HASH_PREFIX};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -174,7 +175,10 @@ fn run() -> Result<ExitCode> {
     // Lazily initialize backends so `hook-env` no-ops/cache-hits never construct HTTP/TLS clients.
     let engine = Engine::with_lazy_registry(paths, |cache_dir| {
         let mut registry = BackendRegistry::new();
-        registry.register(Box::new(NixBackend::with_nixhub(cache_dir)));
+        match NixBackend::with_nixhub(cache_dir) {
+            Ok(nix) => registry.register(Box::new(nix)),
+            Err(err) => eprintln!("malm: warning: {err}"),
+        }
         registry
     });
 
@@ -239,15 +243,20 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Activate { shell } => {
-            let exe = env::current_exe()
-                .ok()
-                .and_then(|p| p.into_os_string().into_string().ok())
+            let exe = env::args()
+                .next()
+                .filter(|arg| Path::new(arg).is_absolute())
+                .or_else(|| {
+                    env::current_exe()
+                        .ok()
+                        .and_then(|p| p.into_os_string().into_string().ok())
+                })
                 .unwrap_or_else(|| "malm".to_owned());
             print!("{}", render_activate(shell, &exe));
             Ok(ExitCode::SUCCESS)
         }
         Commands::HookEnv { shell } => cmd_hook_env(&engine, &cwd, shell),
-        Commands::Doctor => cmd_doctor(&engine, &cwd),
+        Commands::Doctor => Ok(cmd_doctor(&engine, &cwd)),
         Commands::Cache {
             action: CacheAction::Gc,
         } => {
@@ -296,9 +305,6 @@ fn resolve_target_config(engine: &Engine, cwd: &Path, cfg_target: ConfigTarget) 
 
 fn cmd_init(cwd: &Path) -> Result<ExitCode> {
     let dest = cwd.join(CONFIG_FILENAME);
-    if dest.exists() {
-        bail!("`{}` already exists", dest.display());
-    }
     let template = "\
 # [settings]
 # default_backend = \"nix\"
@@ -315,7 +321,19 @@ fn cmd_init(cwd: &Path) -> Result<ExitCode> {
 [env]
 # RUST_LOG = \"info\"
 ";
-    fs::write(&dest, template)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow::anyhow!("`{}` already exists", dest.display())
+            } else {
+                anyhow::Error::new(err).context(format!("failed to create `{}`", dest.display()))
+            }
+        })?;
+    file.write_all(template.as_bytes())
+        .with_context(|| format!("failed to write `{}`", dest.display()))?;
     println!("created {}", dest.display());
     Ok(ExitCode::SUCCESS)
 }
@@ -330,7 +348,7 @@ fn cmd_use(
 ) -> Result<ExitCode> {
     let parsed = parse_specs(specs)?;
     let cfg_path = resolve_target_config(engine, cwd, cfg_target);
-    let summary = engine.use_packages(&cfg_path, cfg_target, &parsed, pkg_kind, backend)?;
+    let summary = engine.use_packages(&cfg_path, cwd, cfg_target, &parsed, pkg_kind, backend)?;
     print_summary("ready", &summary);
     Ok(ExitCode::SUCCESS)
 }
@@ -343,13 +361,14 @@ fn cmd_remove(
     cfg_target: ConfigTarget,
 ) -> Result<ExitCode> {
     let cfg_path = resolve_target_config(engine, cwd, cfg_target);
-    let removed = engine.remove_packages(&cfg_path, cfg_target, names, kind_filter)?;
+    let removed = engine.remove_packages(&cfg_path, cwd, cfg_target, names, kind_filter)?;
     if removed.is_empty() {
-        println!("no matching packages found");
+        eprintln!("malm: no matching packages found");
+        Ok(ExitCode::FAILURE)
     } else {
         println!("removed: {}", removed.join(", "));
+        Ok(ExitCode::SUCCESS)
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_ephemeral(
@@ -399,9 +418,9 @@ fn cmd_hook_env(engine: &Engine, cwd: &Path, shell: Shell) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_doctor(engine: &Engine, cwd: &Path) -> Result<ExitCode> {
+fn cmd_doctor(engine: &Engine, cwd: &Path) -> ExitCode {
     let current_env = current_env_map();
-    let report = engine.doctor(cwd, &current_env)?;
+    let report = engine.doctor(cwd, &current_env);
     println!("backends:   {}", report.backends.join(", "));
     println!("auto_build: {}", report.auto_build);
     println!("cached:     {}", report.cached);
@@ -409,10 +428,19 @@ fn cmd_doctor(engine: &Engine, cwd: &Path) -> Result<ExitCode> {
         "env_key:    {}",
         report.env_key.as_deref().unwrap_or("<none>")
     );
-    println!(
-        "active:     {}",
-        report.active_hash.as_deref().unwrap_or("<none>")
-    );
+    match report.active_hash.as_deref() {
+        Some(h) if h.starts_with(MISS_HASH_PREFIX) => {
+            println!(
+                "active:     <unbuilt: {}>",
+                h.trim_start_matches(MISS_HASH_PREFIX)
+            );
+        }
+        Some(h) if h.starts_with(EMPTY_HASH_PREFIX) => {
+            println!("active:     <empty>");
+        }
+        Some(h) => println!("active:     {h}"),
+        None => println!("active:     <none>"),
+    }
     if report.config_files.is_empty() {
         println!("configs:    <none>");
     } else {
@@ -421,7 +449,11 @@ fn cmd_doctor(engine: &Engine, cwd: &Path) -> Result<ExitCode> {
             println!("  - {}", path.display());
         }
     }
-    Ok(ExitCode::SUCCESS)
+    if let Some(ref err) = report.config_error {
+        println!("error:      {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 fn print_summary(verb: &str, summary: &malm_engine::InstallSummary) {
@@ -488,15 +520,27 @@ fn spawn_with_patch(
         command.env_remove(ENV_DIFF_VAR);
     }
 
-    let status = command
-        .status()
-        .with_context(|| format!("failed to spawn `{program}`"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Replace `malm` directly with the target process so Ctrl-C / signals and exit codes
+        // behave identically to running the shell or command directly.
+        let err = command.exec();
+        Err(anyhow::Error::new(err).context(format!("failed to exec `{program}`")))
+    }
 
-    let code = status
-        .code()
-        .and_then(|c| u8::try_from(c).ok())
-        .map_or(ExitCode::FAILURE, ExitCode::from);
-    Ok(code)
+    #[cfg(not(unix))]
+    {
+        let status = command
+            .status()
+            .with_context(|| format!("failed to spawn `{program}`"))?;
+
+        let code = status
+            .code()
+            .and_then(|c| u8::try_from(c).ok())
+            .map_or(ExitCode::FAILURE, ExitCode::from);
+        Ok(code)
+    }
 }
 
 fn resolve_in_path(program: &str, path_var: Option<&str>) -> PathBuf {

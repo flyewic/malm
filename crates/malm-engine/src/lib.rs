@@ -9,10 +9,9 @@ pub mod paths;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use malm_backend::{BackendError, BackendRegistry, RealizeRequest, ResolveContext, SearchResult};
 use malm_core::config::{CONFIG_FILENAME, ConfigError, ConfigFile, ResolvedToolSpec, ToolSpec};
@@ -23,6 +22,7 @@ use malm_core::hash::compute_env_key;
 use malm_core::lockfile::{LockedPackage, Lockfile, LockfileError, PackageKind};
 use malm_core::shell::{Shell, render_mutations};
 use malm_core::version::PackageSpec;
+use tempfile::NamedTempFile;
 use thiserror::Error;
 use tracing::{debug, warn};
 
@@ -30,11 +30,13 @@ use crate::cache::{CACHE_SCHEMA_VERSION, CachedEnv, EnvCache, GcReport};
 use crate::discovery::{DiscoveredEnv, discover, discover_global, discover_raw};
 use crate::paths::MalmPaths;
 
-static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// Prefix stored in `__MALM_HASH` when `auto_build = false` hits an uncached env,
 /// so the `run 'malm install'` notice is emitted once per directory/config change.
-const MISS_HASH_PREFIX: &str = "miss:";
+pub const MISS_HASH_PREFIX: &str = "miss:";
+
+/// Prefix stored in `__MALM_HASH` when a `malm.toml` exists but is empty (e.g. fresh `malm init`),
+/// so `hook-env` stays on the zero-parse fast path.
+pub const EMPTY_HASH_PREFIX: &str = "empty:";
 
 /// Errors returned by [`Engine`] operations.
 #[derive(Debug, Error)]
@@ -54,6 +56,9 @@ pub enum EngineError {
     /// No `malm.toml` found when an explicit project config was required.
     #[error("no `{CONFIG_FILENAME}` found in `{}` or parent directories", .0.display())]
     NoConfigFound(PathBuf),
+    /// Global config file was not found when requested explicitly.
+    #[error("global config `{}` does not exist", .0.display())]
+    GlobalConfigNotFound(PathBuf),
     /// Requested package name in `malm update` is not declared in config.
     #[error("package `{0}` is not declared in `malm.toml`")]
     UnknownPackage(String),
@@ -96,7 +101,7 @@ pub struct InstallSummary {
     pub env_key: String,
     /// Locked packages realized into this environment.
     pub packages: Vec<LockedPackage>,
-    /// Whether `malm.lock` was updated.
+    /// Whether any `malm.lock` was updated.
     pub lockfile_updated: bool,
 }
 
@@ -105,13 +110,15 @@ pub struct InstallSummary {
 pub struct DoctorReport {
     /// Discovered config file paths (in precedence order).
     pub config_files: Vec<PathBuf>,
+    /// Optional config/lockfile parse error if discovery failed.
+    pub config_error: Option<String>,
     /// Current deterministic environment key (if any non-empty config was found).
     pub env_key: Option<String>,
     /// Active hash currently exported in the shell (`__MALM_HASH`).
     pub active_hash: Option<String>,
     /// Whether the current environment is cached and its GC roots are intact.
     pub cached: bool,
-    /// Whether `auto_build` is enabled in the merged config.
+    /// Whether `auto_build` is enabled in the global config.
     pub auto_build: bool,
     /// Registered backend names.
     pub backends: Vec<String>,
@@ -207,11 +214,12 @@ impl Engine {
 
         // No config files in global or ancestor dirs: revert any active malm env.
         if raw.layers.is_empty() {
-            return Ok(revert_to_clean(shell, current_env, active_hash));
+            return Ok(revert_to_clean(shell, current_env, active_hash, None));
         }
 
-        // Ultra-fast no-op: active hash already matches raw config/lock bytes.
-        if active_hash == Some(raw.env_key.as_str()) {
+        // Ultra-fast no-op: active hash already matches raw config/lock bytes (or empty sentinel).
+        let empty_marker = format!("{EMPTY_HASH_PREFIX}{}", raw.env_key);
+        if active_hash == Some(raw.env_key.as_str()) || active_hash == Some(empty_marker.as_str()) {
             return Ok(HookOutput {
                 script: String::new(),
                 notice: None,
@@ -243,7 +251,12 @@ impl Engine {
         // Cache miss: parse config to check emptiness and `auto_build`.
         let discovered = raw.parse()?;
         if discovered.resolved.is_empty() {
-            return Ok(revert_to_clean(shell, current_env, active_hash));
+            return Ok(revert_to_clean(
+                shell,
+                current_env,
+                active_hash,
+                Some(&empty_marker),
+            ));
         }
 
         let prev_state = decode_prev_state(current_env);
@@ -311,6 +324,7 @@ impl Engine {
     pub fn use_packages(
         &self,
         target_config: &Path,
+        cwd: &Path,
         target: ConfigTarget,
         specs: &[PackageSpec],
         kind: PackageKind,
@@ -326,12 +340,19 @@ impl Engine {
             ConfigFile::default()
         };
 
-        // Pre-validate every spec against its backend before mutating `malm.toml`.
-        let effective_default = cfg
-            .settings
-            .default_backend
-            .clone()
-            .unwrap_or_else(|| self.default_backend_name());
+        // Determine effective default backend across parent layers before pre-validating specs.
+        let effective_default = cfg.settings.default_backend.clone().unwrap_or_else(|| {
+            if target == ConfigTarget::Project {
+                let dir = config_parent_dir(target_config, cwd);
+                discover(&self.paths, &dir).map_or_else(
+                    |_| self.default_backend_name(),
+                    |d| d.resolved.default_backend,
+                )
+            } else {
+                self.default_backend_name()
+            }
+        });
+
         let pre_ctx = ResolveContext::default();
         for spec in specs {
             let backend_name = spec
@@ -365,14 +386,25 @@ impl Engine {
 
         write_atomic(target_config, cfg.to_toml_string()?.as_bytes())?;
 
-        let discovered = match target {
-            ConfigTarget::Global => discover_global(&self.paths)?,
+        let summary = match target {
+            ConfigTarget::Global => {
+                let global_env = discover_global(&self.paths)?;
+                let (_, summary) = self.sync_and_realize(global_env, SyncMode::LockMissing, &[])?;
+                // Also refresh the active cwd env cache if we're currently inside a project dir.
+                if let Ok(cwd_env) = discover(&self.paths, cwd)
+                    && cwd_env.layers.iter().any(|l| !l.is_global)
+                {
+                    drop(self.sync_and_realize(cwd_env, SyncMode::LockMissing, &[]));
+                }
+                summary
+            }
             ConfigTarget::Project => {
-                let discover_dir = config_parent_dir(target_config);
-                discover(&self.paths, &discover_dir)?
+                let discover_dir = config_parent_dir(target_config, cwd);
+                let discovered = discover(&self.paths, &discover_dir)?;
+                let (_, summary) = self.sync_and_realize(discovered, SyncMode::LockMissing, &[])?;
+                summary
             }
         };
-        let (_, summary) = self.sync_and_realize(discovered, SyncMode::LockMissing, &[])?;
         Ok(summary)
     }
 
@@ -384,12 +416,18 @@ impl Engine {
     pub fn remove_packages(
         &self,
         target_config: &Path,
+        cwd: &Path,
         target: ConfigTarget,
         names: &[String],
         kind_filter: Option<PackageKind>,
     ) -> Result<Vec<String>, EngineError> {
         if !target_config.is_file() {
-            return Err(EngineError::NoConfigFound(target_config.to_path_buf()));
+            return Err(match target {
+                ConfigTarget::Global => {
+                    EngineError::GlobalConfigNotFound(target_config.to_path_buf())
+                }
+                ConfigTarget::Project => EngineError::NoConfigFound(cwd.to_path_buf()),
+            });
         }
         let raw = fs::read_to_string(target_config).map_err(|source| EngineError::IoPath {
             path: target_config.to_path_buf(),
@@ -418,15 +456,22 @@ impl Engine {
         if !removed.is_empty() {
             write_atomic(target_config, cfg.to_toml_string()?.as_bytes())?;
 
-            let discovered = match target {
-                ConfigTarget::Global => discover_global(&self.paths)?,
-                ConfigTarget::Project => {
-                    let discover_dir = config_parent_dir(target_config);
-                    discover(&self.paths, &discover_dir)?
+            match target {
+                ConfigTarget::Global => {
+                    let global_env = discover_global(&self.paths)?;
+                    drop(self.sync_and_realize(global_env, SyncMode::LockMissing, &[])?);
+                    if let Ok(cwd_env) = discover(&self.paths, cwd)
+                        && cwd_env.layers.iter().any(|l| !l.is_global)
+                    {
+                        drop(self.sync_and_realize(cwd_env, SyncMode::LockMissing, &[]));
+                    }
                 }
-            };
-            // Sync lockfile (pruning removed entries) and refresh cache so the shell stays active.
-            drop(self.sync_and_realize(discovered, SyncMode::LockMissing, &[])?);
+                ConfigTarget::Project => {
+                    let discover_dir = config_parent_dir(target_config, cwd);
+                    let discovered = discover(&self.paths, &discover_dir)?;
+                    drop(self.sync_and_realize(discovered, SyncMode::LockMissing, &[])?);
+                }
+            }
         }
 
         Ok(removed)
@@ -509,34 +554,57 @@ impl Engine {
 
     /// Inspects the active environment state for `malm doctor`.
     ///
-    /// # Errors
-    ///
-    /// Returns [`EngineError`] if config discovery fails.
-    pub fn doctor(
-        &self,
-        cwd: &Path,
-        current_env: &BTreeMap<String, String>,
-    ) -> Result<DoctorReport, EngineError> {
-        let discovered = discover(&self.paths, cwd)?;
-        let has_active_env = !discovered.layers.is_empty() && !discovered.resolved.is_empty();
-        let cached = has_active_env && self.cache.read_valid(&discovered.env_key).is_some();
-        Ok(DoctorReport {
-            config_files: discovered
-                .layers
-                .iter()
-                .map(|l| l.config_path.clone())
-                .collect(),
-            env_key: has_active_env.then_some(discovered.env_key),
-            active_hash: current_env.get(ENV_HASH_VAR).cloned(),
-            cached,
-            auto_build: discovered.resolved.auto_build,
-            backends: self
-                .registry()
-                .names()
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect(),
-        })
+    /// Never aborts on a broken `malm.toml`/`malm.lock`; surfaces the error in `config_error`.
+    pub fn doctor(&self, cwd: &Path, current_env: &BTreeMap<String, String>) -> DoctorReport {
+        let backends = self
+            .registry()
+            .names()
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let active_hash = current_env.get(ENV_HASH_VAR).cloned();
+
+        let raw = match discover_raw(&self.paths, cwd) {
+            Ok(r) => r,
+            Err(err) => {
+                return DoctorReport {
+                    config_files: Vec::new(),
+                    config_error: Some(err.to_string()),
+                    env_key: None,
+                    active_hash,
+                    cached: false,
+                    auto_build: false,
+                    backends,
+                };
+            }
+        };
+
+        let config_files: Vec<PathBuf> = raw.layers.iter().map(|l| l.config_path.clone()).collect();
+        match raw.parse() {
+            Ok(discovered) => {
+                let has_active_env =
+                    !discovered.layers.is_empty() && !discovered.resolved.is_empty();
+                let cached = has_active_env && self.cache.read_valid(&discovered.env_key).is_some();
+                DoctorReport {
+                    config_files,
+                    config_error: None,
+                    env_key: has_active_env.then_some(discovered.env_key),
+                    active_hash,
+                    cached,
+                    auto_build: discovered.resolved.auto_build,
+                    backends,
+                }
+            }
+            Err(err) => DoctorReport {
+                config_files,
+                config_error: Some(err.to_string()),
+                env_key: None,
+                active_hash,
+                cached: false,
+                auto_build: false,
+                backends,
+            },
+        }
     }
 
     /// Prunes stale cache entries and orphaned GC roots.
@@ -565,12 +633,19 @@ impl Engine {
         mode: SyncMode,
         update_filter: &[String],
     ) -> Result<(CachedEnv, InstallSummary), EngineError> {
-        // Merge existing lockfiles across layers (closest wins).
+        // Merge only NON-STALE lockfile entries from each layer (lowest to highest precedence),
+        // so a stale child lockfile entry can never poison an inherited parent package.
         let mut merged_lock = Lockfile::default();
         for layer in &discovered.layers {
             if let Some(ref lock) = layer.lockfile {
-                for (k, v) in &lock.packages {
-                    merged_lock.packages.insert(k.clone(), v.clone());
+                for (k, pkg) in &lock.packages {
+                    let declared_in_layer = match pkg.kind {
+                        PackageKind::Tool => layer.config.tools.contains_key(&pkg.name),
+                        PackageKind::Library => layer.config.libraries.contains_key(&pkg.name),
+                    };
+                    if declared_in_layer {
+                        merged_lock.packages.insert(k.clone(), pkg.clone());
+                    }
                 }
             }
         }
@@ -600,36 +675,48 @@ impl Engine {
             &mut active_packages,
         )?;
 
-        // Scope `malm.lock` on the primary layer strictly to packages declared in that layer,
-        // pruning stale entries and removing `malm.lock` if no packages remain.
-        if let Some(primary) = discovered.layers.last_mut() {
-            let mut desired_primary_lock = Lockfile::default();
+        // Sync every layer's lockfile for packages whose winning declaration lives in that layer.
+        let mut owner_index: BTreeMap<(PackageKind, String), usize> = BTreeMap::new();
+        for (idx, layer) in discovered.layers.iter().enumerate() {
+            for name in layer.config.tools.keys() {
+                owner_index.insert((PackageKind::Tool, name.clone()), idx);
+            }
+            for name in layer.config.libraries.keys() {
+                owner_index.insert((PackageKind::Library, name.clone()), idx);
+            }
+        }
+
+        let mut any_lock_changed = false;
+        for (idx, layer) in discovered.layers.iter_mut().enumerate() {
+            let mut desired = Lockfile::default();
             for pkg in &active_packages {
-                let owned_by_primary = match pkg.kind {
-                    PackageKind::Tool => primary.config.tools.contains_key(&pkg.name),
-                    PackageKind::Library => primary.config.libraries.contains_key(&pkg.name),
-                };
-                if owned_by_primary {
-                    desired_primary_lock.insert(pkg.clone());
+                if owner_index.get(&(pkg.kind, pkg.name.clone())) == Some(&idx) {
+                    desired.insert(pkg.clone());
                 }
             }
 
-            if desired_primary_lock.packages.is_empty() {
-                if primary.lock_path.is_file() {
-                    drop(fs::remove_file(&primary.lock_path));
-                    primary.lock_bytes = None;
-                    primary.lockfile = None;
-                    lockfile_updated = true;
-                    discovered.recompute_key();
+            if desired.packages.is_empty() {
+                if layer.lock_path.is_file() {
+                    fs::remove_file(&layer.lock_path).map_err(|source| EngineError::IoPath {
+                        path: layer.lock_path.clone(),
+                        source,
+                    })?;
+                    layer.lock_bytes = None;
+                    layer.lockfile = None;
+                    any_lock_changed = true;
                 }
-            } else if primary.lockfile.as_ref() != Some(&desired_primary_lock) {
-                let serialized = desired_primary_lock.to_toml_string()?;
-                write_atomic(&primary.lock_path, serialized.as_bytes())?;
-                primary.lock_bytes = Some(serialized.into_bytes());
-                primary.lockfile = Some(desired_primary_lock);
-                lockfile_updated = true;
-                discovered.recompute_key();
+            } else if layer.lockfile.as_ref() != Some(&desired) {
+                let serialized = desired.to_toml_string()?;
+                write_atomic(&layer.lock_path, serialized.as_bytes())?;
+                layer.lock_bytes = Some(serialized.into_bytes());
+                layer.lockfile = Some(desired);
+                any_lock_changed = true;
             }
+        }
+
+        if any_lock_changed {
+            lockfile_updated = true;
+            discovered.recompute_key();
         }
 
         let (patch, gc_roots) = self.realize_locked(
@@ -746,8 +833,9 @@ fn revert_to_clean(
     shell: Shell,
     current_env: &BTreeMap<String, String>,
     active_hash: Option<&str>,
+    next_hash: Option<&str>,
 ) -> HookOutput {
-    if active_hash.is_none() && !current_env.contains_key(ENV_DIFF_VAR) {
+    if active_hash == next_hash && !current_env.contains_key(ENV_DIFF_VAR) {
         return HookOutput {
             script: String::new(),
             notice: None,
@@ -755,7 +843,7 @@ fn revert_to_clean(
     }
     let prev_state = decode_prev_state(current_env);
     let (mutations, _) = compute_transition(current_env, prev_state.as_ref(), None);
-    let script = render_mutations(shell, &mutations, None, None);
+    let script = render_mutations(shell, &mutations, next_hash, None);
     HookOutput {
         script,
         notice: None,
@@ -792,36 +880,37 @@ fn build_apply_output(
     })
 }
 
-fn config_parent_dir(target_config: &Path) -> PathBuf {
-    match target_config.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-        _ => PathBuf::from("."),
-    }
+fn config_parent_dir(target_config: &Path, cwd: &Path) -> PathBuf {
+    let abs = if target_config.is_absolute() {
+        target_config.to_path_buf()
+    } else {
+        cwd.join(target_config)
+    };
+    abs.parent()
+        .map_or_else(|| cwd.to_path_buf(), Path::to_path_buf)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|source| EngineError::IoPath {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("malm");
-    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".{file_name}-{}-{seq}.tmp", process::id()));
-    fs::write(&tmp, bytes).map_err(|source| EngineError::IoPath {
-        path: tmp.clone(),
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent).map_err(|source| EngineError::IoPath {
+        path: parent.to_path_buf(),
         source,
     })?;
-    if let Err(source) = fs::rename(&tmp, path) {
-        drop(fs::remove_file(&tmp));
-        return Err(EngineError::IoPath {
-            path: path.to_path_buf(),
-            source,
-        });
-    }
+    let mut tmp = NamedTempFile::new_in(parent).map_err(|source| EngineError::IoPath {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    tmp.write_all(bytes).map_err(|source| EngineError::IoPath {
+        path: tmp.path().to_path_buf(),
+        source,
+    })?;
+    tmp.persist(path).map_err(|err| EngineError::IoPath {
+        path: path.to_path_buf(),
+        source: err.error,
+    })?;
     Ok(())
 }
 
@@ -998,6 +1087,7 @@ HELLO = "world"
         let removed = engine
             .remove_packages(
                 &project.join("malm.toml"),
+                &project,
                 ConfigTarget::Project,
                 &["demo".to_owned()],
                 Some(PackageKind::Tool),

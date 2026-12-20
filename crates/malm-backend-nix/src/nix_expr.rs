@@ -20,7 +20,6 @@ const PREPEND_VARS: &[&str] = &[
     "CPLUS_INCLUDE_PATH",
     "CMAKE_PREFIX_PATH",
     "ACLOCAL_PATH",
-    "XDG_DATA_DIRS",
     "GI_TYPELIB_PATH",
 ];
 
@@ -32,21 +31,30 @@ const SCALAR_VARS: &[&str] = &[
     "OPENSSL_DIR",
     "OPENSSL_INCLUDE_DIR",
     "OPENSSL_LIB_DIR",
-    "CC",
-    "CXX",
-    "AR",
 ];
 
-/// Validates that a Nixpkgs commit hash is a 7..=40 character ASCII hex string.
+/// Nixbase32 alphabet (`0-9`, `a-z` omitting `e`, `o`, `t`, `u`).
+fn is_nixbase32(b: u8) -> bool {
+    matches!(
+        b,
+        b'0'..=b'9'
+            | b'a'..=b'd'
+            | b'f'..=b'n'
+            | b'p'..=b's'
+            | b'v'..=b'z'
+    )
+}
+
+/// Validates that a Nixpkgs commit hash is a full 40-character ASCII hex SHA.
 ///
 /// # Errors
 ///
 /// Returns [`BackendError::Realize`] if `commit` is malformed.
 pub fn validate_commit(commit: &str) -> Result<(), BackendError> {
-    let valid = (7..=40).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit());
+    let valid = commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit());
     if !valid {
         return Err(BackendError::Realize(format!(
-            "invalid nixpkgs commit hash `{commit}`"
+            "invalid nixpkgs commit hash `{commit}` (expected 40-char hex SHA)"
         )));
     }
     Ok(())
@@ -70,27 +78,59 @@ pub fn validate_system(system: &str) -> Result<(), BackendError> {
     Ok(())
 }
 
-/// Validates that a store path from `malm.lock` is a safe `/nix/store/...` path (preventing CLI flag injection).
+/// Validates that a store path from `malm.lock` is a safe `/nix/store/<32-nixbase32>-<name>` path
+/// (not a `.drv`, no traversal, no CLI flag injection).
 ///
 /// # Errors
 ///
-/// Returns [`BackendError::Realize`] if `path` is not a safe `/nix/store/` path.
+/// Returns [`BackendError::Realize`] if `path` is not a valid Nix store output path.
 pub fn validate_store_path(path: &str) -> Result<(), BackendError> {
     let rest = path.strip_prefix("/nix/store/").ok_or_else(|| {
         BackendError::Realize(format!(
             "invalid Nix store path `{path}` (must start with `/nix/store/`)"
         ))
     })?;
-    if rest.is_empty()
+    if rest.len() < 34
         || rest.contains("..")
         || rest.contains('/')
+        || std::path::Path::new(rest)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("drv"))
         || rest.bytes().any(|b| b.is_ascii_control())
     {
         return Err(BackendError::Realize(format!(
             "invalid Nix store path `{path}`"
         )));
     }
+    let Some((hash, name)) = rest.split_once('-') else {
+        return Err(BackendError::Realize(format!(
+            "invalid Nix store path `{path}`"
+        )));
+    };
+    if hash.len() != 32 || !hash.bytes().all(is_nixbase32) || name.is_empty() {
+        return Err(BackendError::Realize(format!(
+            "invalid Nix store path hash in `{path}`"
+        )));
+    }
     Ok(())
+}
+
+/// Validates a path segment extracted from `nix print-dev-env` (`/nix/store/...` with no `..`).
+fn is_safe_store_subpath(segment: &str) -> bool {
+    segment.starts_with("/nix/store/")
+        && !segment.contains("..")
+        && !segment.bytes().any(|b| b.is_ascii_control())
+}
+
+/// Per-platform Nixpkgs commit, attribute path, and precomputed store paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NixPlatformRef {
+    /// Pinned 40-char nixpkgs commit SHA.
+    pub commit: String,
+    /// Nixpkgs attribute path (e.g. `ripgrep`).
+    pub attr: String,
+    /// Precomputed `/nix/store/...` output paths.
+    pub store_paths: Vec<String>,
 }
 
 /// Parsed Nix-specific fields stored inside [`LockedPackage::backend_data`].
@@ -100,15 +140,32 @@ pub struct NixLockedRef {
     pub name: String,
     /// Tool vs library.
     pub kind: PackageKind,
-    /// Pinned nixpkgs git commit hash.
+    /// Fallback commit hash (host platform when locked).
     pub commit: String,
-    /// Nixpkgs attribute path (e.g. `ripgrep` or `python312Packages.pip`).
+    /// Fallback attribute path (host platform when locked).
     pub attr: String,
-    /// Precomputed store paths keyed by Nix system tuple (e.g. `x86_64-linux`).
-    pub store_paths: BTreeMap<String, Vec<String>>,
+    /// Per-platform Nixpkgs references keyed by system tuple (e.g. `x86_64-linux`).
+    pub platforms: BTreeMap<String, NixPlatformRef>,
 }
 
 impl NixLockedRef {
+    /// Returns `(commit, attr)` for `system`, falling back to top-level `commit`/`attr`.
+    pub fn commit_and_attr_for(&self, system: &str) -> (&str, &str) {
+        if let Some(plat) = self.platforms.get(system) {
+            (&plat.commit, &plat.attr)
+        } else {
+            (&self.commit, &self.attr)
+        }
+    }
+
+    /// Returns precomputed store paths for `system`, if any.
+    pub fn store_paths_for(&self, system: &str) -> Option<&[String]> {
+        self.platforms
+            .get(system)
+            .filter(|p| !p.store_paths.is_empty())
+            .map(|p| p.store_paths.as_slice())
+    }
+
     /// Extracts a [`NixLockedRef`] from a [`LockedPackage`].
     ///
     /// # Errors
@@ -140,11 +197,55 @@ impl NixLockedRef {
             })?
             .to_owned();
 
-        let mut store_paths = BTreeMap::new();
+        let mut platforms = BTreeMap::new();
+
+        // New per-platform table (`backend_data.platforms.<system> = { commit, attr, store_paths }`).
         if let Some(table) = pkg
             .backend_data
-            .get("store_paths")
+            .get("platforms")
             .and_then(toml::Value::as_table)
+        {
+            for (sys, val) in table {
+                if let Some(pt) = val.as_table() {
+                    let p_commit = pt
+                        .get("commit")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or(&commit)
+                        .to_owned();
+                    validate_commit(&p_commit)?;
+                    let p_attr = pt
+                        .get("attr")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or(&attr)
+                        .to_owned();
+                    let p_paths: Vec<String> = pt
+                        .get("store_paths")
+                        .and_then(toml::Value::as_array)
+                        .map_or_default(|arr| {
+                            arr.iter()
+                                .filter_map(toml::Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        });
+                    platforms.insert(
+                        sys.clone(),
+                        NixPlatformRef {
+                            commit: p_commit,
+                            attr: p_attr,
+                            store_paths: p_paths,
+                        },
+                    );
+                }
+            }
+        }
+
+        // Backward compatibility with v0 `backend_data.store_paths.<system>`.
+        if platforms.is_empty()
+            && let Some(table) = pkg
+                .backend_data
+                .get("store_paths")
+                .and_then(toml::Value::as_table)
         {
             for (sys, val) in table {
                 if let Some(arr) = val.as_array() {
@@ -155,7 +256,14 @@ impl NixLockedRef {
                         .map(ToOwned::to_owned)
                         .collect();
                     if !paths.is_empty() {
-                        store_paths.insert(sys.clone(), paths);
+                        platforms.insert(
+                            sys.clone(),
+                            NixPlatformRef {
+                                commit: commit.clone(),
+                                attr: attr.clone(),
+                                store_paths: paths,
+                            },
+                        );
                     }
                 }
             }
@@ -166,7 +274,7 @@ impl NixLockedRef {
             kind: pkg.kind,
             commit,
             attr,
-            store_paths,
+            platforms,
         })
     }
 
@@ -179,16 +287,26 @@ impl NixLockedRef {
         );
         table.insert("attr".to_owned(), toml::Value::String(self.attr.clone()));
 
-        if !self.store_paths.is_empty() {
-            let mut sp_table = toml::Table::new();
-            for (sys, paths) in &self.store_paths {
-                let arr = paths
-                    .iter()
-                    .map(|p| toml::Value::String(p.clone()))
-                    .collect();
-                sp_table.insert(sys.clone(), toml::Value::Array(arr));
+        if !self.platforms.is_empty() {
+            let mut plats_table = toml::Table::new();
+            for (sys, plat) in &self.platforms {
+                let mut pt = toml::Table::new();
+                pt.insert(
+                    "commit".to_owned(),
+                    toml::Value::String(plat.commit.clone()),
+                );
+                pt.insert("attr".to_owned(), toml::Value::String(plat.attr.clone()));
+                if !plat.store_paths.is_empty() {
+                    let arr = plat
+                        .store_paths
+                        .iter()
+                        .map(|p| toml::Value::String(p.clone()))
+                        .collect();
+                    pt.insert("store_paths".to_owned(), toml::Value::Array(arr));
+                }
+                plats_table.insert(sys.clone(), toml::Value::Table(pt));
             }
-            table.insert("store_paths".to_owned(), toml::Value::Table(sp_table));
+            table.insert("platforms".to_owned(), toml::Value::Table(plats_table));
         }
 
         table
@@ -211,7 +329,7 @@ pub fn generate_symlink_join_expr(
     }
     validate_system(system)?;
 
-    let commits = unique_commits(refs)?;
+    let commits = unique_commits(system, refs)?;
     let mut expr = String::from("let\n");
     write_nixpkgs_bindings(&mut expr, system, &commits);
 
@@ -219,8 +337,9 @@ pub fn generate_symlink_join_expr(
     write_line(&mut expr, format_args!("  name = \"malm-env\";"));
     write_line(&mut expr, format_args!("  paths = ["));
     for r in refs {
-        let idx = commit_index(&commits, &r.commit);
-        let attr = nix_attr_access(&format!("pkgs_{idx}"), &r.attr)?;
+        let (commit, attr_name) = r.commit_and_attr_for(system);
+        let idx = commit_index(&commits, commit);
+        let attr = nix_attr_access(&format!("pkgs_{idx}"), attr_name)?;
         write_line(&mut expr, format_args!("    ({attr})"));
     }
     write_line(&mut expr, format_args!("  ];"));
@@ -228,7 +347,7 @@ pub fn generate_symlink_join_expr(
     Ok(expr)
 }
 
-/// Generates a `mkShellNoCC` Nix expression for environments with `[libraries]`.
+/// Generates a `mkShellNoCC` Nix expression for fallback library environments.
 ///
 /// # Errors
 ///
@@ -241,23 +360,25 @@ pub fn generate_mk_shell_expr(system: &str, refs: &[NixLockedRef]) -> Result<Str
     }
     validate_system(system)?;
 
-    let commits = unique_commits(refs)?;
+    let commits = unique_commits(system, refs)?;
     let mut expr = String::from("let\n");
     write_nixpkgs_bindings(&mut expr, system, &commits);
 
     write_line(&mut expr, format_args!("in\npkgs_0.mkShellNoCC {{"));
     write_line(&mut expr, format_args!("  packages = ["));
     for r in refs.iter().filter(|r| r.kind == PackageKind::Tool) {
-        let idx = commit_index(&commits, &r.commit);
-        let attr = nix_attr_access(&format!("pkgs_{idx}"), &r.attr)?;
+        let (commit, attr_name) = r.commit_and_attr_for(system);
+        let idx = commit_index(&commits, commit);
+        let attr = nix_attr_access(&format!("pkgs_{idx}"), attr_name)?;
         write_line(&mut expr, format_args!("    ({attr})"));
     }
     write_line(&mut expr, format_args!("  ];"));
 
     write_line(&mut expr, format_args!("  buildInputs = ["));
     for r in refs.iter().filter(|r| r.kind == PackageKind::Library) {
-        let idx = commit_index(&commits, &r.commit);
-        let attr = nix_attr_access(&format!("pkgs_{idx}"), &r.attr)?;
+        let (commit, attr_name) = r.commit_and_attr_for(system);
+        let idx = commit_index(&commits, commit);
+        let attr = nix_attr_access(&format!("pkgs_{idx}"), attr_name)?;
         write_line(&mut expr, format_args!("    ({attr})"));
     }
     write_line(&mut expr, format_args!("  ];"));
@@ -266,13 +387,14 @@ pub fn generate_mk_shell_expr(system: &str, refs: &[NixLockedRef]) -> Result<Str
     Ok(expr)
 }
 
-fn unique_commits(refs: &[NixLockedRef]) -> Result<Vec<String>, BackendError> {
+fn unique_commits(system: &str, refs: &[NixLockedRef]) -> Result<Vec<String>, BackendError> {
     let mut set = BTreeSet::new();
     let mut ordered = Vec::new();
     for r in refs {
-        validate_commit(&r.commit)?;
-        if set.insert(r.commit.clone()) {
-            ordered.push(r.commit.clone());
+        let (commit, _) = r.commit_and_attr_for(system);
+        validate_commit(commit)?;
+        if set.insert(commit.to_owned()) {
+            ordered.push(commit.to_owned());
         }
     }
     Ok(ordered)
@@ -362,9 +484,7 @@ pub fn extract_dev_env_patch(json_bytes: &[u8]) -> Result<EnvPatch, BackendError
         && let Some(path_str) = path_var.value.as_str()
     {
         for segment in path_str.split(':') {
-            if segment.starts_with("/nix/store/")
-                && !patch.path_prepend.iter().any(|p| p == segment)
-            {
+            if is_safe_store_subpath(segment) && !patch.path_prepend.iter().any(|p| p == segment) {
                 patch.path_prepend.push(segment.to_owned());
             }
         }
@@ -377,7 +497,7 @@ pub fn extract_dev_env_patch(json_bytes: &[u8]) -> Result<EnvPatch, BackendError
         {
             let entries: Vec<String> = val
                 .split(':')
-                .filter(|s| s.starts_with("/nix/store/"))
+                .filter(|s| is_safe_store_subpath(s))
                 .map(ToOwned::to_owned)
                 .collect();
             if !entries.is_empty() {
@@ -391,6 +511,7 @@ pub fn extract_dev_env_patch(json_bytes: &[u8]) -> Result<EnvPatch, BackendError
             && var.kind == "exported"
             && let Some(val) = var.value.as_str()
             && !val.trim().is_empty()
+            && !val.bytes().any(|b| b.is_ascii_control())
         {
             patch.env_set.insert(var_name.to_owned(), val.to_owned());
         }
@@ -410,22 +531,25 @@ mod tests {
         nix_attr_access, validate_commit, validate_store_path,
     };
 
+    const COMMIT_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const COMMIT_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
     #[test]
     fn generates_symlink_join_and_mk_shell_expressions() {
         let refs = vec![
             NixLockedRef {
                 name: "ripgrep".to_owned(),
                 kind: PackageKind::Tool,
-                commit: "aaaaaaa".to_owned(),
+                commit: COMMIT_A.to_owned(),
                 attr: "ripgrep".to_owned(),
-                store_paths: BTreeMap::new(),
+                platforms: BTreeMap::new(),
             },
             NixLockedRef {
                 name: "openssl".to_owned(),
                 kind: PackageKind::Library,
-                commit: "bbbbbbb".to_owned(),
+                commit: COMMIT_B.to_owned(),
                 attr: "openssl".to_owned(),
-                store_paths: BTreeMap::new(),
+                platforms: BTreeMap::new(),
             },
         ];
 
@@ -443,13 +567,20 @@ mod tests {
     #[test]
     fn rejects_injection_in_commit_attr_and_store_paths() {
         assert!(validate_commit("55ba7f49ef2962b42cbd126522b7df5f95037679").is_ok());
+        assert!(validate_commit("55ba7f4").is_err());
         assert!(validate_commit("aaaa\"; builtins.readFile /etc/passwd").is_err());
 
         let escaped = nix_attr_access("pkgs_0", "foo${bar}").unwrap();
         assert_eq!(escaped, "pkgs_0.\"foo\\${bar}\"");
         assert!(nix_attr_access("pkgs_0", "a..b").is_err());
 
-        assert!(validate_store_path("/nix/store/abc-rg-15.2.0").is_ok());
+        assert!(
+            validate_store_path("/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-ripgrep-15.2.0")
+                .is_ok()
+        );
+        assert!(
+            validate_store_path("/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-ripgrep.drv").is_err()
+        );
         assert!(validate_store_path("--option").is_err());
         assert!(validate_store_path("/nix/store/../etc/passwd").is_err());
     }
@@ -458,7 +589,7 @@ mod tests {
     fn extracts_clean_dev_env_patch() {
         let sample = br#"{
             "variables": {
-                "PATH": {"type": "exported", "value": "/nix/store/aaa-rg/bin:/usr/bin:/nix/store/bbb-pkg/bin"},
+                "PATH": {"type": "exported", "value": "/nix/store/aaa-rg/bin:/usr/bin:/nix/store/../../tmp/evil"},
                 "PKG_CONFIG_PATH": {"type": "exported", "value": "/nix/store/ssl-dev/lib/pkgconfig:/usr/lib/pkgconfig"},
                 "NIX_CFLAGS_COMPILE": {"type": "exported", "value": "-isystem /nix/store/ssl-dev/include"},
                 "NIX_BUILD_TOP": {"type": "exported", "value": "/tmp/nix-build-noise"}
@@ -466,10 +597,7 @@ mod tests {
         }"#;
 
         let patch = extract_dev_env_patch(sample).unwrap();
-        assert_eq!(
-            patch.path_prepend,
-            vec!["/nix/store/aaa-rg/bin", "/nix/store/bbb-pkg/bin"]
-        );
+        assert_eq!(patch.path_prepend, vec!["/nix/store/aaa-rg/bin"]);
         assert_eq!(
             patch.env_prepend["PKG_CONFIG_PATH"],
             vec!["/nix/store/ssl-dev/lib/pkgconfig"]
