@@ -1,0 +1,38 @@
+<!-- aliases: toml, config -->
+# malm.toml
+
+Declarative project (`malm.toml`) and global (`~/.config/malm/config.toml`) configuration schema.
+
+## Fields
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `[settings].default_backend` | `string` | Default backend for packages without an explicit backend (default: `"nix"`) |
+| `[settings].auto_build` | `boolean` | Auto-build environments on `cd` (honored only in `~/.config/malm/config.toml`) |
+| `[tools]` | `table` | CLI tools added to `PATH`, e.g. `ripgrep = "15.2"` or `{ version = "15.2", backend = "nix" }` |
+| `[libraries]` | `table` | Native libraries exposed via `PKG_CONFIG_PATH`, headers, and link flags |
+| `[env]` | `table` | Environment variables (`KEY = "value"`); blocked/reserved keys are rejected |
+| `[tasks.<name>]` | `table` | Declarative task (`desc`, `depends`, `run`, `env`, `dir`, `args`, `confirm`, `private`) |
+| `[gc]` | `table` | Automatic cleanup policy (honored only in `~/.config/malm/config.toml`; see `malm explain gc`) |
+
+## Example
+
+```toml
+[settings]
+default_backend = "nix"
+
+[tools]
+ripgrep = "15.2"
+fd = "latest"
+
+[libraries]
+openssl = "3.6"
+pkg-config = "latest"
+
+[env]
+RUST_LOG = "info"
+
+[tasks.test]
+desc = "Run test suite"
+run = "cargo test --workspace"
+```

@@ -62,6 +62,7 @@ malm check                 # validate configs, typecheck malm.luau, check task D
 malm tasks                 # list declared tasks
 malm run test              # run task + dependencies inside the project env
 malm types --setup         # write .malm/malm.luau + .luaurc for Zed/VS Code/Neovim
+malm explain [topic]       # inspect docs for malm.luau, task, ctx, malm.toml, gc, etc.
 malm shell node@22
 malm x ripgrep@15.2 -- rg --version
 malm search ripgrep

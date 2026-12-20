@@ -1,119 +1,213 @@
 //! Shared Luau type definitions for `@malm` (used by `ruau`, `malm types`, and `.luaurc`).
 
-/// Core Luau type aliases shared between `ruau`'s `@malm` native module and `.malm/malm.luau`.
-const MALM_SHARED_TYPES: &str = r"export type SettingsSpec = {
+/// Core Luau type aliases shared between `ruau`'s `@malm` native module, `.malm/malm.luau`,
+/// and `malm explain`.
+const MALM_SHARED_TYPES: &str = r#"--- Project settings table for declarative `malm.config({ settings = ... })`.
+export type SettingsSpec = {
+    --- Default backend name for packages without an explicit backend (default: `nix`).
     default_backend: string?,
 }
 
+--- Package version string (`15.2`, `latest`) or table with explicit backend override.
 export type ToolSpec = string | {
+    --- Version prefix or `latest` (see `malm explain versions`).
     version: string,
+    --- Explicit backend name override (e.g. `nix`).
     backend: string?,
 }
 
+--- Optional settings passed as the third argument to `malm.add_tool` / `malm.add_library`.
 export type ToolOpts = {
+    --- Explicit backend name override (e.g. `nix`).
     backend: string?,
 }
 
+--- Options passed to `t.arg(name, opts?)` inside `malm.task`.
 export type TaskArgOpts = {
+    --- Default value when the argument is omitted on the CLI.
     default: string?,
+    --- Short description of the argument.
     desc: string?,
 }
 
+--- Declarative task argument entry used inside `TaskSpec.args`.
 export type TaskArgSpec = {
+    --- Argument name (bound via positional arg or `name=value`).
     name: string,
+    --- Default value when omitted on the CLI.
     default: string?,
+    --- Short description of the argument.
     desc: string?,
 }
 
+--- Process output returned by `ctx.capture(cmd)` and `ctx.try_capture(cmd)`.
 export type ExecResult = {
+    --- Process exit code (0 on success).
     code: number,
+    --- Captured UTF-8 standard output.
     stdout: string,
+    --- Captured UTF-8 standard error.
     stderr: string,
 }
 
+--- Filesystem helpers available on `ctx.fs` inside `t.on_run(function(ctx) ... end)`.
 export type FsApi = {
+    --- True if path exists (relative paths resolve from `ctx.cwd`).
     exists: (path: string) -> boolean,
+    --- True if path is a regular file.
     is_file: (path: string) -> boolean,
+    --- True if path is a directory.
     is_dir: (path: string) -> boolean,
+    --- Read UTF-8 file contents, or `nil` if the file does not exist.
     read: (path: string) -> string?,
+    --- Write UTF-8 text to a file (preserves existing symlinks).
     write: (path: string, content: string) -> (),
+    --- Create a directory and missing parents (`mkdir -p`).
     mkdir: (path: string) -> (),
+    --- Remove a file if present (no-op if missing).
     remove: (path: string) -> (),
+    --- Atomic file copy via sibling temp file + rename (safe for live binaries).
     copy: (src: string, dst: string) -> (),
+    --- Set Unix file permissions (e.g. `0x1ed` for 0755).
     chmod: (path: string, mode: number) -> (),
 }
 
+--- Path manipulation helpers available on `ctx.path` inside `t.on_run(function(ctx) ... end)`.
 export type PathApi = {
+    --- Join path segments cleanly using the OS separator.
     join: (...string) -> string,
+    --- Return the final path component (or empty string).
     basename: (path: string) -> string,
+    --- Return the parent directory (or empty string).
     dirname: (path: string) -> string,
 }
 
+--- Runtime context (`ctx`) passed to `t.on_run(function(ctx) ... end)` during `malm run`.
 export type TaskContext = {
+    --- Host OS (`linux`, `macos`, `windows`).
     os: string,
+    --- Host CPU architecture (`x86_64`, `aarch64`).
     arch: string,
+    --- Resolved absolute working directory for this task.
     cwd: string,
+    --- Bound task arguments (`ctx.args.name`).
     args: { [string]: string },
+    --- Trailing arguments passed after `--`.
     passthrough: { string },
+    --- Read an environment variable from the resolved task environment (`nil` if unset).
     env: (name: string) -> string?,
+    --- Run a command (shell string or argv list) with inherited stdio; fails task on non-zero exit.
     exec: (cmd: string | { string }) -> number,
+    --- Run a command with inherited stdio and return its exit code without failing.
     try_exec: (cmd: string | { string }) -> number,
+    --- Run a command and capture `{ code, stdout, stderr }`; fails task on non-zero exit.
     capture: (cmd: string | { string }) -> ExecResult,
+    --- Run a command and capture `{ code, stdout, stderr }` without failing on non-zero exit.
     try_capture: (cmd: string | { string }) -> ExecResult,
+    --- Filesystem helpers (see `malm explain ctx.fs`).
     fs: FsApi,
+    --- Path manipulation helpers (see `malm explain ctx.path`).
     path: PathApi,
+    --- Write a line to stdout (or stderr under `--json`).
     print: (msg: string) -> (),
+    --- Write a line to stderr.
     eprint: (msg: string) -> (),
 }
 
+--- Task builder passed to `malm.task(name, function(t) ... end)`.
 export type TaskBuilder = {
+    --- Short description shown in `malm tasks`.
     desc: (text: string) -> (),
+    --- DAG dependencies executed before this task.
     depends: (...string) -> (),
+    --- Per-task environment variable override.
     env: (key: string, value: string) -> (),
+    --- Relative working directory under project root (no `..` traversal).
     dir: (path: string) -> (),
+    --- Declare a positional or `name=value` task argument.
     arg: (name: string, opts: TaskArgOpts?) -> (),
+    --- Prompt `[y/N]` before running (skip with `--yes`).
     confirm: (enabled: boolean?) -> (),
+    --- Hide from `malm tasks` unless `--all` is passed.
     private: (enabled: boolean?) -> (),
+    --- Shell command(s) with POSIX-quoted `{{arg}}` placeholders.
     run: (cmd: string | { string }) -> (),
+    --- Imperative Luau callback executed during `malm run` (see `malm explain ctx`).
     on_run: (fn: (ctx: TaskContext) -> ()) -> (),
 }
 
+--- Declarative table form for `malm.task(name, spec)` and `malm.config({ tasks = ... })`.
 export type TaskSpec = {
+    --- Short description shown in `malm tasks`.
     desc: string?,
+    --- DAG dependencies executed before this task.
     depends: { string }?,
+    --- Shell command, list of shell commands, or `function(ctx)` callback.
     run: string | { string } | ((ctx: TaskContext) -> ()),
+    --- Per-task environment variable overrides.
     env: { [string]: string }?,
+    --- Relative working directory under project root.
     dir: string?,
+    --- Declared task arguments.
     args: { TaskArgSpec }?,
+    --- Prompt `[y/N]` before running.
     confirm: boolean?,
+    --- Hide from `malm tasks` unless `--all` is passed.
     private: boolean?,
 }
 
+--- Declarative config table returned by `malm.config(...)` (alternative to builder calls).
 export type MalmConfig = {
+    --- Project settings (e.g. `default_backend`).
     settings: SettingsSpec?,
+    --- CLI tools to install into `PATH`.
     tools: { [string]: ToolSpec }?,
+    --- Native libraries to expose via `PKG_CONFIG_PATH` / compiler flags.
     libraries: { [string]: ToolSpec }?,
+    --- Project environment variables.
     env: { [string]: string }?,
+    --- Declared project tasks.
     tasks: { [string]: TaskSpec }?,
 }
 
+--- Top-level `@malm` module API imported via `local malm = require("@malm")`.
 export type MalmApi = {
+    --- Host OS (`linux`, `macos`, `windows`).
     os: string,
+    --- Host CPU architecture (`x86_64`, `aarch64`).
     arch: string,
+    --- Active build profile (`default`).
     profile: string,
+    --- True when host OS matches (case-insensitive).
     is_os: (os: string) -> boolean,
+    --- True when host CPU architecture matches (case-insensitive).
     is_arch: (arch: string) -> boolean,
+    --- Set the default backend for this file (e.g. `nix`).
     set_backend: (name: string) -> (),
+    --- Declare a single tool (`add_tool("ripgrep", "15.2")` or `add_tool("ripgrep@15.2")`).
     add_tool: (name: string, version: string?, opts: ToolOpts?) -> (),
+    --- Declare multiple tools via list (`{ "rg@15.2" }`) or map (`{ rg = "15.2" }`).
     add_tools: (specs: { [string]: ToolSpec } | { string }) -> (),
+    --- Declare a native library (`PKG_CONFIG_PATH`, headers, link flags).
     add_library: (name: string, version: string?, opts: ToolOpts?) -> (),
+    --- Declare multiple native libraries via list or map.
     add_libraries: (specs: { [string]: ToolSpec } | { string }) -> (),
+    --- Set a project environment variable (blocked/reserved names rejected).
     set_env: (key: string, value: string) -> (),
+    --- Set multiple project environment variables at once.
     set_envs: (vars: { [string]: string }) -> (),
+    --- Declare a project task using a builder callback or `TaskSpec` table.
     task: (name: string, spec: TaskSpec | ((t: TaskBuilder) -> ())) -> (),
+    --- Return a declarative `MalmConfig` table (optional legacy/hybrid style).
     config: (cfg: MalmConfig) -> MalmConfig,
 }
-";
+"#;
+
+/// Returns the raw `@malm` Luau type definitions with `---` doc comments.
+#[must_use]
+pub const fn malm_shared_types() -> &'static str {
+    MALM_SHARED_TYPES
+}
 
 /// Declaration passed to `ruau_surface::Surface::builder().typed_module(...)` for `@malm`.
 pub(crate) fn malm_native_decl() -> String {

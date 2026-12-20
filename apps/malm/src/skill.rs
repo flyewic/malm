@@ -22,7 +22,11 @@ Use `--json` on any inspection or mutation command for structured machine-readab
   - Positional args or `name=value` pairs bind to `{{name}}` placeholders in task commands; trailing `-- ...` args forward as `$@`.
 - `malm tasks [--all]`: list tasks declared in `malm.toml` or `malm.luau` (`--all` includes `private = true` tasks).
 - `malm check`: validate `malm.toml`, statically typecheck `malm.luau`, and verify the task dependency graph is acyclic.
-- `malm types [--setup]`: print `@malm` Luau type definitions, or with `--setup` write `.malm/malm.luau` and `.luaurc` so Zed/VS Code/Neovim (`luau-lsp`) resolve `require("@malm")` automatically.
+- `malm types [--setup]`: print `@malm` Luau type definitions (with `---` hover docs), or with `--setup` write `.malm/malm.luau` and `.luaurc` so Zed/VS Code/Neovim (`luau-lsp`) resolve `require("@malm")` automatically.
+- `malm explain [topic]`: inspect authoritative API and schema docs generated directly from `@malm` Luau types and `docs/*.md`.
+  - Topics: `malm.luau` (`luau`), `malm.luau.task` (`task`), `malm.luau.ctx` (`ctx`), `malm.luau.ctx.fs` (`ctx.fs`, `fs`), `malm.luau.ctx.path` (`ctx.path`, `path`), `malm.toml` (`toml`), `env`, `gc`, `versions`, plus any Luau type name (`ExecResult`, `TaskSpec`, `MalmConfig`, `ToolSpec`, etc.).
+  - Run `malm explain` (or `malm --json explain`) to list all topics and types with their source paths.
+- `malm help [subcommand]`: print top-level or subcommand usage help.
 - `malm shell <pkg[@ver]>...`: launch an ephemeral interactive subshell with those packages.
 - `malm x <pkg[@ver]>... -- <cmd> [args...]`: run a one-off command in an ephemeral environment.
 - `malm search <query>` / `malm versions <pkg>`: query backend package index (Nixhub v2).
@@ -118,8 +122,10 @@ end)
 
 ## Tips for Agents
 
-- Prefer `malm --json doctor`, `malm --json check`, `malm --json tasks`, `malm --json run <task> --dry-run`, `malm --json install`, `malm --json clean --dry-run`, `malm --json search <q>`, and `malm --json versions <pkg>` when parsing output programmatically.
+- Use `malm --json explain [topic]` (e.g. `malm --json explain task`, `malm --json explain ctx.fs`, `malm --json explain malm.toml`) instead of guessing field names or Luau signatures; it reads directly from the `@malm` type definitions and `docs/*.md`.
+- Prefer `malm --json doctor`, `malm --json list`, `malm --json check`, `malm --json tasks`, `malm --json run <task> --dry-run`, `malm --json install`, `malm --json clean --dry-run`, `malm --json search <q>`, and `malm --json versions <pkg>` when parsing output programmatically.
 - Run `malm check` after editing `malm.toml` or `malm.luau` to catch Luau type errors, unknown fields, and task dependency cycles immediately.
+- In `malm.luau`, Luau has no `0o755` octal literals; pass hex (e.g. `0x1ed` for `0755`) to `ctx.fs.chmod`.
 - Use `malm run <task> --yes` in non-interactive sessions when a task sets `confirm = true`.
 - Use `malm x <pkg>@<ver> -- <cmd>` to run a tool at a specific version without modifying `malm.toml`.
 - `malm clean --dry-run` is safe and never deletes files.

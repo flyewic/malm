@@ -22,6 +22,7 @@ Commands:
   tasks        List tasks declared in `malm.toml` or `malm.luau`
   check        Validate `malm.toml`, typecheck `malm.luau`, and check the task DAG
   types        Print `@malm` Luau types (or `--setup` to configure `.luaurc` for editors)
+  explain      Show reference docs for `malm.luau`, `malm.toml`, `task`, `ctx`, and more
   shell        Launch an ephemeral subshell with the requested packages
   x            Run a one-off command inside an ephemeral environment
   search       Search a backend's package index
@@ -87,6 +88,9 @@ pub(crate) enum Commands {
     Check,
     Types {
         setup: bool,
+    },
+    Explain {
+        topic: Option<String>,
     },
     Shell {
         specs: Vec<String>,
@@ -278,6 +282,7 @@ fn parse_subcommand<I: Iterator<Item = OsString>>(
             Commands::Check,
         ),
         "types" => parse_types(it),
+        "explain" => parse_explain(it),
         "doctor" => parse_no_args(
             it,
             "Usage: malm doctor [--json]\n\nInspect discovered configs, cache status, and active environment.\n",
@@ -739,6 +744,39 @@ fn parse_versions<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<S
     Ok(SubOutcome::Cmd(Commands::Versions { package, backend }))
 }
 
+fn parse_explain<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut topic = None;
+    let mut positional_only = false;
+
+    while let Some(arg) = it.next_str()? {
+        if positional_only {
+            if topic.is_none() {
+                topic = Some(arg);
+                continue;
+            }
+            return Err(AppError::msg(format!("unexpected argument `{arg}`")));
+        }
+        match arg.as_str() {
+            "--" => positional_only = true,
+            "-h" | "--help" => {
+                return Ok(SubOutcome::Help(
+                    "Usage: malm explain [TOPIC]\n\nShow field and API documentation for malm configs and scripts (like `kubectl explain`).\nRun `malm explain` with no topic to list all topics.\n"
+                        .to_owned(),
+                ));
+            }
+            "--json" => it.json = true,
+            s if s.starts_with('-') => {
+                return Err(AppError::msg(format!(
+                    "unexpected option `{s}` for `explain`"
+                )));
+            }
+            _ if topic.is_none() => topic = Some(arg),
+            _ => return Err(AppError::msg(format!("unexpected argument `{arg}`"))),
+        }
+    }
+    Ok(SubOutcome::Cmd(Commands::Explain { topic }))
+}
+
 fn parse_shell_pos<I: Iterator<Item = OsString>>(
     it: &mut ArgIter<I>,
     name: &str,
@@ -877,7 +915,7 @@ const BASH_COMPLETIONS: &str = r#"_malm() {
     local cur prev words cword
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local cmds="init use remove install update list run tasks check types shell x search versions activate completions hook-env doctor clean cache help"
+    local cmds="init use remove install update list run tasks check types explain shell x search versions activate completions hook-env doctor clean cache help"
     if [[ ${COMP_CWORD} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "${cmds} --json --skill --help --version" -- "${cur}") )
         return 0
@@ -891,6 +929,9 @@ const BASH_COMPLETIONS: &str = r#"_malm() {
             ;;
         tasks)
             COMPREPLY=( $(compgen -W "-a --all --json" -- "${cur}") )
+            ;;
+        explain)
+            COMPREPLY=( $(compgen -W "malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml env gc versions luau task ctx ctx.fs ctx.path fs path toml --json" -- "${cur}") )
             ;;
         help)
             COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
@@ -936,6 +977,7 @@ _malm() {
         'tasks:List project tasks'
         'check:Validate configs and typecheck malm.luau'
         'types:Print malm.d.luau for luau-lsp'
+        'explain:Show docs for malm.luau, malm.toml, task, ctx, and more'
         'shell:Launch an ephemeral subshell'
         'x:Run a one-off command in an ephemeral env'
         'search:Search a backend package index'
@@ -973,6 +1015,9 @@ _malm() {
                     ;;
                 tasks)
                     _arguments '(-a --all)'{-a,--all}'[Include private tasks]'
+                    ;;
+                explain)
+                    _values 'topic' malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml env gc versions luau task ctx ctx.fs ctx.path fs path toml
                     ;;
                 help)
                     _describe -t commands 'malm command' commands
@@ -1014,6 +1059,7 @@ complete -c malm -n '__fish_use_subcommand' -a 'run' -d 'Run a project task'
 complete -c malm -n '__fish_use_subcommand' -a 'tasks' -d 'List project tasks'
 complete -c malm -n '__fish_use_subcommand' -a 'check' -d 'Validate configs and typecheck malm.luau'
 complete -c malm -n '__fish_use_subcommand' -a 'types' -d 'Print malm.d.luau for luau-lsp'
+complete -c malm -n '__fish_use_subcommand' -a 'explain' -d 'Show docs for malm.luau, malm.toml, task, ctx, and more'
 complete -c malm -n '__fish_use_subcommand' -a 'help' -d 'Print help for malm or a subcommand'
 complete -c malm -n '__fish_use_subcommand' -a 'shell' -d 'Launch an ephemeral subshell'
 complete -c malm -n '__fish_use_subcommand' -a 'x' -d 'Run a one-off command in an ephemeral env'
@@ -1029,7 +1075,8 @@ complete -c malm -n '__fish_seen_subcommand_from run' -l dry-run -d 'Preview ste
 complete -c malm -n '__fish_seen_subcommand_from run' -s y -l yes -d 'Skip confirmation prompts'
 complete -c malm -n '__fish_seen_subcommand_from run' -l no-deps -d 'Skip task dependencies'
 complete -c malm -n '__fish_seen_subcommand_from tasks' -s a -l all -d 'Include private tasks'
-complete -c malm -n '__fish_seen_subcommand_from help' -a 'init use remove install update list run tasks check types shell x search versions activate completions doctor clean cache help'
+complete -c malm -n '__fish_seen_subcommand_from explain' -a 'malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml env gc versions luau task ctx ctx.fs ctx.path fs path toml'
+complete -c malm -n '__fish_seen_subcommand_from help' -a 'init use remove install update list run tasks check types explain shell x search versions activate completions doctor clean cache help'
 complete -c malm -n '__fish_seen_subcommand_from activate completions' -a 'bash zsh fish'
 complete -c malm -n '__fish_seen_subcommand_from cache' -a 'gc'
 complete -c malm -n '__fish_seen_subcommand_from use shell x' -l lib -d 'Treat specs as libraries'
@@ -1176,6 +1223,16 @@ mod tests {
         assert!(matches!(
             parse(&["malm", "types", "--setup"]).unwrap().command,
             Some(super::Commands::Types { setup: true })
+        ));
+        assert!(matches!(
+            parse(&["malm", "explain"]).unwrap().command,
+            Some(super::Commands::Explain { topic: None })
+        ));
+        let explain_topic = parse(&["malm", "explain", "ctx.fs", "--json"]).unwrap();
+        assert!(explain_topic.json);
+        assert!(matches!(
+            explain_topic.command,
+            Some(super::Commands::Explain { topic }) if topic.as_deref() == Some("ctx.fs")
         ));
         assert!(matches!(
             parse(&["malm", "list"]).unwrap().command,

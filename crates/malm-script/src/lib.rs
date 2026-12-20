@@ -27,7 +27,9 @@ use serde_json::{Map, Number, Value as JsonValue};
 use thiserror::Error;
 
 pub use task_rt::{TaskRuntime, run_malm_luau_task};
-pub use types::{DEFAULT_LUAURC, EDITOR_MODULE_REL_PATH, LUAURC_FILENAME, malm_editor_module};
+pub use types::{
+    DEFAULT_LUAURC, EDITOR_MODULE_REL_PATH, LUAURC_FILENAME, malm_editor_module, malm_shared_types,
+};
 
 /// Default instruction/gas cap per `malm.luau` config evaluation.
 pub const DEFAULT_GAS: u64 = 50_000_000;
@@ -200,11 +202,11 @@ local function make_task_builder(spec)
 end
 
 function M.is_os(name)
-    return M.os == name
+    return string.lower(M.os) == string.lower(name)
 end
 
 function M.is_arch(name)
-    return M.arch == name
+    return string.lower(M.arch) == string.lower(name)
 end
 
 function M.set_backend(name)

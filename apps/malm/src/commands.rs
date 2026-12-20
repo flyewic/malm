@@ -186,6 +186,15 @@ pub(crate) fn cmd_install(engine: &Engine, mode: OutputMode) -> Result<ExitCode>
 }
 
 pub(crate) fn cmd_list(engine: &Engine, mode: OutputMode) -> Result<ExitCode> {
+    struct ListRow {
+        name: String,
+        kind: &'static str,
+        version: String,
+        version_len: usize,
+        backend: String,
+        source: String,
+    }
+
     let cwd = current_dir()?;
     let packages = engine.list_packages(&cwd).map_err(engine_err_to_report)?;
 
@@ -202,29 +211,76 @@ pub(crate) fn cmd_list(engine: &Engine, mode: OutputMode) -> Result<ExitCode> {
     let c = cyan();
     let d = dim();
     let y = yellow();
+
+    let rows: Vec<ListRow> = packages
+        .iter()
+        .map(|pkg| {
+            let name = sanitize_terminal(&pkg.name);
+            let kind = match pkg.kind {
+                PackageKind::Tool => "tool",
+                PackageKind::Library => "lib",
+            };
+            let requested = sanitize_terminal(&pkg.requested);
+            let (version, version_len) = if let Some(ref resolved) = pkg.locked {
+                let res = sanitize_terminal(resolved);
+                let text = format!("{requested} -> {res}");
+                let len = text.chars().count();
+                (text, len)
+            } else {
+                let len = requested.chars().count() + " (unlocked)".len();
+                (format!("{requested} {y}(unlocked){y:#}"), len)
+            };
+            ListRow {
+                name,
+                kind,
+                version,
+                version_len,
+                backend: sanitize_terminal(&pkg.backend),
+                source: pkg.source.display().to_string(),
+            }
+        })
+        .collect();
+
+    let name_w = rows
+        .iter()
+        .map(|r| r.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("NAME".len());
+    let kind_w = rows
+        .iter()
+        .map(|r| r.kind.len())
+        .max()
+        .unwrap_or(0)
+        .max("KIND".len());
+    let ver_w = rows
+        .iter()
+        .map(|r| r.version_len)
+        .max()
+        .unwrap_or(0)
+        .max("VERSION".len());
+    let backend_w = rows
+        .iter()
+        .map(|r| r.backend.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("BACKEND".len());
+
     let mut out = String::new();
-    for pkg in &packages {
-        let name = sanitize_terminal(&pkg.name);
-        let kind_label = match pkg.kind {
-            PackageKind::Tool => "tool",
-            PackageKind::Library => "lib",
-        };
-        let requested = sanitize_terminal(&pkg.requested);
-        let (version_col, visible_len) = if let Some(ref resolved) = pkg.locked {
-            let res = sanitize_terminal(resolved);
-            let text = format!("{requested} -> {res}");
-            let len = text.chars().count();
-            (text, len)
-        } else {
-            let len = requested.chars().count() + " (unlocked)".len();
-            (format!("{requested} {y}(unlocked){y:#}"), len)
-        };
-        let pad = " ".repeat(24usize.saturating_sub(visible_len));
+    writeln!(
+        out,
+        "{d}{:<name_w$}  {:<kind_w$}  {:<ver_w$}  {:<backend_w$}  SOURCE{d:#}",
+        "NAME", "KIND", "VERSION", "BACKEND",
+    )?;
+    for row in &rows {
+        let name_pad = " ".repeat(name_w.saturating_sub(row.name.chars().count()));
+        let kind_pad = " ".repeat(kind_w.saturating_sub(row.kind.len()));
+        let ver_pad = " ".repeat(ver_w.saturating_sub(row.version_len));
+        let backend_pad = " ".repeat(backend_w.saturating_sub(row.backend.chars().count()));
         writeln!(
             out,
-            "{c}{name:<22}{c:#} {d}{kind_label:<5}{d:#} {version_col}{pad} {d}[{}] {}{d:#}",
-            sanitize_terminal(&pkg.backend),
-            pkg.source.display(),
+            "{c}{}{c:#}{name_pad}  {d}{}{d:#}{kind_pad}  {}{ver_pad}  {d}{}{d:#}{backend_pad}  {d}{}{d:#}",
+            row.name, row.kind, row.version, row.backend, row.source,
         )?;
     }
     print_out(&out)
@@ -252,35 +308,49 @@ pub(crate) fn cmd_tasks(
 
     let c = cyan();
     let d = dim();
+    let rows: Vec<(String, String)> = tasks
+        .iter()
+        .map(|task| {
+            let name = sanitize_terminal(&task.name);
+            let args_suffix = if task.args.is_empty() {
+                String::new()
+            } else {
+                let formatted: Vec<String> = task
+                    .args
+                    .iter()
+                    .map(|a| {
+                        if let Some(ref def) = a.default {
+                            format!(
+                                "[{}={}]",
+                                sanitize_terminal(&a.name),
+                                sanitize_terminal(def)
+                            )
+                        } else {
+                            format!("<{}>", sanitize_terminal(&a.name))
+                        }
+                    })
+                    .collect();
+                format!(" {}", formatted.join(" "))
+            };
+            let label = format!("{name}{args_suffix}");
+            let desc = task.desc.as_deref().map_or_default(sanitize_terminal);
+            (label, desc)
+        })
+        .collect();
+
+    let max_label = rows
+        .iter()
+        .map(|(label, _)| label.chars().count())
+        .max()
+        .unwrap_or(0);
+
     let mut out = String::new();
-    for task in &tasks {
-        let name = sanitize_terminal(&task.name);
-        let args_suffix = if task.args.is_empty() {
-            String::new()
-        } else {
-            let formatted: Vec<String> = task
-                .args
-                .iter()
-                .map(|a| {
-                    if let Some(ref def) = a.default {
-                        format!(
-                            "[{}={}]",
-                            sanitize_terminal(&a.name),
-                            sanitize_terminal(def)
-                        )
-                    } else {
-                        format!("<{}>", sanitize_terminal(&a.name))
-                    }
-                })
-                .collect();
-            format!(" {}", formatted.join(" "))
-        };
-        let label = format!("{name}{args_suffix}");
-        let desc = task.desc.as_deref().map_or_default(sanitize_terminal);
+    for (label, desc) in &rows {
         if desc.is_empty() {
             writeln!(out, "{c}{label}{c:#}")?;
         } else {
-            writeln!(out, "{c}{label:<28}{c:#} {d}{desc}{d:#}")?;
+            let pad = " ".repeat(max_label.saturating_sub(label.chars().count()) + 2);
+            writeln!(out, "{c}{label}{c:#}{pad}{d}{desc}{d:#}")?;
         }
     }
     print_out(&out)
@@ -737,17 +807,48 @@ pub(crate) fn cmd_search(
         return Ok(ExitCode::SUCCESS);
     }
 
+    if hits.is_empty() {
+        let d = dim();
+        return print_out(&format!(
+            "{d}no packages matched `{}`{d:#}\n",
+            sanitize_terminal(query)
+        ));
+    }
+
     let c = cyan();
     let d = dim();
+    let shown: Vec<(String, String)> = hits
+        .iter()
+        .take(25)
+        .map(|hit| {
+            (
+                sanitize_terminal(&hit.name),
+                sanitize_terminal(&hit.summary),
+            )
+        })
+        .collect();
+    let max_name = shown
+        .iter()
+        .map(|(name, _)| name.chars().count())
+        .max()
+        .unwrap_or(0);
+
     let mut out = String::new();
-    for hit in hits.iter().take(25) {
-        let name = sanitize_terminal(&hit.name);
-        let summary = sanitize_terminal(&hit.summary);
+    for (name, summary) in &shown {
         if summary.is_empty() {
             writeln!(out, "{c}{name}{c:#}")?;
         } else {
-            writeln!(out, "{c}{name:<28}{c:#} {d}{summary}{d:#}")?;
+            let pad = " ".repeat(max_name.saturating_sub(name.chars().count()) + 2);
+            writeln!(out, "{c}{name}{c:#}{pad}{d}{summary}{d:#}")?;
         }
+    }
+    if hits.len() > shown.len() {
+        writeln!(
+            out,
+            "{d}... and {} more (use --json for all {}){d:#}",
+            hits.len() - shown.len(),
+            hits.len(),
+        )?;
     }
     print_out(&out)
 }
@@ -766,6 +867,14 @@ pub(crate) fn cmd_versions(
     if mode == OutputMode::Json {
         print_json(&versions)?;
         return Ok(ExitCode::SUCCESS);
+    }
+
+    if versions.is_empty() {
+        let d = dim();
+        return print_out(&format!(
+            "{d}no versions found for `{}`{d:#}\n",
+            sanitize_terminal(package)
+        ));
     }
 
     let mut out = String::new();
@@ -824,11 +933,22 @@ pub(crate) fn cmd_doctor(engine: &Engine, mode: OutputMode) -> Result<ExitCode> 
         });
     }
 
+    let c = cyan();
     let d = dim();
+    let g = green_bold();
+    let y = yellow();
     let mut out = String::new();
-    writeln!(out, "{d}backends:{d:#}   {}", report.backends.join(", "))?;
+    writeln!(
+        out,
+        "{d}backends:{d:#}   {c}{}{c:#}",
+        report.backends.join(", ")
+    )?;
     writeln!(out, "{d}auto_build:{d:#} {}", report.auto_build)?;
-    writeln!(out, "{d}cached:{d:#}     {}", report.cached)?;
+    if report.cached {
+        writeln!(out, "{d}cached:{d:#}     {g}true{g:#}")?;
+    } else {
+        writeln!(out, "{d}cached:{d:#}     {y}false{y:#}")?;
+    }
     writeln!(
         out,
         "{d}env_key:{d:#}    {}",
@@ -836,11 +956,11 @@ pub(crate) fn cmd_doctor(engine: &Engine, mode: OutputMode) -> Result<ExitCode> 
     )?;
     let active = report.active_hash.as_deref().unwrap_or("<none>");
     if let Some(key) = active.strip_prefix(MISS_HASH_PREFIX) {
-        writeln!(out, "{d}active:{d:#}     <unbuilt: {key}>")?;
+        writeln!(out, "{d}active:{d:#}     {y}<unbuilt: {key}>{y:#}")?;
     } else if let Some(key) = active.strip_prefix(FAILED_HASH_PREFIX) {
-        writeln!(out, "{d}active:{d:#}     <failed: {key}>")?;
+        writeln!(out, "{d}active:{d:#}     {y}<failed: {key}>{y:#}")?;
     } else if active.starts_with(EMPTY_HASH_PREFIX) {
-        writeln!(out, "{d}active:{d:#}     <empty>")?;
+        writeln!(out, "{d}active:{d:#}     {d}<empty>{d:#}")?;
     } else {
         writeln!(out, "{d}active:{d:#}     {active}")?;
     }
@@ -853,7 +973,6 @@ pub(crate) fn cmd_doctor(engine: &Engine, mode: OutputMode) -> Result<ExitCode> 
         }
     }
     if let Some(ref err) = report.config_error {
-        let y = yellow();
         writeln!(out, "{y}error:{y:#}      {}", sanitize_terminal(err))?;
         write_styled_out(&out)?;
         return Ok(ExitCode::FAILURE);

@@ -49,7 +49,13 @@
         let
           lib = pkgs.lib;
           craneLib = (crane.mkLib pkgs).overrideToolchain mkBuildRustToolchain;
-          src = craneLib.cleanCargoSource ./.;
+          src = lib.cleanSourceWith {
+            src = ./.;
+            filter =
+              path: type:
+              (lib.hasSuffix ".md" path && lib.hasInfix "/docs/" path)
+              || (craneLib.filterCargoSources path type);
+          };
 
           commonArgs = {
             inherit src;

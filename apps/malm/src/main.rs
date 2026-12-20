@@ -5,6 +5,7 @@
 
 mod cli;
 mod commands;
+mod explain;
 mod output;
 mod skill;
 
@@ -197,6 +198,7 @@ fn dispatch(command: Commands, engine: &Engine, mode: OutputMode) -> Result<Exit
             };
             commands::cmd_types(action, mode)
         }
+        Commands::Explain { topic } => explain::cmd_explain(topic.as_deref(), mode),
         Commands::Shell {
             specs,
             lib,
