@@ -1,20 +1,18 @@
 //! `malm` CLI: fast, Nix-backed dev environment manager with pluggable backends.
 
 #![forbid(unsafe_code)]
-#![expect(
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "CLI binary output"
-)]
+#![expect(clippy::print_stderr, reason = "CLI binary output")]
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use malm_backend::BackendRegistry;
 use malm_backend_nix::NixBackend;
@@ -27,7 +25,7 @@ use malm_core::version::PackageSpec;
 use malm_engine::cache::{CleanOptions, expand_tilde};
 use malm_engine::discovery::find_nearest_config;
 use malm_engine::paths::MalmPaths;
-use malm_engine::{ConfigTarget, EMPTY_HASH_PREFIX, Engine, MISS_HASH_PREFIX};
+use malm_engine::{ConfigTarget, EMPTY_HASH_PREFIX, Engine, FAILED_HASH_PREFIX, MISS_HASH_PREFIX};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -106,7 +104,7 @@ enum Commands {
         backend: Option<String>,
         /// Command and arguments to execute after `--`.
         #[arg(last = true, required = true)]
-        cmd: Vec<String>,
+        cmd: Vec<OsString>,
     },
     /// Search a backend's package index.
     Search {
@@ -180,7 +178,7 @@ struct CleanArgs {
 
 #[derive(Debug, Subcommand)]
 enum CacheAction {
-    /// Remove broken env cache entries and orphaned GC roots.
+    /// Remove broken or superseded env cache entries and orphaned GC roots.
     Gc,
 }
 
@@ -190,19 +188,31 @@ fn main() -> ExitCode {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
-        .with_writer(std::io::stderr)
+        .with_writer(io::stderr)
         .init();
 
     match run() {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("malm: {err:#}");
+            eprintln!("malm: {}", describe(&err));
             ExitCode::FAILURE
         }
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "CLI subcommand dispatch")]
+/// Joins an error with its causes, skipping causes the message already spells out.
+fn describe(err: &anyhow::Error) -> String {
+    let mut message = err.to_string();
+    for cause in err.chain().skip(1) {
+        let cause = cause.to_string();
+        if !message.contains(&cause) {
+            message.push_str(": ");
+            message.push_str(&cause);
+        }
+    }
+    message
+}
+
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     let paths = MalmPaths::discover();
@@ -218,28 +228,19 @@ fn run() -> Result<ExitCode> {
     });
 
     match cli.command {
-        Commands::Init => cmd_init(&current_cwd()?),
+        Commands::Init => cmd_init(),
         Commands::Use {
             specs,
             lib,
             backend,
             global,
-        } => {
-            let cfg_target = target(global);
-            let cwd = if cfg_target == ConfigTarget::Global {
-                cwd_or_root()
-            } else {
-                current_cwd()?
-            };
-            cmd_use(
-                &engine,
-                &cwd,
-                &specs,
-                kind(lib),
-                backend.as_deref(),
-                cfg_target,
-            )
-        }
+        } => cmd_use(
+            &engine,
+            &specs,
+            kind(lib),
+            backend.as_deref(),
+            target(global),
+        ),
         Commands::Remove {
             names,
             tool,
@@ -253,23 +254,15 @@ fn run() -> Result<ExitCode> {
             } else {
                 None
             };
-            let cfg_target = target(global);
-            let cwd = if cfg_target == ConfigTarget::Global {
-                cwd_or_root()
-            } else {
-                current_cwd()?
-            };
-            cmd_remove(&engine, &cwd, &names, filter, cfg_target)
+            cmd_remove(&engine, &names, filter, target(global))
         }
         Commands::Install => {
-            let summary = engine.install(&current_cwd()?)?;
-            print_summary("installed", &summary);
-            Ok(ExitCode::SUCCESS)
+            let summary = engine.install(&current_dir()?)?;
+            print_summary("installed", &summary)
         }
         Commands::Update { packages } => {
-            let summary = engine.update(&current_cwd()?, &packages)?;
-            print_summary("updated", &summary);
-            Ok(ExitCode::SUCCESS)
+            let summary = engine.update(&current_dir()?, &packages)?;
+            print_summary("updated", &summary)
         }
         Commands::Shell {
             specs,
@@ -284,10 +277,11 @@ fn run() -> Result<ExitCode> {
         } => cmd_ephemeral(&engine, &specs, kind(lib), backend.as_deref(), Some(&cmd)),
         Commands::Search { query, backend } => cmd_search(&engine, backend.as_deref(), &query),
         Commands::Versions { package, backend } => {
-            for v in engine.versions(backend.as_deref(), &package)? {
-                println!("{}", sanitize_terminal(&v));
+            let mut out = String::new();
+            for version in engine.versions(backend.as_deref(), &package)? {
+                writeln!(out, "{}", sanitize_terminal(&version))?;
             }
-            Ok(ExitCode::SUCCESS)
+            print_out(&out)
         }
         Commands::Activate { shell } => {
             let exe = env::args()
@@ -299,15 +293,11 @@ fn run() -> Result<ExitCode> {
                         .and_then(|p| p.into_os_string().into_string().ok())
                 })
                 .unwrap_or_else(|| "malm".to_owned());
-            print!("{}", render_activate(shell, &exe));
-            Ok(ExitCode::SUCCESS)
+            print_out(&render_activate(shell, &exe))
         }
-        Commands::HookEnv { shell } => cmd_hook_env(&engine, &current_cwd()?, shell),
-        Commands::Doctor => cmd_doctor(&engine, &current_cwd()?),
-        Commands::Clean(args) => {
-            let cwd = current_cwd()?;
-            cmd_clean_args(&engine, &cwd, &args)
-        }
+        Commands::HookEnv { shell } => cmd_hook_env(&engine, shell),
+        Commands::Doctor => cmd_doctor(&engine),
+        Commands::Clean(args) => cmd_clean_args(&engine, &args),
         Commands::Cache {
             action: CacheAction::Gc,
         } => {
@@ -316,6 +306,50 @@ fn run() -> Result<ExitCode> {
             cmd_clean(&engine, &opts)
         }
     }
+}
+
+/// Writes `text` to stdout. A reader that stops early (`malm versions x | head -1`) is fine.
+fn write_out(text: &str) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Err(err) if err.kind() != ErrorKind::BrokenPipe => {
+            Err(err).context("failed to write to stdout")
+        }
+        Ok(()) | Err(_) => Ok(()),
+    }
+}
+
+/// Prints the final output of a command that succeeded.
+fn print_out(text: &str) -> Result<ExitCode> {
+    write_out(text)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn current_dir() -> Result<PathBuf> {
+    env::current_dir().context("failed to read current working directory")
+}
+
+/// Global commands also work from a deleted directory.
+fn cwd_or_root() -> PathBuf {
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+}
+
+fn cwd_for(cfg_target: ConfigTarget) -> Result<PathBuf> {
+    match cfg_target {
+        ConfigTarget::Global => Ok(cwd_or_root()),
+        ConfigTarget::Project => current_dir(),
+    }
+}
+
+/// Replaces control characters, so package metadata can't send terminal escape sequences.
+fn sanitize_terminal(input: &str) -> String {
+    input
+        .chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .collect()
 }
 
 #[expect(
@@ -342,32 +376,18 @@ fn target(global: bool) -> ConfigTarget {
     }
 }
 
-fn current_cwd() -> Result<PathBuf> {
-    env::current_dir().context("failed to read current working directory")
-}
-
-fn cwd_or_root() -> PathBuf {
-    env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
-}
-
-fn sanitize_terminal(input: &str) -> String {
-    input
-        .chars()
-        .map(|ch| if ch.is_control() { '?' } else { ch })
-        .collect()
-}
-
-fn resolve_target_config(engine: &Engine, cwd: &Path, cfg_target: ConfigTarget) -> PathBuf {
+fn resolve_target_config(engine: &Engine, cfg_target: ConfigTarget) -> Result<PathBuf> {
     match cfg_target {
-        ConfigTarget::Global => engine.paths().global_config_file(),
+        ConfigTarget::Global => Ok(engine.paths().global_config_file()),
         ConfigTarget::Project => {
-            find_nearest_config(cwd).unwrap_or_else(|| cwd.join(CONFIG_FILENAME))
+            let cwd = current_dir()?;
+            Ok(find_nearest_config(&cwd).unwrap_or_else(|| cwd.join(CONFIG_FILENAME)))
         }
     }
 }
 
-fn cmd_init(cwd: &Path) -> Result<ExitCode> {
-    let dest = cwd.join(CONFIG_FILENAME);
+fn cmd_init() -> Result<ExitCode> {
+    let dest = current_dir()?.join(CONFIG_FILENAME);
     let template = "\
 # [settings]
 # default_backend = \"nix\"
@@ -384,57 +404,75 @@ fn cmd_init(cwd: &Path) -> Result<ExitCode> {
 [env]
 # RUST_LOG = \"info\"
 ";
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&dest).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::AlreadyExists {
-            anyhow::anyhow!("`{}` already exists", dest.display())
-        } else {
-            anyhow::Error::new(err).context(format!("failed to create `{}`", dest.display()))
-        }
-    })?;
+    let mut file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .map_err(|err| {
+            if err.kind() == ErrorKind::AlreadyExists {
+                anyhow::anyhow!("`{}` already exists", dest.display())
+            } else {
+                anyhow::Error::new(err).context(format!("failed to create `{}`", dest.display()))
+            }
+        })?;
     file.write_all(template.as_bytes())
         .with_context(|| format!("failed to write `{}`", dest.display()))?;
-    println!("created {}", dest.display());
-    Ok(ExitCode::SUCCESS)
+    print_out(&format!("created {}\n", dest.display()))
 }
 
 fn cmd_use(
     engine: &Engine,
-    cwd: &Path,
     specs: &[String],
     pkg_kind: PackageKind,
     backend: Option<&str>,
     cfg_target: ConfigTarget,
 ) -> Result<ExitCode> {
     let parsed = parse_specs(specs)?;
-    let cfg_path = resolve_target_config(engine, cwd, cfg_target);
-    let summary = engine.use_packages(&cfg_path, cwd, cfg_target, &parsed, pkg_kind, backend)?;
-    print_summary("ready", &summary);
-    Ok(ExitCode::SUCCESS)
+    let cfg_path = resolve_target_config(engine, cfg_target)?;
+    let summary = engine.use_packages(
+        &cfg_path,
+        &cwd_for(cfg_target)?,
+        cfg_target,
+        &parsed,
+        pkg_kind,
+        backend,
+    )?;
+    print_summary("ready", &summary)
 }
 
 fn cmd_remove(
     engine: &Engine,
-    cwd: &Path,
     names: &[String],
     kind_filter: Option<PackageKind>,
     cfg_target: ConfigTarget,
 ) -> Result<ExitCode> {
-    let cfg_path = resolve_target_config(engine, cwd, cfg_target);
-    let removed = engine.remove_packages(&cfg_path, cwd, cfg_target, names, kind_filter)?;
-    if removed.is_empty() {
-        eprintln!("malm: no matching packages found");
-        Ok(ExitCode::FAILURE)
-    } else {
-        println!("removed: {}", removed.join(", "));
-        Ok(ExitCode::SUCCESS)
+    let cfg_path = resolve_target_config(engine, cfg_target)?;
+    let summary = engine.remove_packages(
+        &cfg_path,
+        &cwd_for(cfg_target)?,
+        cfg_target,
+        names,
+        kind_filter,
+    )?;
+    let unknown: Vec<&str> = names
+        .iter()
+        .filter(|name| !summary.removed.contains(name))
+        .map(String::as_str)
+        .collect();
+    if !summary.removed.is_empty() {
+        write_out(&format!("removed: {}\n", summary.removed.join(", ")))?;
     }
+    if let Some(err) = summary.rebuild_error {
+        eprintln!("malm: the remaining environment could not be rebuilt: {err}");
+    }
+    if !unknown.is_empty() {
+        bail!(
+            "not declared in `{}`: {}",
+            cfg_path.display(),
+            unknown.join(", ")
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_ephemeral(
@@ -442,7 +480,7 @@ fn cmd_ephemeral(
     specs: &[String],
     pkg_kind: PackageKind,
     backend: Option<&str>,
-    cmd: Option<&[String]>,
+    cmd: Option<&[OsString]>,
 ) -> Result<ExitCode> {
     let parsed = parse_specs(specs)?;
     let patch = engine.ephemeral_env(&parsed, pkg_kind, backend)?;
@@ -450,43 +488,44 @@ fn cmd_ephemeral(
         let (program, args) = command_line
             .split_first()
             .context("missing command after `--`")?;
-        spawn_with_patch(program, args, &patch)
+        run_with_patch(program, args, &patch)
     } else {
-        let shell_bin = env::var("SHELL")
-            .ok()
+        let shell_bin = env::var_os("SHELL")
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/bin/sh".to_owned());
-        spawn_with_patch(&shell_bin, &[], &patch)
+            .unwrap_or_else(|| OsString::from("/bin/sh"));
+        run_with_patch(&shell_bin, &[], &patch)
     }
 }
 
 fn cmd_search(engine: &Engine, backend: Option<&str>, query: &str) -> Result<ExitCode> {
     let hits = engine.search(backend, query)?;
+    let mut out = String::new();
     for hit in hits.iter().take(25) {
         let name = sanitize_terminal(&hit.name);
         let summary = sanitize_terminal(&hit.summary);
         if summary.is_empty() {
-            println!("{name}");
+            writeln!(out, "{name}")?;
         } else {
-            println!("{name:<28} {summary}");
+            writeln!(out, "{name:<28} {summary}")?;
         }
     }
-    Ok(ExitCode::SUCCESS)
+    print_out(&out)
 }
 
-fn cmd_hook_env(engine: &Engine, cwd: &Path, shell: Shell) -> Result<ExitCode> {
-    let current_env = current_env_map()?;
-    let output = engine.hook_env(cwd, shell, &current_env)?;
+fn cmd_hook_env(engine: &Engine, shell: Shell) -> Result<ExitCode> {
+    // In a deleted directory no project applies, so let the hook revert whatever is active.
+    let cwd = cwd_or_root();
+    let output = engine.hook_env(&cwd, shell, &current_env_map()?, &|message| {
+        eprintln!("{message}");
+    })?;
     if let Some(notice) = output.notice {
         eprintln!("{notice}");
     }
-    if !output.script.is_empty() {
-        print!("{}", output.script);
-    }
-    Ok(ExitCode::SUCCESS)
+    print_out(&output.script)
 }
 
-fn cmd_clean_args(engine: &Engine, cwd: &Path, args: &CleanArgs) -> Result<ExitCode> {
+fn cmd_clean_args(engine: &Engine, args: &CleanArgs) -> Result<ExitCode> {
+    let cwd = cwd_or_root();
     let parsed_age = args
         .older_than
         .as_deref()
@@ -521,11 +560,11 @@ fn cmd_clean_args(engine: &Engine, cwd: &Path, args: &CleanArgs) -> Result<ExitC
         opts.include_repos = args
             .repos
             .iter()
-            .map(|r| resolve_cli_path(cwd, r))
+            .map(|r| resolve_cli_path(&cwd, r))
             .collect();
     }
     for ig in &args.ignore {
-        opts.ignore_repos.push(resolve_cli_path(cwd, ig));
+        opts.ignore_repos.push(resolve_cli_path(&cwd, ig));
     }
     cmd_clean(engine, &opts)
 }
@@ -538,28 +577,35 @@ fn cmd_clean(engine: &Engine, opts: &CleanOptions) -> Result<ExitCode> {
         "removed"
     };
 
+    let mut out = String::new();
     for item in &report.removed_envs {
-        println!("  {verb} {} ({})", item.label, item.reason);
+        writeln!(
+            out,
+            "  {verb} {} ({})",
+            sanitize_terminal(&item.label),
+            item.reason
+        )?;
     }
 
     if report.removed_envs.is_empty()
         && report.removed_gcroots == 0
         && report.removed_index_files == 0
     {
-        println!("nothing to clean");
+        writeln!(out, "nothing to clean")?;
     } else {
-        println!(
+        writeln!(
+            out,
             "{verb} {} env(s), {} orphaned gc root(s), {} index file(s)",
             report.removed_envs.len(),
             report.removed_gcroots,
             report.removed_index_files
-        );
+        )?;
     }
 
     if report.nix_gc_ran {
-        println!("ran nix-collect-garbage");
+        writeln!(out, "ran nix-collect-garbage")?;
     }
-    Ok(ExitCode::SUCCESS)
+    print_out(&out)
 }
 
 fn resolve_cli_path(cwd: &Path, raw: &str) -> PathBuf {
@@ -571,55 +617,57 @@ fn resolve_cli_path(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
-fn cmd_doctor(engine: &Engine, cwd: &Path) -> Result<ExitCode> {
-    let current_env = current_env_map()?;
-    let report = engine.doctor(cwd, &current_env);
-    println!("backends:   {}", report.backends.join(", "));
-    println!("auto_build: {}", report.auto_build);
-    println!("cached:     {}", report.cached);
-    println!(
+fn cmd_doctor(engine: &Engine) -> Result<ExitCode> {
+    let report = engine.doctor(&current_dir()?, &current_env_map()?);
+    let mut out = String::new();
+    writeln!(out, "backends:   {}", report.backends.join(", "))?;
+    writeln!(out, "auto_build: {}", report.auto_build)?;
+    writeln!(out, "cached:     {}", report.cached)?;
+    writeln!(
+        out,
         "env_key:    {}",
         report.env_key.as_deref().unwrap_or("<none>")
-    );
-    match report.active_hash.as_deref() {
-        Some(h) if h.starts_with(MISS_HASH_PREFIX) => {
-            println!(
-                "active:     <unbuilt: {}>",
-                h.trim_start_matches(MISS_HASH_PREFIX)
-            );
-        }
-        Some(h) if h.starts_with(EMPTY_HASH_PREFIX) => {
-            println!("active:     <empty>");
-        }
-        Some(h) => println!("active:     {h}"),
-        None => println!("active:     <none>"),
+    )?;
+    let active = report.active_hash.as_deref().unwrap_or("<none>");
+    if let Some(key) = active.strip_prefix(MISS_HASH_PREFIX) {
+        writeln!(out, "active:     <unbuilt: {key}>")?;
+    } else if let Some(key) = active.strip_prefix(FAILED_HASH_PREFIX) {
+        writeln!(out, "active:     <failed: {key}>")?;
+    } else if active.starts_with(EMPTY_HASH_PREFIX) {
+        writeln!(out, "active:     <empty>")?;
+    } else {
+        writeln!(out, "active:     {active}")?;
     }
     if report.config_files.is_empty() {
-        println!("configs:    <none>");
+        writeln!(out, "configs:    <none>")?;
     } else {
-        println!("configs:");
+        writeln!(out, "configs:")?;
         for path in &report.config_files {
-            println!("  - {}", path.display());
+            writeln!(out, "  - {}", path.display())?;
         }
     }
-    if let Some(err) = &report.config_error {
-        println!("error:      {}", sanitize_terminal(err));
+    if let Some(ref err) = report.config_error {
+        writeln!(out, "error:      {}", sanitize_terminal(err))?;
+        write_out(&out)?;
         return Ok(ExitCode::FAILURE);
     }
-    Ok(ExitCode::SUCCESS)
+    print_out(&out)
 }
 
-fn print_summary(verb: &str, summary: &malm_engine::InstallSummary) {
+fn print_summary(verb: &str, summary: &malm_engine::InstallSummary) -> Result<ExitCode> {
+    let mut out = String::new();
     for pkg in &summary.packages {
-        println!(
+        writeln!(
+            out,
             "  {} {}@{} ({})",
             pkg.kind.key_prefix(),
             sanitize_terminal(&pkg.name),
             sanitize_terminal(&pkg.resolved_version),
             sanitize_terminal(&pkg.backend)
-        );
+        )?;
     }
-    println!("{verb} ({})", short_key(&summary.env_key));
+    writeln!(out, "{verb} ({})", short_key(&summary.env_key))?;
+    print_out(&out)
 }
 
 fn parse_specs(raw: &[String]) -> Result<Vec<PackageSpec>> {
@@ -639,7 +687,12 @@ fn current_env_map() -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
-fn spawn_with_patch(program: &str, args: &[String], patch: &EnvPatch) -> Result<ExitCode> {
+/// Runs `program` with `patch` applied on top of the current environment.
+///
+/// `__MALM_HASH` and `__MALM_DIFF` are inherited on purpose: they tell the hook in a subshell that
+/// the project env is already active, so it doesn't prepend the project's tools over the requested
+/// ones.
+fn run_with_patch(program: &OsStr, args: &[OsString], patch: &EnvPatch) -> Result<ExitCode> {
     let mut env_map = current_env_map()?;
     let (mutations, _) = compute_transition(&env_map, None, Some(patch));
     apply_mutations(&mut env_map, &mutations);
@@ -662,53 +715,47 @@ fn spawn_with_patch(program: &str, args: &[String], patch: &EnvPatch) -> Result<
         }
     }
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        // Replace `malm` directly with the target process so Ctrl-C / signals and exit codes
-        // behave identically to running the shell or command directly.
-        let err = command.exec();
-        if err.kind() == std::io::ErrorKind::NotFound {
-            eprintln!("malm: command not found: `{program}`");
-            Ok(ExitCode::from(127))
-        } else if err.kind() == std::io::ErrorKind::PermissionDenied {
-            eprintln!("malm: permission denied: `{program}`");
-            Ok(ExitCode::from(126))
-        } else {
-            Err(anyhow::Error::new(err).context(format!("failed to exec `{program}`")))
+    Ok(match run_command(&mut command) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("malm: failed to run `{}`: {err}", program.display());
+            // Same codes shells use, so callers can tell this apart from the program failing.
+            ExitCode::from(if err.kind() == ErrorKind::NotFound {
+                127
+            } else {
+                126
+            })
         }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let status = command
-            .status()
-            .with_context(|| format!("failed to spawn `{program}`"))?;
-
-        let code = status
-            .code()
-            .and_then(|c| u8::try_from(c).ok())
-            .map_or(ExitCode::FAILURE, ExitCode::from);
-        Ok(code)
-    }
+    })
 }
 
-fn resolve_in_path(program: &str, path_var: Option<&str>) -> PathBuf {
-    if program.contains('/') {
+/// Replaces malm with the command, so signals and exit statuses need no forwarding.
+#[cfg(unix)]
+fn run_command(command: &mut Command) -> io::Result<ExitCode> {
+    use std::os::unix::process::CommandExt as _;
+    Err(command.exec())
+}
+
+#[cfg(not(unix))]
+fn run_command(command: &mut Command) -> io::Result<ExitCode> {
+    let status = command.status()?;
+    Ok(status
+        .code()
+        .and_then(|code| u8::try_from(code).ok())
+        .map_or(ExitCode::FAILURE, ExitCode::from))
+}
+
+fn resolve_in_path(program: &OsStr, path_var: Option<&str>) -> PathBuf {
+    if program.as_encoded_bytes().contains(&b'/') {
         return PathBuf::from(program);
     }
-    if let Some(path_str) = path_var {
-        for dir in path_str.split(':') {
-            if dir.is_empty() {
-                continue;
-            }
-            let candidate = PathBuf::from(dir).join(program);
-            if is_executable_file(&candidate) {
-                return candidate;
-            }
-        }
-    }
-    PathBuf::from(program)
+    path_var
+        .unwrap_or_default()
+        .split(':')
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| Path::new(dir).join(program))
+        .find(|candidate| is_executable_file(candidate))
+        .unwrap_or_else(|| PathBuf::from(program))
 }
 
 #[cfg(unix)]

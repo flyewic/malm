@@ -1,4 +1,4 @@
-//! Enforces unidirectional crate layering.
+//! Enforces unidirectional crate layering and keeps `malm-core` free of I/O dependencies.
 #![expect(clippy::print_stdout, reason = "CLI output")]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,7 +6,18 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Result, bail};
-use cargo_metadata::MetadataCommand;
+use cargo_metadata::{DependencyKind, MetadataCommand};
+
+/// External crates `malm-core` may use. None of them performs I/O.
+const CORE_EXTERNAL_DEPS: &[&str] = &[
+    "base64",
+    "blake3",
+    "serde",
+    "serde_json",
+    "thiserror",
+    "toml",
+    "toml_edit",
+];
 
 pub(crate) fn run() -> Result<()> {
     let metadata = MetadataCommand::new().no_deps().exec()?;
@@ -37,6 +48,15 @@ pub(crate) fn run() -> Result<()> {
 
         for dep in &pkg.dependencies {
             let dep_name = dep.name.as_str();
+            if name == "malm-core"
+                && dep.kind != DependencyKind::Development
+                && !workspace_names.contains(dep_name)
+                && !CORE_EXTERNAL_DEPS.contains(&dep_name)
+            {
+                violations.push(format!(
+                    "`malm-core` must stay free of I/O: `{dep_name}` is not in CORE_EXTERNAL_DEPS"
+                ));
+            }
             if workspace_names.contains(dep_name) && !allowed_deps.contains(&dep_name) {
                 violations.push(format!(
                     "disallowed workspace dependency: `{name}` -> `{dep_name}`"

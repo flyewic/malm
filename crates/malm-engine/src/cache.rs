@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -10,13 +9,13 @@ use std::time::{Duration, SystemTime};
 use malm_core::env::EnvPatch;
 use malm_core::gc::ResolvedGcConfig;
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 
-use crate::discovery::discover_raw;
+use crate::discovery::{discover_global, discover_raw};
 use crate::paths::MalmPaths;
+use crate::write_atomic;
 
 /// Current on-disk cache schema version.
-pub const CACHE_SCHEMA_VERSION: u32 = 1;
+pub const CACHE_SCHEMA_VERSION: u32 = 2;
 
 /// Minimum age before `clean()` removes unreferenced temp files or GC root directories,
 /// protecting concurrent in-flight builds.
@@ -210,7 +209,7 @@ impl EnvCache {
         Some(cached)
     }
 
-    /// Atomically writes a [`CachedEnv`] to disk using `O_CREAT | O_EXCL` temp files.
+    /// Atomically writes a [`CachedEnv`] to disk using a unique temp file.
     ///
     /// # Errors
     ///
@@ -220,13 +219,12 @@ impl EnvCache {
         let target = self.entry_path(&cached.env_key);
         let bytes = serde_json::to_vec(cached)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let mut tmp = NamedTempFile::new_in(&self.envs_dir)?;
-        tmp.write_all(&bytes)?;
-        tmp.persist(&target).map_err(|e| e.error)?;
-        Ok(())
+        write_atomic(&target, &bytes)
     }
 
     /// Performs granular cleanup of cached environments, GC roots, and index files.
+    ///
+    /// Callers must keep other processes from building meanwhile.
     ///
     /// # Errors
     ///
@@ -479,10 +477,15 @@ fn is_project_stale(paths: &MalmPaths, config_paths: &[PathBuf], cached_key: &st
     if config_paths.iter().any(|p| !p.is_file()) {
         return true;
     }
-    let Some(primary_dir) = config_paths.last().and_then(|p| p.parent()) else {
+    let Some(primary) = config_paths.last() else {
         return true;
     };
-    match discover_raw(paths, primary_dir) {
+    let current = if *primary == paths.global_config_file() {
+        discover_global(paths)
+    } else {
+        discover_raw(paths, primary.parent().unwrap_or(primary))
+    };
+    match current {
         Ok(raw) => raw.env_key != cached_key,
         Err(_) => false,
     }
@@ -581,7 +584,7 @@ fn touch_mtime(path: &Path) {
     }
 }
 
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;

@@ -1,0 +1,55 @@
+# Replaces the root clippy.toml for this crate, so the shared keys are repeated here.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+max-fn-params-bools = 0
+enforce-iter-loop-reborrow = true
+avoid-breaking-exported-api = false
+future-size-threshold = 32768
+
+# malm-core performs no I/O (see AGENTS.md).
+disallowed-methods = [
+  "std::fs::canonicalize",
+  "std::fs::copy",
+  "std::fs::create_dir",
+  "std::fs::create_dir_all",
+  "std::fs::metadata",
+  "std::fs::read",
+  "std::fs::read_dir",
+  "std::fs::read_link",
+  "std::fs::read_to_string",
+  "std::fs::remove_dir",
+  "std::fs::remove_dir_all",
+  "std::fs::remove_file",
+  "std::fs::rename",
+  "std::fs::symlink_metadata",
+  "std::fs::write",
+  "std::env::current_dir",
+  "std::env::current_exe",
+  "std::env::set_current_dir",
+  "std::env::temp_dir",
+  "std::env::var",
+  "std::env::var_os",
+  "std::env::vars",
+  "std::env::vars_os",
+  "std::env::args",
+  "std::env::args_os",
+  "std::io::stdin",
+  "std::io::stdout",
+  "std::io::stderr",
+  "std::process::exit",
+  "std::time::SystemTime::now",
+  "std::time::Instant::now",
+]
+disallowed-types = [
+  "std::fs::File",
+  "std::fs::OpenOptions",
+  "std::net::TcpListener",
+  "std::net::TcpStream",
+  "std::net::UdpSocket",
+  "std::process::Command",
+]

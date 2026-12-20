@@ -666,6 +666,7 @@ dependencies = [
  "malm-backend-nix",
  "malm-core",
  "malm-engine",
+ "tempfile",
  "tracing-subscriber",
 ]
 

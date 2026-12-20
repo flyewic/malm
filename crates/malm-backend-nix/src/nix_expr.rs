@@ -8,6 +8,21 @@ use malm_core::env::EnvPatch;
 use malm_core::lockfile::{LockedPackage, PackageKind};
 use serde::Deserialize;
 
+/// Variables the generated shell computes for malm, mapped to the variables they feed.
+///
+/// `mkShellNoCC` alone puts all of stdenv (including a non-interactive `bash`) on `PATH` and gives
+/// a system compiler no include or link flags, so the expression computes the exact paths instead.
+const COMPUTED_PREPENDS: &[(&str, &[&str])] = &[
+    ("MALM_INCLUDE_PATH", &["CPATH"]),
+    // `ld` uses `LD_RUN_PATH` as the rpath when none is passed, so linked binaries also start.
+    ("MALM_LIBRARY_PATH", &["LIBRARY_PATH", "LD_RUN_PATH"]),
+    ("MALM_PKG_CONFIG_PATH", &["PKG_CONFIG_PATH"]),
+    ("MALM_PREFIX_PATH", &["CMAKE_PREFIX_PATH"]),
+];
+
+/// Holds the `bin` directories of the requested packages.
+const COMPUTED_BIN_PATH: &str = "MALM_BIN_PATH";
+
 /// Colon-separated environment variables propagated from `nix print-dev-env` for `[libraries]`.
 const PREPEND_VARS: &[&str] = &[
     "PKG_CONFIG_PATH",
@@ -19,6 +34,9 @@ const PREPEND_VARS: &[&str] = &[
     "C_INCLUDE_PATH",
     "CPLUS_INCLUDE_PATH",
     "CMAKE_PREFIX_PATH",
+    "CMAKE_INCLUDE_PATH",
+    "CMAKE_LIBRARY_PATH",
+    "NIXPKGS_CMAKE_PREFIX_PATH",
     "ACLOCAL_PATH",
     "GI_TYPELIB_PATH",
 ];
@@ -31,6 +49,14 @@ const SCALAR_VARS: &[&str] = &[
     "OPENSSL_DIR",
     "OPENSSL_INCLUDE_DIR",
     "OPENSSL_LIB_DIR",
+];
+
+/// Prefixes of the role markers that Nix's compiler and pkg-config wrappers need. Without them the
+/// wrappers ignore `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`, and `PKG_CONFIG_PATH_FOR_TARGET`.
+const WRAPPER_VAR_PREFIXES: &[&str] = &[
+    "NIX_CC_WRAPPER_TARGET_",
+    "NIX_BINTOOLS_WRAPPER_TARGET_",
+    "NIX_PKG_CONFIG_WRAPPER_TARGET_",
 ];
 
 /// Nixbase32 alphabet (`0-9`, `a-z` omitting `e`, `o`, `t`, `u`).
@@ -96,7 +122,9 @@ pub fn validate_store_path(path: &str) -> Result<(), BackendError> {
         || std::path::Path::new(rest)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("drv"))
-        || rest.bytes().any(|b| b.is_ascii_control())
+        || !rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
     {
         return Err(BackendError::Realize(format!(
             "invalid Nix store path `{path}`"
@@ -405,21 +433,58 @@ pub fn generate_mk_shell_expr(system: &str, refs: &[NixLockedRef]) -> Result<Str
     let mut expr = String::from("let\n");
     write_nixpkgs_bindings(&mut expr, system, &commits);
 
-    write_line(&mut expr, format_args!("in\npkgs_0.mkShellNoCC {{"));
-    write_line(&mut expr, format_args!("  packages = ["));
-    for r in refs.iter().filter(|r| r.kind == PackageKind::Tool) {
-        emit_ref_outputs(&mut expr, r, system, &commits)?;
-    }
-    write_line(&mut expr, format_args!("  ];"));
-
-    write_line(&mut expr, format_args!("  buildInputs = ["));
-    for r in refs.iter().filter(|r| r.kind == PackageKind::Library) {
-        emit_ref_outputs(&mut expr, r, system, &commits)?;
-    }
-    write_line(&mut expr, format_args!("  ];"));
-
-    expr.push_str("}\n");
+    expr.push_str("  lib = pkgs_0.lib;\n");
+    write_package_list(
+        &mut expr,
+        system,
+        "tools",
+        PackageKind::Tool,
+        refs,
+        &commits,
+    )?;
+    write_package_list(
+        &mut expr,
+        system,
+        "libraries",
+        PackageKind::Library,
+        refs,
+        &commits,
+    )?;
+    expr.push_str(MK_SHELL_BODY);
     Ok(expr)
+}
+
+/// Compiler wrappers don't ship `ar` and friends themselves, so their `bintools` join `PATH` too.
+const MK_SHELL_BODY: &str = r#"  bintoolsOf = p: lib.optional ((p.bintools or null) != null) p.bintools;
+in
+pkgs_0.mkShellNoCC {
+  packages = tools;
+  buildInputs = libraries;
+  MALM_BIN_PATH = lib.makeBinPath (tools ++ libraries ++ lib.concatMap bintoolsOf tools);
+  MALM_INCLUDE_PATH = lib.makeSearchPathOutput "dev" "include" libraries;
+  MALM_LIBRARY_PATH = lib.makeLibraryPath libraries;
+  MALM_PKG_CONFIG_PATH = lib.concatStringsSep ":" [
+    (lib.makeSearchPathOutput "dev" "lib/pkgconfig" libraries)
+    (lib.makeSearchPathOutput "dev" "share/pkgconfig" libraries)
+  ];
+  MALM_PREFIX_PATH = lib.concatMapStringsSep ":" (p: "${lib.getDev p}:${lib.getLib p}") libraries;
+}
+"#;
+
+fn write_package_list(
+    out: &mut String,
+    system: &str,
+    binding: &str,
+    kind: PackageKind,
+    refs: &[NixLockedRef],
+    commits: &[String],
+) -> Result<(), BackendError> {
+    write_line(out, format_args!("  {binding} = ["));
+    for r in refs.iter().filter(|r| r.kind == kind) {
+        emit_ref_outputs(out, r, system, commits)?;
+    }
+    write_line(out, format_args!("  ];"));
+    Ok(())
 }
 
 fn unique_commits(system: &str, refs: &[NixLockedRef]) -> Result<Vec<String>, BackendError> {
@@ -546,47 +611,73 @@ pub fn extract_dev_env_patch(json_bytes: &[u8]) -> Result<EnvPatch, BackendError
         BackendError::Realize(format!("failed parsing nix print-dev-env JSON: {e}"))
     })?;
 
-    let mut patch = EnvPatch::default();
+    let exported = |name: &str| {
+        parsed
+            .variables
+            .get(name)
+            .filter(|var| var.kind == "exported")
+            .and_then(|var| var.value.as_str())
+    };
 
-    if let Some(path_var) = parsed.variables.get("PATH")
-        && path_var.kind == "exported"
-        && let Some(path_str) = path_var.value.as_str()
-    {
-        for segment in path_str.split(':') {
-            if is_safe_store_subpath(segment) && !patch.path_prepend.iter().any(|p| p == segment) {
-                patch.path_prepend.push(segment.to_owned());
-            }
-        }
-    }
+    let mut patch = EnvPatch::default();
+    push_store_entries(&mut patch.path_prepend, exported(COMPUTED_BIN_PATH));
 
     for &var_name in PREPEND_VARS {
-        if let Some(var) = parsed.variables.get(var_name)
-            && var.kind == "exported"
-            && let Some(val) = var.value.as_str()
-        {
-            let entries: Vec<String> = val
-                .split(':')
-                .filter(|s| is_safe_store_subpath(s))
-                .map(ToOwned::to_owned)
-                .collect();
-            if !entries.is_empty() {
-                patch.env_prepend.insert(var_name.to_owned(), entries);
+        let slot = patch.env_prepend.entry(var_name.to_owned()).or_default();
+        push_store_entries(slot, exported(var_name));
+    }
+    for &(source, targets) in COMPUTED_PREPENDS {
+        for &target in targets {
+            let slot = patch.env_prepend.entry(target.to_owned()).or_default();
+            push_store_entries(slot, exported(source));
+        }
+    }
+    patch.env_prepend.retain(|_, entries| !entries.is_empty());
+
+    for &var_name in SCALAR_VARS {
+        if let Some(val) = exported(var_name) {
+            let cleaned = strip_shell_env_flags(val);
+            if !cleaned.is_empty() {
+                patch.env_set.insert(var_name.to_owned(), cleaned);
             }
         }
     }
 
-    for &var_name in SCALAR_VARS {
-        if let Some(var) = parsed.variables.get(var_name)
-            && var.kind == "exported"
-            && let Some(val) = var.value.as_str()
-            && !val.trim().is_empty()
-            && !val.bytes().any(|b| b.is_ascii_control())
+    for name in parsed.variables.keys() {
+        if WRAPPER_VAR_PREFIXES.iter().any(|p| name.starts_with(p))
+            && let Some(val) = exported(name)
         {
-            patch.env_set.insert(var_name.to_owned(), val.to_owned());
+            patch.env_set.insert(name.clone(), val.to_owned());
         }
     }
 
     Ok(patch)
+}
+
+fn push_store_entries(slot: &mut Vec<String>, value: Option<&str>) {
+    for entry in value.unwrap_or_default().split(':') {
+        if is_safe_store_subpath(entry) && !slot.iter().any(|e| e == entry) {
+            slot.push(entry.to_owned());
+        }
+    }
+}
+
+/// Drops flags that only describe the throwaway `nix-shell` derivation itself.
+fn strip_shell_env_flags(value: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for flag in value.split_whitespace() {
+        if flag.starts_with("-frandom-seed=") {
+            continue;
+        }
+        if flag.ends_with("-nix-shell-env/lib") || flag.ends_with("-nix-shell/lib") {
+            if kept.last() == Some(&"-rpath") {
+                kept.pop();
+            }
+            continue;
+        }
+        kept.push(flag);
+    }
+    kept.join(" ")
 }
 
 #[cfg(test)]
@@ -674,8 +765,8 @@ mod tests {
 
         let shell = generate_mk_shell_expr("x86_64-linux", &refs).unwrap();
         assert!(shell.contains("pkgs_0.mkShellNoCC"));
-        assert!(shell.contains("packages = ["));
-        assert!(shell.contains("buildInputs = ["));
+        assert!(shell.contains("tools = [\n    (pkgs_0.\"ripgrep\")\n  ];"));
+        assert!(shell.contains("libraries = [\n    (pkgs_1.\"openssl\")\n  ];"));
     }
 
     #[test]
@@ -696,6 +787,7 @@ mod tests {
             validate_store_path("/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-ripgrep.drv").is_err()
         );
         assert!(validate_store_path("--option").is_err());
+        assert!(validate_store_path("/nix/store/abc-rg:/tmp/evil").is_err());
         assert!(validate_store_path("/nix/store/../etc/passwd").is_err());
     }
 
@@ -703,15 +795,23 @@ mod tests {
     fn extracts_clean_dev_env_patch() {
         let sample = br#"{
             "variables": {
-                "PATH": {"type": "exported", "value": "/nix/store/aaa-rg/bin:/usr/bin:/nix/store/../../tmp/evil"},
+                "PATH": {"type": "exported", "value": "/nix/store/zzz-coreutils/bin:/usr/bin"},
+                "MALM_BIN_PATH": {"type": "exported", "value": "/nix/store/aaa-rg/bin:/nix/store/bbb-pkg/bin:/nix/store/../../tmp/evil"},
+                "MALM_INCLUDE_PATH": {"type": "exported", "value": "/nix/store/ssl-dev/include"},
+                "MALM_LIBRARY_PATH": {"type": "exported", "value": "/nix/store/ssl/lib"},
                 "PKG_CONFIG_PATH": {"type": "exported", "value": "/nix/store/ssl-dev/lib/pkgconfig:/usr/lib/pkgconfig"},
-                "NIX_CFLAGS_COMPILE": {"type": "exported", "value": "-isystem /nix/store/ssl-dev/include"},
+                "NIX_CFLAGS_COMPILE": {"type": "exported", "value": " -frandom-seed=abc -isystem /nix/store/ssl-dev/include"},
+                "NIX_LDFLAGS": {"type": "exported", "value": "-rpath /nix/store/abc-nix-shell-env/lib "},
+                "NIX_CC_WRAPPER_TARGET_HOST_x86_64_unknown_linux_gnu": {"type": "exported", "value": "1"},
                 "NIX_BUILD_TOP": {"type": "exported", "value": "/tmp/nix-build-noise"}
             }
         }"#;
 
         let patch = extract_dev_env_patch(sample).unwrap();
-        assert_eq!(patch.path_prepend, vec!["/nix/store/aaa-rg/bin"]);
+        assert_eq!(
+            patch.path_prepend,
+            vec!["/nix/store/aaa-rg/bin", "/nix/store/bbb-pkg/bin"]
+        );
         assert_eq!(
             patch.env_prepend["PKG_CONFIG_PATH"],
             vec!["/nix/store/ssl-dev/lib/pkgconfig"]
@@ -720,6 +820,13 @@ mod tests {
             patch.env_set["NIX_CFLAGS_COMPILE"],
             "-isystem /nix/store/ssl-dev/include"
         );
+        assert_eq!(patch.env_prepend["CPATH"], ["/nix/store/ssl-dev/include"]);
+        assert_eq!(patch.env_prepend["LIBRARY_PATH"], ["/nix/store/ssl/lib"]);
+        assert_eq!(
+            patch.env_set["NIX_CC_WRAPPER_TARGET_HOST_x86_64_unknown_linux_gnu"],
+            "1"
+        );
+        assert!(!patch.env_set.contains_key("NIX_LDFLAGS"));
         assert!(!patch.env_set.contains_key("NIX_BUILD_TOP"));
     }
 }

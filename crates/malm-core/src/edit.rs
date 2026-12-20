@@ -1,4 +1,4 @@
-//! In-place `malm.toml` edits that preserve comments, ordering, and formatting.
+//! In-place `malm.toml` edits that keep comments, ordering, and formatting.
 
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
@@ -48,7 +48,7 @@ fn set_one(table: &mut dyn TableLike, name: &str, spec: &ToolSpec) {
     };
 
     if let Some(existing) = table.get_mut(name) {
-        // Keep surrounding decorations, such as a trailing comment.
+        // Keep whatever surrounds the old value, such as a trailing comment.
         if let Some(old) = existing.as_value() {
             *new_value.decor_mut() = old.decor().clone();
         }
@@ -64,7 +64,7 @@ fn set_one(table: &mut dyn TableLike, name: &str, spec: &ToolSpec) {
 ///
 /// # Errors
 ///
-/// Returns [`ConfigError`] if `input` is not valid TOML.
+/// Returns [`ConfigError::TomlEdit`] if `input` is not valid TOML.
 pub fn remove_packages(
     input: &str,
     names: &[String],
@@ -120,40 +120,40 @@ FOO = "bar"
             ],
         )
         .unwrap();
-        assert!(out.contains("# project tools"));
-        assert!(out.contains("# why pinned"));
-        assert!(out.contains("fd = \"10\" # trailing note"));
-        assert!(out.contains("rg = \"latest\""));
+        assert!(out.contains("# project tools\n"));
+        assert!(out.contains("# why pinned\nfd = \"10\" # trailing note\n"));
+        assert!(out.contains("rg = \"latest\"\n"));
         let parsed = ConfigFile::from_toml_str(&out).unwrap();
-        assert_eq!(parsed.tools["fd"].version_str(), "10");
-        assert_eq!(parsed.tools["rg"].version_str(), "latest");
+        assert_eq!(parsed.tools.len(), 3);
     }
 
     #[test]
-    fn set_on_empty_input_creates_section() {
+    fn set_creates_missing_sections_and_detailed_entries() {
         let out = set_packages(
             "",
-            PackageKind::Tool,
-            &[("ripgrep".to_owned(), ToolSpec::Simple("15.2".to_owned()))],
+            PackageKind::Library,
+            &[(
+                "openssl".to_owned(),
+                ToolSpec::detailed("3".to_owned(), Some("nix".to_owned())),
+            )],
         )
         .unwrap();
-        assert!(out.contains("[tools]"));
-        assert!(out.contains("ripgrep = \"15.2\""));
         let parsed = ConfigFile::from_toml_str(&out).unwrap();
-        assert_eq!(parsed.tools["ripgrep"].version_str(), "15.2");
+        assert_eq!(parsed.libraries["openssl"].backend(), Some("nix"));
+        assert!(set_packages("tools = 1\n", PackageKind::Tool, &[]).is_err());
     }
 
     #[test]
-    fn remove_preserves_other_sections_and_reports_matches() {
-        let (out, removed) = remove_packages(
-            SAMPLE,
-            &["fd".to_owned(), "missing".to_owned()],
-            Some(PackageKind::Tool),
-        )
-        .unwrap();
-        assert_eq!(removed, vec!["fd".to_owned()]);
-        assert!(!out.contains("fd ="));
-        assert!(out.contains("FOO = \"bar\""));
-        assert!(out.contains("node ="));
+    fn remove_reports_only_declared_names() {
+        let (out, removed) =
+            remove_packages(SAMPLE, &["node".to_owned(), "nope".to_owned()], None).unwrap();
+        assert_eq!(removed, vec!["node"]);
+        assert!(out.contains("# why pinned\nfd = \"9\" # trailing note\n"));
+        assert!(!out.contains("node"));
+
+        let (unchanged, none) =
+            remove_packages(SAMPLE, &["fd".to_owned()], Some(PackageKind::Library)).unwrap();
+        assert_eq!(none, Vec::<String>::new());
+        assert_eq!(unchanged, SAMPLE);
     }
 }

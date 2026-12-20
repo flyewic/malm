@@ -52,6 +52,11 @@ impl MalmPaths {
     pub fn gcroots_dir(&self) -> PathBuf {
         self.cache_dir.join("gcroots")
     }
+
+    /// Directory storing lock files that serialize concurrent malm processes.
+    pub fn locks_dir(&self) -> PathBuf {
+        self.cache_dir.join("locks")
+    }
 }
 
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {

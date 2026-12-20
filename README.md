@@ -8,7 +8,6 @@ Fast, Nix-backed dev environment manager with pluggable backends.
 # malm.toml
 [settings]
 default_backend = "nix"
-auto_build = false
 
 [tools]
 ripgrep = "15.2"
@@ -35,6 +34,21 @@ eval "$(malm activate bash)"
 malm activate fish | source
 ```
 
+### Building environments
+
+malm never builds or applies a project's environment on its own. `cd` into a project, look at its
+`malm.toml`, and run `malm install`. After the files change, run it again.
+
+To build automatically instead, set `auto_build = true` under `[settings]` in the global
+`~/.config/malm/config.toml`. Every `malm.toml` you `cd` into then takes effect without asking, so think
+twice if you clone repos you don't trust. Projects can't turn this on themselves.
+
+### `[env]` limits
+
+Names that shells reserve (`path`, `UID`, ...) or that can hijack programs (`PATH`, `LD_PRELOAD`, ...) are
+rejected. malm restores the previous value of exported variables when you leave a project, but it can't
+see unexported shell variables with the same name, so those are lost.
+
 Common commands:
 
 ```sh
@@ -46,6 +60,7 @@ malm shell node@22
 malm x ripgrep@15.2 -- rg --version
 malm search ripgrep
 malm versions ripgrep
+malm cache gc
 malm clean --dry-run
 malm clean --older-than 30d --ephemeral --ignore ~/Projects/malm
 ```
