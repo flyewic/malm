@@ -386,7 +386,7 @@ impl EffectiveSpec {
             self.files.clone_from(files);
         }
         if let Some(checksum) = &ov.checksum {
-            self.checksum = Some(checksum.clone());
+            merge_checksum(&mut self.checksum, checksum);
         }
     }
 
@@ -419,8 +419,31 @@ impl EffectiveSpec {
             self.files.clone_from(files);
         }
         if let Some(checksum) = &ov.checksum {
-            self.checksum = Some(checksum.clone());
+            merge_checksum(&mut self.checksum, checksum);
         }
+    }
+}
+
+fn merge_checksum(target: &mut Option<AquaChecksum>, patch: &AquaChecksum) {
+    match target {
+        Some(existing) => {
+            if patch.checksum_type.is_some() {
+                existing.checksum_type.clone_from(&patch.checksum_type);
+            }
+            if patch.url.is_some() {
+                existing.url.clone_from(&patch.url);
+            }
+            if patch.asset.is_some() {
+                existing.asset.clone_from(&patch.asset);
+            }
+            if patch.algorithm.is_some() {
+                existing.algorithm.clone_from(&patch.algorithm);
+            }
+            if patch.enabled.is_some() {
+                existing.enabled = patch.enabled;
+            }
+        }
+        None => *target = Some(patch.clone()),
     }
 }
 
@@ -451,8 +474,19 @@ pub(crate) fn render_asset(
     if !base_matches {
         let mut matched = false;
         for ov in &pkg.version_overrides {
+            let ov_prefix = ov
+                .version_prefix
+                .as_deref()
+                .or(pkg.version_prefix.as_deref())
+                .unwrap_or("");
+            let ov_stripped = tag.strip_prefix(ov_prefix).unwrap_or(tag);
+            let ov_ctx = ConstraintCtx {
+                raw: tag,
+                stripped: ov_stripped,
+                semver: ov_stripped.trim_start_matches('v'),
+            };
             let constraint = ov.version_constraint.as_deref().unwrap_or("true");
-            if eval_constraint(constraint, &ctx)? {
+            if eval_constraint(constraint, &ov_ctx)? {
                 spec.apply_version_override(ov);
                 matched = true;
                 break;
@@ -520,11 +554,7 @@ pub(crate) fn render_asset(
     let (url, asset_name) =
         render_download_url(&spec, &vars, owner, repo, tag, &pkg.canonical_name())?;
     effective_format = infer_format(&effective_format, &asset_name);
-    let ext_suffix = format!(".{effective_format}");
-    let asset_without_ext = asset_name
-        .strip_suffix(&ext_suffix)
-        .unwrap_or(&asset_name)
-        .to_owned();
+    let asset_without_ext = strip_archive_ext(&asset_name, &effective_format);
     let asset_vars = TemplateVars {
         version: tag,
         semver,
@@ -617,6 +647,26 @@ fn render_download_url(
     }
 }
 
+fn strip_archive_ext(asset_name: &str, effective_format: &str) -> String {
+    let lower = asset_name.to_ascii_lowercase();
+    if effective_format == "tar.gz" {
+        for suffix in [".tar.gz", ".tgz"] {
+            if lower.ends_with(suffix)
+                && let Some(prefix) = asset_name.get(..asset_name.len() - suffix.len())
+            {
+                return prefix.to_owned();
+            }
+        }
+    }
+    let ext_suffix = format!(".{effective_format}");
+    if lower.ends_with(&ext_suffix.to_ascii_lowercase())
+        && let Some(prefix) = asset_name.get(..asset_name.len() - ext_suffix.len())
+    {
+        return prefix.to_owned();
+    }
+    asset_name.to_owned()
+}
+
 fn infer_format(declared: &str, asset_name: &str) -> String {
     if !declared.is_empty() && declared != "raw" {
         return declared.to_owned();
@@ -686,7 +736,11 @@ fn render_checksum_spec(
                 "unsupported Aqua checksum type `{other}` for `{package_name}`"
             )));
         }
-        None => None,
+        None => {
+            return Err(BackendError::Index(format!(
+                "Aqua checksum for `{package_name}` is enabled but missing `type`"
+            )));
+        }
     };
     Ok((url, algo))
 }
@@ -832,21 +886,24 @@ fn eval_template_call(
     v: &TemplateVars<'_>,
     piped: Option<&str>,
 ) -> Result<String, String> {
-    let (name, arg_tokens): (&str, Vec<&str>) = if let Some(open) = expr.find('(') {
-        let name = expr.get(..open).unwrap_or("").trim();
-        let Some(inner) = expr.get(open + 1..).and_then(|s| s.strip_suffix(')')) else {
-            return Err("unclosed function call".to_owned());
-        };
-        (name, split_go_args(inner))
+    let expr = expr.trim();
+    if let Some(inner) = expr.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        return eval_template_expr(inner, v);
+    }
+    let tokens = split_go_args(expr);
+    let Some((raw_name, rest)) = tokens.split_first() else {
+        return Err("empty function call".to_owned());
+    };
+    let (name, arg_tokens): (&str, Vec<&str>) = if rest.is_empty()
+        && let Some(open) = raw_name.find('(')
+        && let Some(inner) = raw_name.get(open + 1..).and_then(|s| s.strip_suffix(')'))
+    {
+        (
+            raw_name.get(..open).unwrap_or("").trim(),
+            split_go_args(inner),
+        )
     } else {
-        let tokens = split_go_args(expr);
-        let Some((name, rest)) = tokens
-            .split_first()
-            .map(|(name, rest)| (*name, rest.to_vec()))
-        else {
-            return Err("empty function call".to_owned());
-        };
-        (name, rest)
+        (*raw_name, rest.to_vec())
     };
     let mut values: Vec<String> = arg_tokens
         .iter()
@@ -961,6 +1018,9 @@ fn split_go_args(inner: &str) -> Vec<&str> {
 
 fn resolve_template_arg(arg: &str, v: &TemplateVars<'_>) -> Result<String, String> {
     let arg = arg.trim();
+    if let Some(inner) = arg.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        return eval_template_expr(inner, v);
+    }
     if arg.starts_with('"') {
         return parse_quoted(arg).ok_or_else(|| "invalid string literal".to_owned());
     }
@@ -1227,7 +1287,29 @@ fn version_matches(ctx: &ConstraintCtx<'_>, rhs: &str) -> bool {
 }
 
 fn compare_semver(version: &str, comparator: &str) -> Result<bool, BackendError> {
-    let comparator = comparator.trim();
+    let clauses: Vec<&str> = comparator
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clauses.is_empty() {
+        return Err(BackendError::Index(format!(
+            "invalid Aqua semver comparator `{comparator}`"
+        )));
+    }
+    let candidate = ParsedVersion::parse(version.trim().trim_start_matches('v'));
+    for clause in clauses {
+        if !compare_semver_clause(&candidate, clause)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn compare_semver_clause(
+    candidate: &ParsedVersion,
+    comparator: &str,
+) -> Result<bool, BackendError> {
     let (op, bound) = if let Some(rest) = comparator.strip_prefix("<=") {
         ("<=", rest)
     } else if let Some(rest) = comparator.strip_prefix(">=") {
@@ -1245,24 +1327,44 @@ fn compare_semver(version: &str, comparator: &str) -> Result<bool, BackendError>
     } else {
         ("==", comparator)
     };
-    let bound = bound.trim();
+    let bound = bound.trim().trim_start_matches('v');
     if bound.is_empty() {
         return Err(BackendError::Index(format!(
             "invalid Aqua semver comparator `{comparator}`"
         )));
     }
-    let candidate = ParsedVersion::parse(version);
     let target = ParsedVersion::parse(bound);
+    let ord = cmp_semver_normalized(candidate, &target);
     let matches = match op {
-        "<=" => candidate <= target,
-        ">=" => candidate >= target,
-        "<" => candidate < target,
-        ">" => candidate > target,
-        "==" => candidate == target,
-        "!=" => candidate != target,
+        "<=" => ord.is_le(),
+        ">=" => ord.is_ge(),
+        "<" => ord.is_lt(),
+        ">" => ord.is_gt(),
+        "==" => ord.is_eq(),
+        "!=" => ord.is_ne(),
         _ => false,
     };
     Ok(matches)
+}
+
+/// Compares two parsed versions semantically (zero-padded numeric tuples + prerelease/patch)
+/// without `ParsedVersion`'s raw-string tie-breaker.
+fn cmp_semver_normalized(a: &ParsedVersion, b: &ParsedVersion) -> std::cmp::Ordering {
+    let max_len = a.numbers.len().max(b.numbers.len());
+    for idx in 0..max_len {
+        let lhs = a.numbers.get(idx).copied().unwrap_or(0);
+        let rhs = b.numbers.get(idx).copied().unwrap_or(0);
+        let ord = lhs.cmp(&rhs);
+        if ord.is_ne() {
+            return ord;
+        }
+    }
+    match (&a.prerelease, &b.prerelease) {
+        (None, None) => a.patch.cmp(&b.patch),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(lhs), Some(rhs)) => lhs.cmp(rhs),
+    }
 }
 
 fn eval_string_expr(expr: &str, ctx: &ConstraintCtx<'_>) -> Result<String, BackendError> {
@@ -1297,7 +1399,7 @@ fn eval_string_expr(expr: &str, ctx: &ConstraintCtx<'_>) -> Result<String, Backe
         .strip_prefix("trimSuffix(")
         .and_then(|s| s.strip_suffix(')'))
     {
-        let parts = split_top_level(inner, &[",", " "])
+        let parts = split_top_level(inner, &[","])
             .ok_or_else(|| BackendError::Index(format!("invalid Aqua trimSuffix call `{expr}`")))?;
         let (Some(value_expr), Some(suffix_raw)) = (parts.first(), parts.get(1)) else {
             return Err(BackendError::Index(format!(

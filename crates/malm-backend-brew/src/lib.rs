@@ -123,8 +123,11 @@ impl BrewBackend {
                 })?;
             if let Some(parent) = index_path.parent() {
                 fs::create_dir_all(parent)?;
+                let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+                std::io::Write::write_all(&mut tmp, text.as_bytes())?;
+                std::io::Write::flush(&mut tmp)?;
+                let _ignored = tmp.persist(&index_path);
             }
-            let _ignored = fs::write(&index_path, &text);
             text
         };
 
@@ -137,9 +140,20 @@ impl BrewBackend {
         let repo = bottle_url
             .strip_prefix("https://ghcr.io/v2/")
             .and_then(|rest| rest.split("/blobs/").next())
-            .map_or_else(|| format!("homebrew/core/{formula}"), ToOwned::to_owned);
-        let token_url =
-            format!("https://ghcr.io/token?service=ghcr.io&scope=repository:{repo}:pull");
+            .filter(|r| {
+                !r.is_empty()
+                    && r.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.')
+                    })
+            })
+            .map_or_else(
+                || format!("homebrew/core/{}", encode_formula_name(formula)),
+                ToOwned::to_owned,
+            );
+        let token_url = format!(
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:{}:pull",
+            encode_query_value(&repo)
+        );
         let mut resp = self.agent.get(&token_url).call().map_err(|err| {
             BackendError::Realize(format!("failed to obtain ghcr.io pull token: {err}"))
         })?;
@@ -232,6 +246,9 @@ impl BrewBackend {
                     err
                 }
             })?;
+            if formula.name != dep_name && !seen.insert(formula.name.clone()) {
+                continue;
+            }
             let (spec, tag) = Self::resolve_dependency_bottle(&formula, &dep_name)?;
             for child in declared_dependencies(&formula, &tag) {
                 if !seen.contains(&child) {
@@ -283,6 +300,8 @@ struct BrewFormula {
 struct BrewVariation {
     #[serde(default)]
     dependencies: Option<Vec<String>>,
+    #[serde(default)]
+    uses_from_macos: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -364,6 +383,10 @@ impl Backend for BrewBackend {
         Vec::new()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates formula, version, URL, sha256, bottle_tag, and dependency pins"
+    )]
     fn validate_locked(&self, pkg: &LockedPackage) -> Vec<BackendDiagnostic> {
         let mut diags = Vec::new();
         let formula = match pkg.backend_data.get("formula") {
@@ -432,6 +455,24 @@ impl Backend for BrewBackend {
                     pkg.name, pkg.name
                 ),
             )),
+        }
+
+        if let Some(tag) = pkg
+            .backend_data
+            .get("bottle_tag")
+            .and_then(toml::Value::as_str)
+            && !preferred_bottle_tags().contains(&tag)
+        {
+            diags.push(BackendDiagnostic::error(
+                "wrong_platform",
+                format!(
+                    "`{}` is locked for Homebrew bottle tag `{tag}`, which is incompatible with `{}-{}` (run `malm update {}`)",
+                    pkg.name,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    pkg.name
+                ),
+            ));
         }
 
         match pkg.backend_data.get("dependencies") {
@@ -587,13 +628,26 @@ impl Backend for BrewBackend {
     }
 
     fn realize(&self, req: &RealizeRequest<'_>) -> Result<RealizedEnv, BackendError> {
+        let allowed_tags = preferred_bottle_tags();
+        if allowed_tags.is_empty() {
+            return Err(BackendError::UnsupportedPlatform {
+                name: "brew".to_owned(),
+                version: String::new(),
+                system: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            });
+        }
+
         let brew_root = req.cache_dir.join("brew");
         fs::create_dir_all(&brew_root)?;
 
         let mut root_plans = Vec::with_capacity(req.packages.len());
         for pkg in req.packages {
             let spec = root_bottle_spec(pkg)?;
+            validate_bottle_tag_for_host(&pkg.name, &spec, allowed_tags)?;
             let deps = parse_dependency_specs(pkg)?;
+            for dep in &deps {
+                validate_bottle_tag_for_host(&dep.formula, dep, allowed_tags)?;
+            }
             root_plans.push(RootPlan {
                 kind: pkg.kind,
                 spec,
@@ -601,27 +655,72 @@ impl Backend for BrewBackend {
             });
         }
 
-        let all_specs = collect_bottle_specs(&root_plans);
-        let closure_key = closure_hash(&all_specs);
-        let _locks = lock_bottles(&brew_root, &all_specs, &closure_key)?;
-        for spec in &all_specs {
-            self.ensure_bottle_poured(&brew_root, spec, &closure_key)?;
+        let mut patch = EnvPatch::default();
+        let mut gc_roots = Vec::new();
+        let mut seen_gc_roots = BTreeSet::new();
+        let mut seen_path_entries = BTreeSet::new();
+        let mut seen_env_entries: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+
+        for plan in &root_plans {
+            let plan_specs = collect_bottle_specs(std::slice::from_ref(plan));
+            let closure_key = closure_hash(&plan_specs);
+            let _locks = lock_bottles(&brew_root, &plan_specs, &closure_key)?;
+            for spec in &plan_specs {
+                self.ensure_bottle_poured(&brew_root, spec, &closure_key)?;
+            }
+
+            let (prefix_map, prefix_by_sha) =
+                build_prefix_maps(&brew_root, &plan_specs, &closure_key)?;
+            for spec in &plan_specs {
+                if let Some(info) = prefix_by_sha.get(&spec.sha256) {
+                    relocate_bottle_once(&brew_root, info, &prefix_map)?;
+                }
+            }
+
+            append_plan_to_env(
+                &brew_root,
+                plan,
+                &prefix_by_sha,
+                &closure_key,
+                &mut patch,
+                &mut gc_roots,
+                &mut seen_gc_roots,
+                &mut seen_path_entries,
+                &mut seen_env_entries,
+            );
         }
 
-        let (prefix_map, prefix_by_sha) = build_prefix_maps(&brew_root, &all_specs, &closure_key)?;
-        for spec in &all_specs {
-            if let Some(info) = prefix_by_sha.get(&spec.sha256) {
-                relocate_bottle_once(info, &prefix_map)?;
+        #[cfg(target_os = "linux")]
+        if let Some(interp) = detect_host_linux_interp() {
+            let interp_path = PathBuf::from(interp);
+            if seen_gc_roots.insert(interp_path.clone()) {
+                gc_roots.push(interp_path);
             }
         }
 
-        Ok(build_realized_env(
-            &brew_root,
-            &root_plans,
-            &prefix_by_sha,
-            &closure_key,
-        ))
+        Ok(RealizedEnv { patch, gc_roots })
     }
+}
+
+fn validate_bottle_tag_for_host(
+    name: &str,
+    spec: &BottleSpec,
+    allowed_tags: &[&str],
+) -> Result<(), BackendError> {
+    if let Some(tag) = spec.bottle_tag.as_deref()
+        && !allowed_tags.contains(&tag)
+    {
+        return Err(BackendError::UnsupportedPlatform {
+            name: name.to_owned(),
+            version: spec.version_dir.clone().unwrap_or_default(),
+            system: format!(
+                "{}-{} (locked for bottle tag `{tag}`)",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        });
+    }
+    Ok(())
 }
 
 impl BrewBackend {
@@ -632,8 +731,12 @@ impl BrewBackend {
         closure_key: &str,
     ) -> Result<(), BackendError> {
         let pkg_dir = bottle_cache_dir(brew_root, &spec.sha256, closure_key);
-        if pkg_dir.is_dir() {
+        if pkg_dir.join(RELOCATION_MARKER).is_file() {
             return Ok(());
+        }
+        if pkg_dir.exists() {
+            // Interrupted or half-relocated pour: remove cleanly before re-extracting.
+            let _ignored = fs::remove_dir_all(&pkg_dir);
         }
 
         let token = if spec.url.starts_with("https://ghcr.io/") {
@@ -777,88 +880,82 @@ fn build_prefix_maps(
     Ok((prefix_map, prefix_by_sha))
 }
 
-fn build_realized_env(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "accumulates realized env across per-root bottle closures"
+)]
+fn append_plan_to_env(
     brew_root: &Path,
-    root_plans: &[RootPlan],
+    plan: &RootPlan,
     prefix_by_sha: &PrefixBySha,
     closure_key: &str,
-) -> RealizedEnv {
-    let mut patch = EnvPatch::default();
-    let mut gc_roots = Vec::new();
-    let mut seen_gc_roots = BTreeSet::new();
-    let mut seen_path_entries = BTreeSet::new();
-    let mut seen_env_entries: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
-
-    for plan in root_plans {
-        let Some(root_info) = prefix_by_sha.get(&plan.spec.sha256) else {
-            continue;
-        };
-        for spec in std::iter::once(&plan.spec).chain(plan.deps.iter()) {
-            let dir = bottle_cache_dir(brew_root, &spec.sha256, closure_key);
-            if seen_gc_roots.insert(dir.clone()) {
-                gc_roots.push(dir);
-            }
-            if let Some(info) = prefix_by_sha.get(&spec.sha256) {
-                let bin_dir = info.prefix.join("bin");
-                if bin_dir.is_dir() && seen_path_entries.insert(bin_dir.clone()) {
-                    patch.path_prepend.push(bin_dir.display().to_string());
-                }
-            }
+    patch: &mut EnvPatch,
+    gc_roots: &mut Vec<PathBuf>,
+    seen_gc_roots: &mut BTreeSet<PathBuf>,
+    seen_path_entries: &mut BTreeSet<PathBuf>,
+    seen_env_entries: &mut BTreeMap<String, BTreeSet<PathBuf>>,
+) {
+    let Some(root_info) = prefix_by_sha.get(&plan.spec.sha256) else {
+        return;
+    };
+    for spec in std::iter::once(&plan.spec).chain(plan.deps.iter()) {
+        let dir = bottle_cache_dir(brew_root, &spec.sha256, closure_key);
+        if seen_gc_roots.insert(dir.clone()) {
+            gc_roots.push(dir);
         }
-
-        if plan.kind == PackageKind::Library {
-            let mut closure_infos: Vec<&PrefixInfo> = vec![root_info];
-            for dep in &plan.deps {
-                if let Some(info) = prefix_by_sha.get(&dep.sha256)
-                    && !closure_infos
-                        .iter()
-                        .any(|existing| existing.prefix == info.prefix)
-                {
-                    closure_infos.push(info);
-                }
-            }
-            for info in closure_infos {
-                push_env_prepend_dir(
-                    &mut patch,
-                    &mut seen_env_entries,
-                    "PKG_CONFIG_PATH",
-                    &info.prefix.join("lib").join("pkgconfig"),
-                );
-                push_env_prepend_dir(
-                    &mut patch,
-                    &mut seen_env_entries,
-                    "PKG_CONFIG_PATH",
-                    &info.prefix.join("share").join("pkgconfig"),
-                );
-                push_env_prepend_dir(
-                    &mut patch,
-                    &mut seen_env_entries,
-                    "CPATH",
-                    &info.prefix.join("include"),
-                );
-                push_env_prepend_dir(
-                    &mut patch,
-                    &mut seen_env_entries,
-                    "LIBRARY_PATH",
-                    &info.prefix.join("lib"),
-                );
-                push_env_prepend_dir(
-                    &mut patch,
-                    &mut seen_env_entries,
-                    "LD_RUN_PATH",
-                    &info.prefix.join("lib"),
-                );
-                push_env_prepend_dir(
-                    &mut patch,
-                    &mut seen_env_entries,
-                    "CMAKE_PREFIX_PATH",
-                    &info.prefix,
-                );
-            }
+    }
+    if plan.kind == PackageKind::Tool {
+        let bin_dir = root_info.prefix.join("bin");
+        if bin_dir.is_dir() && seen_path_entries.insert(bin_dir.clone()) {
+            patch.path_prepend.push(bin_dir.display().to_string());
         }
     }
 
-    RealizedEnv { patch, gc_roots }
+    if plan.kind == PackageKind::Library {
+        let mut closure_infos: Vec<&PrefixInfo> = vec![root_info];
+        for dep in &plan.deps {
+            if let Some(info) = prefix_by_sha.get(&dep.sha256)
+                && !closure_infos
+                    .iter()
+                    .any(|existing| existing.prefix == info.prefix)
+            {
+                closure_infos.push(info);
+            }
+        }
+        for info in closure_infos {
+            push_env_prepend_dir(
+                patch,
+                seen_env_entries,
+                "PKG_CONFIG_PATH",
+                &info.prefix.join("lib").join("pkgconfig"),
+            );
+            push_env_prepend_dir(
+                patch,
+                seen_env_entries,
+                "PKG_CONFIG_PATH",
+                &info.prefix.join("share").join("pkgconfig"),
+            );
+            push_env_prepend_dir(
+                patch,
+                seen_env_entries,
+                "CPATH",
+                &info.prefix.join("include"),
+            );
+            push_env_prepend_dir(
+                patch,
+                seen_env_entries,
+                "LIBRARY_PATH",
+                &info.prefix.join("lib"),
+            );
+            push_env_prepend_dir(
+                patch,
+                seen_env_entries,
+                "LD_RUN_PATH",
+                &info.prefix.join("lib"),
+            );
+            push_env_prepend_dir(patch, seen_env_entries, "CMAKE_PREFIX_PATH", &info.prefix);
+        }
+    }
 }
 
 fn bottle_version_dir(stable: &str, revision: u32) -> String {
@@ -880,12 +977,12 @@ fn is_safe_path_component(value: &str) -> bool {
 
 fn is_build_only_tag(value: &serde_json::Value) -> bool {
     match value {
-        serde_json::Value::String(tag) => matches!(tag.as_str(), "build" | "test"),
+        serde_json::Value::String(tag) => matches!(tag.as_str(), "build" | "test" | "optional"),
         serde_json::Value::Array(tags) => !tags.is_empty() && tags.iter().all(is_build_only_tag),
-        serde_json::Value::Bool(enabled) => *enabled,
-        serde_json::Value::Null | serde_json::Value::Number(_) | serde_json::Value::Object(_) => {
-            false
-        }
+        serde_json::Value::Bool(_)
+        | serde_json::Value::Null
+        | serde_json::Value::Number(_)
+        | serde_json::Value::Object(_) => false,
     }
 }
 
@@ -898,13 +995,15 @@ fn declared_dependencies(formula: &BrewFormula, bottle_tag: &str) -> Vec<String>
     } else {
         bottle_tag
     };
-    let mut deps = formula
-        .variations
-        .get(variation_key)
-        .and_then(|variation| variation.dependencies.clone())
+    let variation = formula.variations.get(variation_key);
+    let mut deps = variation
+        .and_then(|v| v.dependencies.clone())
         .unwrap_or_else(|| formula.dependencies.clone());
     if cfg!(target_os = "linux") {
-        for entry in &formula.uses_from_macos {
+        let macos_deps = variation
+            .and_then(|v| v.uses_from_macos.as_deref())
+            .unwrap_or(&formula.uses_from_macos);
+        for entry in macos_deps {
             match entry {
                 serde_json::Value::String(name) => deps.push(name.clone()),
                 serde_json::Value::Object(map) => {
@@ -1128,6 +1227,18 @@ fn validate_dependency_pin(owner: &str, table: &toml::Table, diags: &mut Vec<Bac
             format!("dependency `{label}` of `{owner}` is missing pinned sha256 in malm.lock"),
         )),
     }
+    if let Some(tag) = table.get("bottle_tag").and_then(toml::Value::as_str)
+        && !preferred_bottle_tags().contains(&tag)
+    {
+        diags.push(BackendDiagnostic::error(
+            "wrong_platform",
+            format!(
+                "dependency `{label}` of `{owner}` is locked for bottle tag `{tag}`, incompatible with `{}-{}`",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        ));
+    }
 }
 
 fn resolve_extracted_prefix(pkg_dir: &Path, spec: &BottleSpec) -> Result<PathBuf, BackendError> {
@@ -1203,29 +1314,27 @@ fn ensure_compat_symlink(link: &Path, target: &Path) -> Result<(), BackendError>
     Ok(())
 }
 
-fn short_alias_path(target: &Path, total_len: usize) -> Result<Option<PathBuf>, BackendError> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return Ok(None);
-    };
-    short_alias_in_home(&home, target, total_len)
-}
-
-fn short_alias_in_home(
-    home: &Path,
+fn short_alias_in_dir(
+    alias_root: &Path,
     target: &Path,
     total_len: usize,
 ) -> Result<Option<PathBuf>, BackendError> {
-    let home_len = home.as_os_str().as_encoded_bytes().len();
-    let Some(hex_len) = total_len.checked_sub(home_len.saturating_add(2)) else {
+    let root_bytes = alias_root.as_os_str().as_encoded_bytes();
+    let root_len = if root_bytes.ends_with(b"/") {
+        root_bytes.len().saturating_sub(1)
+    } else {
+        root_bytes.len()
+    };
+    let Some(hex_len) = total_len.checked_sub(root_len.saturating_add(2)) else {
         return Ok(None);
     };
     if hex_len == 0 || hex_len > 64 {
         return Ok(None);
     }
-    let attempts = if hex_len >= 12 {
+    let attempts = if hex_len >= 3 {
         4096usize
     } else {
-        (1usize << hex_len).min(4096)
+        16usize.saturating_pow(u32::try_from(hex_len).unwrap_or(3))
     };
     for counter in 0..attempts {
         let mut hasher = blake3::Hasher::new();
@@ -1233,7 +1342,7 @@ fn short_alias_in_home(
         hasher.update(&counter.to_le_bytes());
         let hex = hasher.finalize().to_hex().to_string();
         let suffix: String = hex.chars().take(hex_len).collect();
-        let candidate = home.join(format!(".{suffix}"));
+        let candidate = alias_root.join(format!(".{suffix}"));
         if candidate.as_os_str().as_encoded_bytes().len() != total_len {
             return Ok(None);
         }
@@ -1246,10 +1355,17 @@ fn short_alias_in_home(
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(target, &candidate)?;
+                match std::os::unix::fs::symlink(target, &candidate) {
+                    Ok(()) => return Ok(Some(candidate)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if fs::read_link(&candidate).ok().as_deref() == Some(target) {
+                            return Ok(Some(candidate));
+                        }
+                    }
+                    Err(e) => return Err(BackendError::Io(e)),
+                }
                 #[cfg(not(unix))]
                 return Ok(None);
-                return Ok(Some(candidate));
             }
             Err(err) => return Err(BackendError::Io(err)),
         }
@@ -1258,6 +1374,7 @@ fn short_alias_in_home(
 }
 
 fn relocate_bottle_once(
+    brew_root: &Path,
     info: &PrefixInfo,
     prefixes: &BTreeMap<String, PrefixInfo>,
 ) -> Result<(), BackendError> {
@@ -1266,12 +1383,13 @@ fn relocate_bottle_once(
         return Ok(());
     }
     prepare_prefix_compat_links(info, prefixes)?;
-    relocate_tree(&info.prefix, info, prefixes)?;
-    let _ignored = fs::write(&marker, b"v2\n");
+    relocate_tree(brew_root, &info.prefix, info, prefixes)?;
+    fs::write(&marker, b"v2\n")?;
     Ok(())
 }
 
 fn relocate_tree(
+    brew_root: &Path,
     dir: &Path,
     own: &PrefixInfo,
     prefixes: &BTreeMap<String, PrefixInfo>,
@@ -1279,6 +1397,10 @@ fn relocate_tree(
     let entries = fs::read_dir(dir)?;
     for entry in entries {
         let entry = entry?;
+        let file_name = entry.file_name();
+        if file_name == ".brew" || file_name == "INSTALL_RECEIPT.json" {
+            continue;
+        }
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
         let file_type = meta.file_type();
@@ -1286,7 +1408,7 @@ fn relocate_tree(
             continue;
         }
         if file_type.is_dir() {
-            relocate_tree(&path, own, prefixes)?;
+            relocate_tree(brew_root, &path, own, prefixes)?;
             continue;
         }
         if !file_type.is_file() {
@@ -1298,13 +1420,13 @@ fn relocate_tree(
         let n = file.read(&mut magic)?;
         drop(file);
         if n == 4 && magic == *b"\x7fELF" {
-            patch_elf_file(&path, own, prefixes)?;
+            patch_elf_file(brew_root, &path, own, prefixes)?;
         } else if meta.len() <= MAX_RELOCATE_TEXT_BYTES {
             let bytes = fs::read(&path)?;
             if let Ok(text) = String::from_utf8(bytes)
                 && (text.contains("@@HOMEBREW") || text.contains(LINUXBREW_PREFIX))
             {
-                let rewritten = rewrite_placeholders(&text, own, prefixes)?;
+                let rewritten = rewrite_placeholders(&text, own, prefixes);
                 if rewritten != text {
                     write_preserving_mode(&path, rewritten.as_bytes())?;
                 }
@@ -1318,7 +1440,7 @@ fn rewrite_placeholders(
     text: &str,
     own: &PrefixInfo,
     prefixes: &BTreeMap<String, PrefixInfo>,
-) -> Result<String, BackendError> {
+) -> String {
     let mut out = text.to_owned();
     for (formula, info) in prefixes {
         let prefix_str = info.prefix.display().to_string();
@@ -1362,23 +1484,15 @@ fn rewrite_placeholders(
             out = replace_token_prefix(&out, &needle, &replacement);
         }
     }
-    if out.contains("@@HOMEBREW_PERL@@") {
-        let perl = find_formula_prefix(prefixes, &["perl"]).ok_or_else(|| {
-            BackendError::Realize(format!(
-                "cannot relocate `@@HOMEBREW_PERL@@` in `{}` without a pinned perl dependency",
-                own.prefix.display()
-            ))
-        })?;
+    if out.contains("@@HOMEBREW_PERL@@")
+        && let Some(perl) = find_formula_prefix(prefixes, &["perl"])
+    {
         let perl_path = perl.prefix.join("bin").join("perl");
         out = out.replace("@@HOMEBREW_PERL@@", &perl_path.display().to_string());
     }
-    if out.contains("@@HOMEBREW_JAVA@@") {
-        let java = find_formula_prefix(prefixes, &["openjdk", "java"]).ok_or_else(|| {
-            BackendError::Realize(format!(
-                "cannot relocate `@@HOMEBREW_JAVA@@` in `{}` without a pinned Java dependency",
-                own.prefix.display()
-            ))
-        })?;
+    if out.contains("@@HOMEBREW_JAVA@@")
+        && let Some(java) = find_formula_prefix(prefixes, &["openjdk", "java"])
+    {
         let bundle_home = java
             .prefix
             .join("libexec")
@@ -1401,7 +1515,7 @@ fn rewrite_placeholders(
     out = out.replace("@@HOMEBREW_PREFIX@@", &own_prefix);
     out = out.replace("@@HOMEBREW_CELLAR@@", &own_pkg_dir);
     out = out.replace("@@HOMEBREW_REPOSITORY@@", &own_prefix);
-    Ok(out.replace(LINUXBREW_PREFIX, &own_prefix))
+    out.replace(LINUXBREW_PREFIX, &own_prefix)
 }
 
 fn find_formula_prefix<'a>(
@@ -1443,16 +1557,12 @@ fn replace_token_prefix(haystack: &str, needle: &str, replacement: &str) -> Stri
     out
 }
 
-fn rewrite_rpath(
-    rpath: &str,
-    own: &PrefixInfo,
-    prefixes: &BTreeMap<String, PrefixInfo>,
-) -> Result<String, BackendError> {
+fn rewrite_rpath(rpath: &str, own: &PrefixInfo, prefixes: &BTreeMap<String, PrefixInfo>) -> String {
     let mut parts = Vec::new();
     for part in rpath.split(':').filter(|part| !part.is_empty()) {
-        parts.push(rewrite_placeholders(part, own, prefixes)?);
+        parts.push(rewrite_placeholders(part, own, prefixes));
     }
-    Ok(parts.join(":"))
+    parts.join(":")
 }
 
 fn augment_rpath(rpath: &str, own: &PrefixInfo, prefixes: &BTreeMap<String, PrefixInfo>) -> String {
@@ -1481,6 +1591,7 @@ fn augment_rpath(rpath: &str, own: &PrefixInfo, prefixes: &BTreeMap<String, Pref
 
 #[cfg(target_os = "linux")]
 fn patch_elf_file(
+    brew_root: &Path,
     path: &Path,
     own: &PrefixInfo,
     prefixes: &BTreeMap<String, PrefixInfo>,
@@ -1492,13 +1603,14 @@ fn patch_elf_file(
     if mode & 0o200 == 0 {
         fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200))?;
     }
-    let result = patch_elf_file_inner(path, own, prefixes);
+    let result = patch_elf_file_inner(brew_root, path, own, prefixes);
     let _ignored = fs::set_permissions(path, fs::Permissions::from_mode(mode));
     result
 }
 
 #[cfg(not(target_os = "linux"))]
 fn patch_elf_file(
+    _brew_root: &Path,
     _path: &Path,
     _own: &PrefixInfo,
     _prefixes: &BTreeMap<String, PrefixInfo>,
@@ -1508,6 +1620,7 @@ fn patch_elf_file(
 
 #[cfg(target_os = "linux")]
 fn patch_elf_file_inner(
+    brew_root: &Path,
     path: &Path,
     own: &PrefixInfo,
     prefixes: &BTreeMap<String, PrefixInfo>,
@@ -1530,7 +1643,7 @@ fn patch_elf_file_inner(
     if rpath_out.status.success() {
         let raw = String::from_utf8_lossy(&rpath_out.stdout).trim().to_owned();
         if raw.contains("@@HOMEBREW") || raw.contains(LINUXBREW_PREFIX) {
-            let rewritten = rewrite_rpath(&raw, own, prefixes)?;
+            let rewritten = rewrite_rpath(&raw, own, prefixes);
             let final_rpath = augment_rpath(&rewritten, own, prefixes);
             let set_out = run_patchelf(path, &["--force-rpath", "--set-rpath", &final_rpath])?;
             if !set_out.status.success() {
@@ -1565,12 +1678,13 @@ fn patch_elf_file_inner(
         }
     }
 
-    relocate_elf_embedded_strings(path, own, prefixes)?;
+    relocate_elf_embedded_strings(brew_root, path, own, prefixes)?;
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn relocate_elf_embedded_strings(
+    brew_root: &Path,
     path: &Path,
     own: &PrefixInfo,
     prefixes: &PrefixMap,
@@ -1583,22 +1697,14 @@ fn relocate_elf_embedded_strings(
         ("@@HOMEBREW_LIBRARY@@", own.prefix.clone()),
         (LINUXBREW_PREFIX, own.prefix.clone()),
     ];
-    if bytes_contains(&bytes, b"@@HOMEBREW_PERL@@") {
-        let perl = find_formula_prefix(prefixes, &["perl"]).ok_or_else(|| {
-            BackendError::Realize(format!(
-                "cannot relocate `@@HOMEBREW_PERL@@` in `{}` without a pinned perl dependency",
-                path.display()
-            ))
-        })?;
+    if bytes_contains(&bytes, b"@@HOMEBREW_PERL@@")
+        && let Some(perl) = find_formula_prefix(prefixes, &["perl"])
+    {
         tokens.push(("@@HOMEBREW_PERL@@", perl.prefix.join("bin").join("perl")));
     }
-    if bytes_contains(&bytes, b"@@HOMEBREW_JAVA@@") {
-        let java = find_formula_prefix(prefixes, &["openjdk", "java"]).ok_or_else(|| {
-            BackendError::Realize(format!(
-                "cannot relocate `@@HOMEBREW_JAVA@@` in `{}` without a pinned Java dependency",
-                path.display()
-            ))
-        })?;
+    if bytes_contains(&bytes, b"@@HOMEBREW_JAVA@@")
+        && let Some(java) = find_formula_prefix(prefixes, &["openjdk", "java"])
+    {
         let bundle_home = java
             .prefix
             .join("libexec")
@@ -1619,21 +1725,18 @@ fn relocate_elf_embedded_strings(
         if !bytes_contains(&patched, token.as_bytes()) {
             continue;
         }
-        let Some(alias) = short_alias_path(&target, token.len())? else {
-            return Err(BackendError::Realize(format!(
-                "HOME is too long to create a length-{} relocation symlink for `{}` (set a shorter HOME)",
-                token.len(),
-                token
-            )));
+        let Some(alias) = short_alias_in_dir(brew_root, &target, token.len())? else {
+            debug!(
+                "brew: skipping in-place ELF relocation for `{token}` in `{}` (cache path longer than {} bytes)",
+                path.display(),
+                token.len()
+            );
+            continue;
         };
         let alias_bytes = alias.as_os_str().as_encoded_bytes();
-        if alias_bytes.len() != token.len() {
-            return Err(BackendError::Realize(format!(
-                "failed to allocate a length-{} relocation path for `{token}`",
-                token.len()
-            )));
-        }
-        if replace_same_len(&mut patched, token.as_bytes(), alias_bytes) {
+        if alias_bytes.len() == token.len()
+            && replace_same_len(&mut patched, token.as_bytes(), alias_bytes)
+        {
             changed = true;
         }
     }
@@ -1764,22 +1867,56 @@ fn push_env_prepend_dir(
 
 #[cfg(target_os = "linux")]
 fn detect_host_linux_interp() -> Option<String> {
+    let expected_suffix = match std::env::consts::ARCH {
+        "x86_64" => "ld-linux-x86-64.so.2",
+        "aarch64" => "ld-linux-aarch64.so.1",
+        _ => "",
+    };
     if let Ok(exe) = std::env::current_exe()
         && let Some(interp) = elf_interpreter(&exe)
+        && !expected_suffix.is_empty()
+        && interp.ends_with(expected_suffix)
         && Path::new(&interp).exists()
     {
         return Some(interp);
     }
-    for candidate in [
-        "/lib64/ld-linux-x86-64.so.2",
-        "/lib/ld-linux-aarch64.so.1",
-        "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-    ] {
+    let candidates: &[&str] = match std::env::consts::ARCH {
+        "x86_64" => &[
+            "/lib64/ld-linux-x86-64.so.2",
+            "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        ],
+        "aarch64" => &[
+            "/lib/ld-linux-aarch64.so.1",
+            "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+        ],
+        _ => &[],
+    };
+    for candidate in candidates {
         if Path::new(candidate).exists() {
-            return Some(candidate.to_owned());
+            return Some((*candidate).to_owned());
         }
     }
     None
+}
+
+fn encode_query_value(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' => {
+                out.push(char::from(byte));
+            }
+            _ => {
+                let hi = HEX.get(usize::from(byte >> 4)).copied().unwrap_or(b'0');
+                let lo = HEX.get(usize::from(byte & 0x0f)).copied().unwrap_or(b'0');
+                out.push('%');
+                out.push(char::from(hi));
+                out.push(char::from(lo));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "linux")]
@@ -1970,12 +2107,12 @@ mod tests {
         ]);
         let own = prefixes.get("pcre2").unwrap();
         let pc = "prefix=@@HOMEBREW_CELLAR@@/pcre2/10.50\nlibdir=@@HOMEBREW_PREFIX@@/opt/zlib-ng-compat/lib\n";
-        let rewritten = rewrite_placeholders(pc, own, &prefixes).unwrap();
+        let rewritten = rewrite_placeholders(pc, own, &prefixes);
         assert!(rewritten.contains("prefix=/cache/sha-pcre2/pcre2/10.50"));
         assert!(rewritten.contains("libdir=/cache/sha-zlib/zlib-ng-compat/2.2.5/lib"));
 
         let script = format!("{LINUXBREW_PREFIX}/Cellar/pcre2/10.50/bin/pcre2-config");
-        let script_rewritten = rewrite_placeholders(&script, own, &prefixes).unwrap();
+        let script_rewritten = rewrite_placeholders(&script, own, &prefixes);
         assert_eq!(
             script_rewritten,
             "/cache/sha-pcre2/pcre2/10.50/bin/pcre2-config"
@@ -2024,7 +2161,7 @@ mod tests {
         ]);
         let own = prefixes.get("pcre2").unwrap();
         let text = "#!/usr/bin/env\nperl=@@HOMEBREW_PERL@@\njava=@@HOMEBREW_JAVA@@\nlib=@@HOMEBREW_LIBRARY@@\n";
-        let rewritten = rewrite_placeholders(text, own, &prefixes).unwrap();
+        let rewritten = rewrite_placeholders(text, own, &prefixes);
         assert!(rewritten.contains("perl=/cache/perl/perl/5.42.0/bin/perl"));
         assert!(rewritten.contains("java=/cache/openjdk/openjdk/25"));
         assert!(rewritten.contains("lib=/cache/pcre2/pcre2/10.50"));
@@ -2092,13 +2229,13 @@ mod tests {
             let tmp = TempDir::new().unwrap();
             let target = tmp.path().join("prefix");
             let alias_len = tmp.path().as_os_str().as_encoded_bytes().len() + 12;
-            let alias = super::short_alias_in_home(tmp.path(), &target, alias_len)
+            let alias = super::short_alias_in_dir(tmp.path(), &target, alias_len)
                 .unwrap()
                 .unwrap();
             assert_eq!(alias.as_os_str().as_encoded_bytes().len(), alias_len);
             assert_eq!(fs::read_link(&alias).unwrap(), target);
             assert_eq!(
-                super::short_alias_in_home(tmp.path(), &target, alias_len)
+                super::short_alias_in_dir(tmp.path(), &target, alias_len)
                     .unwrap()
                     .unwrap(),
                 alias
@@ -2121,7 +2258,7 @@ mod tests {
             prefix: prefix.clone(),
         };
         let prefixes = BTreeMap::from([("pcre2".to_owned(), own.clone())]);
-        super::relocate_bottle_once(&own, &prefixes).unwrap();
+        super::relocate_bottle_once(tmp.path(), &own, &prefixes).unwrap();
         let content = fs::read_to_string(&pc).unwrap();
         assert!(content.contains(&prefix.display().to_string()));
         assert!(own.pkg_dir.join(super::RELOCATION_MARKER).is_file());

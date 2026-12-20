@@ -278,15 +278,55 @@ pub fn safe_join(dest_dir: &Path, entry_path: &Path) -> Result<PathBuf, BackendE
     Ok(dest_dir.join(clean))
 }
 
+/// Counting reader that caps total decompressed bytes read from an archive stream.
+struct BoundedReader<R> {
+    inner: R,
+    limit: u64,
+    read: u64,
+}
+
+impl<R> BoundedReader<R> {
+    const fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            limit,
+            read: 0,
+        }
+    }
+}
+
+impl<R: io::Read> io::Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read = self
+            .read
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if self.read > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "decompressed archive stream exceeds maximum allowed size ({} bytes)",
+                    self.limit
+                ),
+            ));
+        }
+        Ok(n)
+    }
+}
+
 /// Safely extracts a `.tar.gz` / `.tgz` archive into `dest_dir` with path-traversal and size checks.
 ///
 /// # Errors
 ///
 /// Returns [`BackendError`] on corrupt archives, path traversal attempts, or size limit overflow.
 pub fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), BackendError> {
+    const STREAM_SLACK_BYTES: u64 = 16 * 1024 * 1024;
     fs::create_dir_all(dest_dir)?;
     let file = File::open(archive_path)?;
-    let decoder = GzDecoder::new(file);
+    let decoder = BoundedReader::new(
+        GzDecoder::new(file),
+        MAX_ARTIFACT_BYTES.saturating_add(STREAM_SLACK_BYTES),
+    );
     let mut archive = Archive::new(decoder);
     let mut total_written: u64 = 0;
     let mut entry_count: usize = 0;
@@ -363,9 +403,45 @@ pub fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), Backen
                     std::os::unix::fs::symlink(&link_path, &target)?;
                 }
             }
+        } else if entry_type.is_hard_link() {
+            let link_target = entry
+                .link_name()
+                .map_err(|err| BackendError::Realize(format!("invalid hard link target: {err}")))?;
+            if let Some(link_path) = link_target {
+                extract_hard_link(dest_dir, &target, &link_path)?;
+            }
         }
     }
 
+    Ok(())
+}
+
+fn extract_hard_link(dest_dir: &Path, target: &Path, link_path: &Path) -> Result<(), BackendError> {
+    let source = safe_join(dest_dir, link_path)?;
+    reject_symlink_components(dest_dir, &source)?;
+    let meta = fs::symlink_metadata(&source).map_err(|err| {
+        BackendError::Realize(format!(
+            "hard link target `{}` missing inside archive: {err}",
+            link_path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(BackendError::Realize(format!(
+            "refusing hard link to non-file `{}`",
+            link_path.display()
+        )));
+    }
+    if let Some(parent) = target.parent() {
+        reject_symlink_components(dest_dir, parent)?;
+        fs::create_dir_all(parent)?;
+    }
+    reject_symlink_components(dest_dir, target)?;
+    if target.exists() || target.symlink_metadata().is_ok() {
+        let _ignored = fs::remove_file(target);
+    }
+    if fs::hard_link(&source, target).is_err() {
+        fs::copy(&source, target)?;
+    }
     Ok(())
 }
 
@@ -401,6 +477,44 @@ pub fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), BackendEr
         if entry.is_dir() {
             reject_symlink_components(dest_dir, &target)?;
             fs::create_dir_all(&target)?;
+        } else if entry
+            .unix_mode()
+            .is_some_and(|mode| (mode & 0o170_000) == 0o120_000)
+        {
+            let mut raw_target = String::new();
+            let read_len = entry
+                .by_ref()
+                .take(4096)
+                .read_to_string(&mut raw_target)
+                .map_err(|err| {
+                    BackendError::Realize(format!("invalid zip symlink target: {err}"))
+                })?;
+            if read_len == 0 || read_len >= 4096 {
+                return Err(BackendError::Realize(format!(
+                    "invalid zip symlink length for `{}`",
+                    entry.name()
+                )));
+            }
+            let link_path = PathBuf::from(raw_target);
+            validate_symlink_target(dest_dir, &target, &link_path)?;
+            if let Some(parent) = target.parent() {
+                reject_symlink_components(dest_dir, parent)?;
+                fs::create_dir_all(parent)?;
+            }
+            #[cfg(unix)]
+            {
+                if target.exists() || target.symlink_metadata().is_ok() {
+                    let meta = fs::symlink_metadata(&target)?;
+                    if meta.is_dir() {
+                        return Err(BackendError::Realize(format!(
+                            "refusing to replace directory `{}` with a symlink",
+                            target.display()
+                        )));
+                    }
+                    let _ignored = fs::remove_file(&target);
+                }
+                std::os::unix::fs::symlink(&link_path, &target)?;
+            }
         } else {
             if let Some(parent) = target.parent() {
                 reject_symlink_components(dest_dir, parent)?;
@@ -477,14 +591,39 @@ fn validate_symlink_target(
             link_target.display()
         )));
     }
-    if let Some(parent) = link_location.parent() {
-        reject_symlink_components(dest_dir, parent)?;
+    let parent = link_location.parent().unwrap_or(dest_dir);
+    reject_symlink_components(dest_dir, parent)?;
+    let rel_parent = parent.strip_prefix(dest_dir).map_err(|err| {
+        BackendError::Realize(format!(
+            "symlink `{}` escapes extraction root: {err}",
+            link_location.display()
+        ))
+    })?;
+    let mut normalized = Vec::new();
+    for comp in rel_parent.components() {
+        if let Component::Normal(part) = comp {
+            normalized.push(part);
+        }
     }
     let mut has_component = false;
     for component in link_target.components() {
         match component {
-            Component::Normal(_) | Component::CurDir => has_component = true,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+            Component::Normal(part) => {
+                has_component = true;
+                normalized.push(part);
+            }
+            Component::CurDir => has_component = true,
+            Component::ParentDir => {
+                has_component = true;
+                if normalized.pop().is_none() {
+                    return Err(BackendError::Realize(format!(
+                        "symlink `{}` -> `{}` escapes extraction root",
+                        link_location.display(),
+                        link_target.display()
+                    )));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
                 return Err(BackendError::Realize(format!(
                     "symlink `{}` -> `{}` may escape extraction root",
                     link_location.display(),
@@ -599,7 +738,7 @@ mod tests {
                 Path::new("/tmp/extract/bin/rg"),
                 Path::new("../lib/a")
             )
-            .is_err()
+            .is_ok()
         );
         assert!(
             validate_symlink_target(

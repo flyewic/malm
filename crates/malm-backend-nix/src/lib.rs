@@ -305,8 +305,32 @@ impl Backend for NixBackend {
     fn validate_locked(&self, pkg: &LockedPackage) -> Vec<BackendDiagnostic> {
         let mut diags = Vec::new();
         match NixLockedRef::from_locked(pkg) {
-            Ok(locked) => {
-                if locked.commit_and_attr_for(&self.system).is_err() {
+            Ok(locked) => match locked.commit_and_attr_for(&self.system) {
+                Ok((_commit, attr)) => {
+                    if attr.trim().is_empty() {
+                        diags.push(BackendDiagnostic::error(
+                            "invalid_lock_entry",
+                            format!(
+                                "`{}` has an empty Nix attribute for system `{}`",
+                                pkg.name, self.system
+                            ),
+                        ));
+                    }
+                    if let Some(paths) = locked.store_paths_for(&self.system) {
+                        for store_path in paths {
+                            if let Err(err) = validate_store_path(store_path) {
+                                diags.push(BackendDiagnostic::error(
+                                    "invalid_lock_entry",
+                                    format!(
+                                        "`{}` has invalid Nix store path `{store_path}`: {err}",
+                                        pkg.name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
                     diags.push(BackendDiagnostic::error(
                         "missing_platform",
                         format!(
@@ -315,7 +339,7 @@ impl Backend for NixBackend {
                         ),
                     ));
                 }
-            }
+            },
             Err(err) => {
                 diags.push(BackendDiagnostic::error(
                     "invalid_lock_entry",

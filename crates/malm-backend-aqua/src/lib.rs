@@ -105,22 +105,27 @@ impl AquaBackend {
             let url = format!(
                 "https://api.github.com/repos/{owner}/{repo}/{path}?per_page=100&page={page}"
             );
-            let mut page_tags = if use_tags {
+            let (raw_count, mut page_tags) = if use_tags {
                 let entries: Vec<GhTag> =
                     self.github_get_json(&url, &format!("tags for `{owner}/{repo}`"))?;
-                entries.into_iter().map(|tag| tag.name).collect::<Vec<_>>()
+                let raw = entries.len();
+                (
+                    raw,
+                    entries.into_iter().map(|tag| tag.name).collect::<Vec<_>>(),
+                )
             } else {
                 let releases: Vec<GhRelease> =
                     self.github_get_json(&url, &format!("releases for `{owner}/{repo}`"))?;
-                releases
+                let raw = releases.len();
+                let filtered = releases
                     .into_iter()
                     .filter(|release| !release.draft && !release.prerelease)
                     .map(|release| release.tag_name)
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (raw, filtered)
             };
-            let count = page_tags.len();
             tags.append(&mut page_tags);
-            if count < 100 {
+            if raw_count < 100 {
                 break;
             }
         }
@@ -295,6 +300,20 @@ impl Backend for AquaBackend {
                     pkg.name
                 ),
             )),
+        }
+
+        let (goos, goarch) = current_go_os_arch();
+        let current_sys = format!("{goos}-{goarch}");
+        if let Some(locked_sys) = pkg.backend_data.get("system").and_then(toml::Value::as_str)
+            && locked_sys != current_sys
+        {
+            diags.push(BackendDiagnostic::error(
+                "wrong_platform",
+                format!(
+                    "`{}` is locked for `{locked_sys}` but current host is `{current_sys}` (run `malm update {}`)",
+                    pkg.name, pkg.name
+                ),
+            ));
         }
 
         diags
@@ -518,9 +537,20 @@ impl Backend for AquaBackend {
                     pkg.name
                 )));
             }
+            let (goos, goarch) = current_go_os_arch();
+            let current_sys = format!("{goos}-{goarch}");
+            if let Some(locked_sys) = pkg.backend_data.get("system").and_then(toml::Value::as_str)
+                && locked_sys != current_sys
+            {
+                return Err(BackendError::UnsupportedPlatform {
+                    name: pkg.name.clone(),
+                    version: pkg.resolved_version.clone(),
+                    system: format!("{current_sys} (locked for {locked_sys})"),
+                });
+            }
             let declared_files = validate_file_mappings(pkg)?;
-
-            let pkg_dir = aqua_root.join(&checksum);
+            let slot_key = aqua_cache_slot_key(algo, &checksum, format, &declared_files, pkg)?;
+            let pkg_dir = aqua_root.join(&slot_key);
             let bin_dir = pkg_dir.join("bin");
 
             if !bin_dir.is_dir() {
@@ -535,13 +565,13 @@ impl Backend for AquaBackend {
                 )?;
 
                 let stage = TempDir::new_in(&aqua_root)?;
-                let extract_dir = stage.path().join("extract");
+                let extract_tmp = TempDir::new_in(&aqua_root)?;
                 let stage_bin = stage.path().join("bin");
                 fs::create_dir_all(&stage_bin)?;
 
                 match format {
-                    "tar.gz" | "tgz" => extract_tar_gz(archive_tmp.path(), &extract_dir)?,
-                    "zip" => extract_zip(archive_tmp.path(), &extract_dir)?,
+                    "tar.gz" | "tgz" => extract_tar_gz(archive_tmp.path(), extract_tmp.path())?,
+                    "zip" => extract_zip(archive_tmp.path(), extract_tmp.path())?,
                     "raw" => {
                         let names = if declared_files.is_empty() {
                             vec![default_binary_name(pkg)?]
@@ -566,8 +596,9 @@ impl Backend for AquaBackend {
                 }
 
                 if format != "raw" {
-                    install_binaries_from_extract(&extract_dir, &stage_bin, pkg)?;
+                    install_binaries_from_extract(extract_tmp.path(), &stage_bin, pkg)?;
                 }
+                drop(extract_tmp);
 
                 // Atomic move into content-addressed cache slot.
                 let staged_path = stage.keep();
@@ -604,13 +635,32 @@ fn match_release_tag(
     req: &VersionReq,
     name: &str,
 ) -> Result<(String, String), BackendError> {
-    let prefix = pkg.version_prefix.as_deref().unwrap_or("");
-    let mut best: Option<(ParsedVersion, String, String)> = None;
+    let mut prefixes: Vec<&str> = Vec::new();
+    if let Some(ref p) = pkg.version_prefix {
+        prefixes.push(p.as_str());
+    }
+    for ov in &pkg.version_overrides {
+        if let Some(ref p) = ov.version_prefix
+            && !prefixes.contains(&p.as_str())
+        {
+            prefixes.push(p.as_str());
+        }
+    }
+    if prefixes.is_empty() {
+        prefixes.push("");
+    }
+
+    let mut best_stable: Option<(ParsedVersion, String, String)> = None;
+    let mut best_any: Option<(ParsedVersion, String, String)> = None;
 
     for tag in tags {
-        if !prefix.is_empty() && !tag.starts_with(prefix) {
+        let matched_prefix = prefixes
+            .iter()
+            .copied()
+            .find(|p| p.is_empty() || tag.starts_with(p));
+        let Some(prefix) = matched_prefix else {
             continue;
-        }
+        };
         let stripped = tag
             .strip_prefix(prefix)
             .unwrap_or(tag)
@@ -619,13 +669,22 @@ fn match_release_tag(
             continue;
         }
         let parsed = ParsedVersion::parse(stripped);
-        let replace = best.as_ref().is_none_or(|(cur, _, _)| parsed > *cur);
-        if replace {
-            best = Some((parsed, tag.clone(), stripped.to_owned()));
+        let is_prerelease = parsed.prerelease.is_some();
+        if !is_prerelease && best_stable.as_ref().is_none_or(|(cur, _, _)| parsed > *cur) {
+            best_stable = Some((parsed.clone(), tag.clone(), stripped.to_owned()));
+        }
+        if best_any.as_ref().is_none_or(|(cur, _, _)| parsed > *cur) {
+            best_any = Some((parsed, tag.clone(), stripped.to_owned()));
         }
     }
 
-    if let Some((_, tag, ver)) = best {
+    let chosen = if matches!(req, VersionReq::Exact { .. }) {
+        best_any
+    } else {
+        best_stable.or(best_any)
+    };
+
+    if let Some((_, tag, ver)) = chosen {
         Ok((tag, ver))
     } else {
         let sample: Vec<&str> = tags.iter().take(5).map(String::as_str).collect();
@@ -635,6 +694,35 @@ fn match_release_tag(
             available: sample.join(", "),
         })
     }
+}
+
+fn aqua_cache_slot_key(
+    algo: ChecksumAlgo,
+    checksum: &str,
+    format: &str,
+    declared_files: &[(String, Option<String>)],
+    pkg: &LockedPackage,
+) -> Result<String, BackendError> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(algo.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(checksum.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(format.as_bytes());
+    hasher.update(b"\0");
+    if declared_files.is_empty() {
+        hasher.update(default_binary_name(pkg)?.as_bytes());
+    } else {
+        for (fname, src) in declared_files {
+            hasher.update(fname.as_bytes());
+            hasher.update(b"=");
+            if let Some(s) = src {
+                hasher.update(s.as_bytes());
+            }
+            hasher.update(b"\0");
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 fn validate_bin_name(name: &str) -> Result<(), BackendError> {
@@ -746,11 +834,13 @@ fn install_binaries_from_extract(
                 let joined = safe_join(extract_dir, Path::new(&src))?;
                 let regular =
                     fs::symlink_metadata(&joined).is_ok_and(|meta| meta.file_type().is_file());
-                if regular {
-                    Some(joined)
-                } else {
-                    find_file_recursive(extract_dir, &bin_name)
+                if !regular {
+                    return Err(BackendError::Realize(format!(
+                        "declared file `{src}` for binary `{bin_name}` not found inside archive for `{}`",
+                        pkg.name
+                    )));
                 }
+                Some(joined)
             } else {
                 find_file_recursive(extract_dir, &bin_name)
             };
@@ -783,14 +873,29 @@ fn install_binaries_from_extract(
 }
 
 fn find_file_recursive(dir: &Path, file_name: &str) -> Option<PathBuf> {
-    find_file_recursive_at(dir, file_name, 0)
+    let mut candidates = Vec::new();
+    collect_files_recursive(dir, file_name, 0, &mut candidates);
+    candidates.sort();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Some(exec_path) = candidates
+            .iter()
+            .find(|p| fs::metadata(p).is_ok_and(|m| (m.permissions().mode() & 0o111) != 0))
+        {
+            return Some(exec_path.clone());
+        }
+    }
+    candidates.into_iter().next()
 }
 
-fn find_file_recursive_at(dir: &Path, file_name: &str, depth: usize) -> Option<PathBuf> {
+fn collect_files_recursive(dir: &Path, file_name: &str, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > 64 {
-        return None;
+        return;
     }
-    let entries = fs::read_dir(dir).ok()?;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -799,13 +904,9 @@ fn find_file_recursive_at(dir: &Path, file_name: &str, depth: usize) -> Option<P
             continue;
         }
         if file_type.is_file() && entry.file_name().to_str() == Some(file_name) {
-            return Some(entry.path());
-        }
-        if file_type.is_dir()
-            && let Some(found) = find_file_recursive_at(&entry.path(), file_name, depth + 1)
-        {
-            return Some(found);
+            out.push(entry.path());
+        } else if file_type.is_dir() {
+            collect_files_recursive(&entry.path(), file_name, depth + 1, out);
         }
     }
-    None
 }
