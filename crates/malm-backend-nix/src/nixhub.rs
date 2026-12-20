@@ -115,6 +115,7 @@ impl NixhubClient {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(20)))
             .http_status_as_error(false)
+            .https_only(true)
             .build();
         Self {
             base_url: DEFAULT_BASE_URL.to_owned(),
@@ -226,9 +227,22 @@ impl VersionIndex for NixhubClient {
             }
         };
 
-        let record: PackageRecord = serde_json::from_slice(&body)
-            .map_err(|e| BackendError::Index(format!("failed parsing nixhub JSON: {e}")))?;
-
+        let record: PackageRecord = match serde_json::from_slice(&body) {
+            Ok(record) => record,
+            Err(err) => {
+                if let Some(stale) = Self::read_stale_cache(&cache_file) {
+                    debug!(
+                        package = name,
+                        error = %err,
+                        "nixhub malformed response, using stale cache"
+                    );
+                    return Ok(stale);
+                }
+                return Err(BackendError::Index(format!(
+                    "failed parsing nixhub JSON: {err}"
+                )));
+            }
+        };
         Self::write_cache(&cache_file, &body);
         Ok(record)
     }

@@ -54,20 +54,33 @@ impl EnvPatch {
     }
 
     /// Merges `other` into `self` (values and prepends in `other` take precedence).
+    ///
+    /// Both PATH representations are normalized into `path_prepend` so precedence is
+    /// consistent regardless of whether a caller used `path_prepend` or
+    /// `env_prepend["PATH"]`.
     pub fn merge(&mut self, other: Self) {
-        if !other.path_prepend.is_empty() {
-            let mut merged = Vec::with_capacity(other.path_prepend.len() + self.path_prepend.len());
-            for p in other
-                .path_prepend
-                .into_iter()
-                .chain(self.path_prepend.drain(..))
-            {
-                if !p.is_empty() && !merged.contains(&p) {
-                    merged.push(p);
-                }
+        let mut other = other;
+        let other_env_path = other.env_prepend.remove("PATH").unwrap_or_default();
+        let self_env_path = self.env_prepend.remove("PATH").unwrap_or_default();
+
+        // Other layer wins: all of its PATH entries precede self's entries.
+        let mut path_entries = Vec::new();
+        for p in other
+            .path_prepend
+            .into_iter()
+            .chain(other_env_path)
+            .chain(self.path_prepend.drain(..))
+            .chain(self_env_path)
+        {
+            if !p.is_empty() && !path_entries.contains(&p) {
+                path_entries.push(p);
             }
-            self.path_prepend = merged;
         }
+        if !path_entries.is_empty() {
+            self.env_unset.retain(|u| u != "PATH");
+            self.env_set.remove("PATH");
+        }
+        self.path_prepend = path_entries;
 
         for (k, entries) in other.env_prepend {
             let non_empty: Vec<String> = entries.into_iter().filter(|e| !e.is_empty()).collect();
@@ -87,6 +100,10 @@ impl EnvPatch {
         }
 
         for k in other.env_unset {
+            if k == "PATH" {
+                self.path_prepend.clear();
+            }
+            self.env_prepend.remove(&k);
             self.env_set.remove(&k);
             if !self.env_unset.contains(&k) {
                 self.env_unset.push(k);
@@ -94,7 +111,11 @@ impl EnvPatch {
         }
 
         for (k, v) in other.env_set {
+            if k == "PATH" {
+                self.path_prepend.clear();
+            }
             self.env_unset.retain(|u| u != &k);
+            self.env_prepend.remove(&k);
             self.env_set.insert(k, v);
         }
     }
@@ -352,6 +373,33 @@ mod tests {
         let encoded = state.encode().unwrap();
         let decoded = EnvState::decode(&encoded).unwrap();
         assert_eq!(decoded, state);
+    }
+
+    #[test]
+    fn merge_normalizes_both_path_channels_and_clears_conflicts() {
+        let mut base = EnvPatch {
+            path_prepend: vec!["/base/bin".to_owned()],
+            env_set: BTreeMap::new(),
+            env_prepend: BTreeMap::from([("PATH".to_owned(), vec!["/base/path".to_owned()])]),
+            env_unset: vec!["FOO".to_owned()],
+        };
+        let overlay = EnvPatch {
+            path_prepend: vec!["/overlay/bin".to_owned()],
+            env_set: BTreeMap::new(),
+            env_prepend: BTreeMap::from([
+                ("PATH".to_owned(), vec!["/overlay/path".to_owned()]),
+                ("FOO".to_owned(), vec!["/overlay/foo".to_owned()]),
+            ]),
+            env_unset: Vec::new(),
+        };
+        base.merge(overlay);
+        assert_eq!(
+            base.path_prepend,
+            vec!["/overlay/bin", "/overlay/path", "/base/bin", "/base/path"]
+        );
+        assert!(!base.env_prepend.contains_key("PATH"));
+        assert_eq!(base.env_prepend["FOO"], vec!["/overlay/foo"]);
+        assert!(!base.env_unset.contains(&"FOO".to_owned()));
     }
 
     #[test]

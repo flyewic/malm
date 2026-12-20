@@ -216,7 +216,7 @@ impl EnvCache {
     ///
     /// Returns an [`std::io::Error`] if writing or persisting fails.
     pub fn write(&self, cached: &CachedEnv) -> std::io::Result<()> {
-        fs::create_dir_all(&self.envs_dir)?;
+        create_private_dir(&self.envs_dir)?;
         let target = self.entry_path(&cached.env_key);
         let bytes = serde_json::to_vec(cached)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -578,6 +578,19 @@ fn clean_index_dir(
 fn touch_mtime(path: &Path) {
     if let Ok(file) = OpenOptions::new().write(true).open(path) {
         drop(file.set_modified(SystemTime::now()));
+    }
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
     }
 }
 

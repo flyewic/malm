@@ -124,9 +124,13 @@ fn cmp_prerelease(a: &str, b: &str) -> Ordering {
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(lhs), Some(rhs)) => {
-                let ord = match (lhs.parse::<u64>(), rhs.parse::<u64>()) {
-                    (Ok(ln), Ok(rn)) => ln.cmp(&rn),
-                    _ => lhs.cmp(rhs),
+                let lhs_numeric = lhs.bytes().all(|byte| byte.is_ascii_digit());
+                let rhs_numeric = rhs.bytes().all(|byte| byte.is_ascii_digit());
+                let ord = match (lhs_numeric, rhs_numeric) {
+                    (true, true) => cmp_numeric_ident(lhs, rhs),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => lhs.cmp(rhs),
                 };
                 if ord != Ordering::Equal {
                     return ord;
@@ -134,6 +138,12 @@ fn cmp_prerelease(a: &str, b: &str) -> Ordering {
             }
         }
     }
+}
+
+fn cmp_numeric_ident(lhs: &str, rhs: &str) -> Ordering {
+    let lhs = lhs.trim_start_matches('0');
+    let rhs = rhs.trim_start_matches('0');
+    lhs.len().cmp(&rhs.len()).then_with(|| lhs.cmp(rhs))
 }
 
 fn tokenize_alnum(s: &str) -> impl Iterator<Item = &str> {
@@ -369,6 +379,16 @@ mod tests {
         );
         assert!(ParsedVersion::parse("1.0.0-rc10") > ParsedVersion::parse("1.0.0-rc2"));
         assert!(ParsedVersion::parse("1.2.3rc1").is_prerelease());
+    }
+
+    #[test]
+    fn compares_long_numeric_prerelease_tokens_without_overflow() {
+        let a = ParsedVersion::parse("1.0.0-9");
+        let b = ParsedVersion::parse("1.0.0-100000000000000000000");
+        let c = ParsedVersion::parse("1.0.0-10");
+        assert!(a < c);
+        assert!(c < b);
+        assert!(a < b);
     }
 
     #[test]
