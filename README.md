@@ -65,7 +65,7 @@ malm tasks                 # list declared tasks (selected default is marked)
 malm run test              # run task + dependencies inside the project env
 malm run                   # run [settings].default_task
 malm types --setup         # write .malm/malm.luau + .luaurc for Zed/VS Code/Neovim
-malm explain [topic]       # inspect docs for malm.luau, task, ctx, malm.toml, gc, etc.
+malm explain [topic]       # inspect docs for malm.luau, task, ctx, malm.toml, cache, gc, etc.
 malm shell node@22
 malm x ripgrep@15.2 -- rg --version
 malm search ripgrep
@@ -73,6 +73,7 @@ malm versions ripgrep
 malm cache gc
 malm clean --dry-run
 malm clean --older-than 30d --ephemeral --ignore ~/Projects/malm
+malm clean --artifacts --older-than 14d --scan ~/Projects
 ```
 
 ### Programmable configs & tasks (`malm.luau`)
@@ -103,6 +104,23 @@ malm.task("test", function(t)
 end)
 ```
 
+### Shared build caches (`~/.config/malm/config.toml`)
+
+Project `malm.toml` files can't set `[cache]`, so untrusted repos can't redirect compiler wrappers or cache dirs. Individual projects can still override vars in `[env]` (for example, `RUSTC_WRAPPER = ""` to opt out of `sccache`).
+
+```toml
+[cache]
+go = true
+uv = true
+
+[cache.sccache]
+enabled = true
+size = "10G"
+
+[cache.cargo]
+target_dir = "off" # "shared" or "per_parent" for worktree folders
+```
+
 ### Automatic granular cleanup (`~/.config/malm/config.toml`)
 
 ```toml
@@ -114,6 +132,10 @@ ephemeral_older_than = "7d"
 older_than = "30d"
 index_older_than = "14d"
 nix_gc = false
+artifacts = true
+artifact_older_than = "14d"
+scan_dirs = ["~/Projects"]
+shared_max_size = "20G"
 ignore_repos = ["~/Projects/malm"]
 
 [[gc.rules]]
