@@ -1,11 +1,13 @@
 //! Project-rooted Luau module source supporting `@project` and sandboxed relative `require("./...")`.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use ruau_source::{ModuleId, SourceError, SourceResult, SyncSourceProvider};
 
 const LOCAL_PREFIX: &str = "@local/";
+const MAX_LOCAL_MODULE_BYTES: u64 = 1024 * 1024;
 
 /// Module source for `malm.luau` that serves `@project` from memory and resolves
 /// relative `./...` imports to `.luau` files strictly within the project root.
@@ -32,9 +34,9 @@ impl ProjectSource {
         let candidates: Vec<PathBuf> = if raw_target.extension().is_some_and(|e| e == "luau") {
             vec![raw_target]
         } else {
-            let mut with_ext = raw_target.clone();
-            with_ext.set_extension("luau");
-            vec![with_ext, raw_target.join("init.luau")]
+            let mut os = raw_target.as_os_str().to_os_string();
+            os.push(".luau");
+            vec![PathBuf::from(os), raw_target.join("init.luau")]
         };
 
         for candidate in candidates {
@@ -93,9 +95,18 @@ impl SyncSourceProvider for ProjectSource {
             && let Some(rel) = id_str.strip_prefix(LOCAL_PREFIX)
             && let Ok(canon) = fs::canonicalize(root.join(rel))
             && canon.starts_with(root)
-            && let Ok(bytes) = fs::read(&canon)
+            && let Ok(file) = fs::File::open(&canon)
+            && file.metadata().is_ok_and(|meta| meta.is_file())
         {
-            return Ok(bytes);
+            let mut buf = Vec::new();
+            if file
+                .take(MAX_LOCAL_MODULE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .is_ok()
+                && u64::try_from(buf.len()).is_ok_and(|n| n <= MAX_LOCAL_MODULE_BYTES)
+            {
+                return Ok(buf);
+            }
         }
 
         Err(SourceError::MissingModule { id: id.clone() })

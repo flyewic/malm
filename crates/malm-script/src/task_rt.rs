@@ -94,14 +94,32 @@ impl TaskRuntime {
             let mut child = command
                 .spawn()
                 .map_err(|err| RuntimeError::external(format!("failed to spawn command: {err}")))?;
-            if let Some(mut child_stdin) = child.stdin.take() {
-                child_stdin.write_all(input.as_bytes()).map_err(|err| {
-                    RuntimeError::external(format!("failed to write command stdin: {err}"))
-                })?;
-            }
-            child.wait().map_err(|err| {
+            let child_stdin = child.stdin.take();
+            let (write_res, wait_res) = std::thread::scope(|s| {
+                let writer = s.spawn(move || -> io::Result<()> {
+                    if let Some(mut stdin) = child_stdin {
+                        match stdin.write_all(input.as_bytes()) {
+                            Ok(()) => Ok(()),
+                            Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(()),
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        Ok(())
+                    }
+                });
+                let wait_res = child.wait();
+                let write_res = writer
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("stdin writer thread panicked")));
+                (write_res, wait_res)
+            });
+            let status = wait_res.map_err(|err| {
                 RuntimeError::external(format!("failed to wait on command: {err}"))
-            })?
+            })?;
+            write_res.map_err(|err| {
+                RuntimeError::external(format!("failed to write command stdin: {err}"))
+            })?;
+            status
         } else {
             command
                 .status()
@@ -130,14 +148,32 @@ impl TaskRuntime {
             let mut child = command
                 .spawn()
                 .map_err(|err| RuntimeError::external(format!("failed to spawn command: {err}")))?;
-            if let Some(mut child_stdin) = child.stdin.take() {
-                child_stdin.write_all(input.as_bytes()).map_err(|err| {
-                    RuntimeError::external(format!("failed to write command stdin: {err}"))
-                })?;
-            }
-            child.wait_with_output().map_err(|err| {
+            let child_stdin = child.stdin.take();
+            let (write_res, out_res) = std::thread::scope(|s| {
+                let writer = s.spawn(move || -> io::Result<()> {
+                    if let Some(mut stdin) = child_stdin {
+                        match stdin.write_all(input.as_bytes()) {
+                            Ok(()) => Ok(()),
+                            Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(()),
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        Ok(())
+                    }
+                });
+                let out_res = child.wait_with_output();
+                let write_res = writer
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("stdin writer thread panicked")));
+                (write_res, out_res)
+            });
+            let output = out_res.map_err(|err| {
                 RuntimeError::external(format!("failed to wait on command: {err}"))
-            })?
+            })?;
+            write_res.map_err(|err| {
+                RuntimeError::external(format!("failed to write command stdin: {err}"))
+            })?;
+            output
         } else {
             command
                 .output()
@@ -169,7 +205,12 @@ impl TaskRuntime {
         }
         let path_env = self.env.get("PATH")?;
         for dir in std::env::split_paths(path_env) {
-            let full = dir.join(program);
+            let base = if dir.as_os_str().is_empty() {
+                self.cwd.as_path()
+            } else {
+                dir.as_path()
+            };
+            let full = base.join(program);
             if is_executable_file(&full) {
                 return Some(full.to_string_lossy().into_owned());
             }
@@ -619,9 +660,14 @@ fn install_confirm_fn(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
                 .and_then(|()| err_out.flush())
                 .map_err(|err| RuntimeError::external(format!("ctx.confirm write error: {err}")))?;
             let mut line = String::new();
-            io::stdin()
+            let n = io::stdin()
                 .read_line(&mut line)
                 .map_err(|err| RuntimeError::external(format!("ctx.confirm read error: {err}")))?;
+            if n == 0 {
+                return Err(RuntimeError::external(
+                    "ctx.confirm: unexpected EOF on stdin",
+                ));
+            }
             parse_confirm_answer(&line, default).into_lua_multi(scope)
         }),
     );
@@ -648,7 +694,7 @@ fn install_prompt_fn(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
                 )));
             }
 
-            if rt_prompt.json_mode || !io::stdin().is_terminal() {
+            if rt_prompt.auto_yes || rt_prompt.json_mode || !io::stdin().is_terminal() {
                 if let Some(def) = opts.default {
                     return def.into_lua_multi(scope);
                 }
@@ -1194,9 +1240,27 @@ fn lua_to_json<'s>(
         ScopedValue::Nil => Ok(JsonValue::Null),
         ScopedValue::Boolean(b) => Ok(JsonValue::Bool(b)),
         ScopedValue::Integer(i) => Ok(JsonValue::Number(Number::from(i))),
-        ScopedValue::Number(n) => Number::from_f64(n).map(JsonValue::Number).ok_or_else(|| {
-            RuntimeError::external(format!("ctx.json.encode: non-finite number `{n}`"))
-        }),
+        ScopedValue::Number(n) => {
+            if !n.is_finite() {
+                return Err(RuntimeError::external(format!(
+                    "ctx.json.encode: non-finite number `{n}`"
+                )));
+            }
+            // Luau represents all numbers as f64; emit exact integral values as JSON integers.
+            if n.fract() == 0.0 && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&n)
+            {
+                #[expect(
+                    clippy::as_conversions,
+                    clippy::cast_possible_truncation,
+                    reason = "validated finite integral f64 within exact IEEE-754 integer range"
+                )]
+                let i = if n == 0.0 { 0_i64 } else { n as i64 };
+                return Ok(JsonValue::Number(Number::from(i)));
+            }
+            Number::from_f64(n).map(JsonValue::Number).ok_or_else(|| {
+                RuntimeError::external(format!("ctx.json.encode: non-finite number `{n}`"))
+            })
+        }
         ScopedValue::String(_) => Ok(JsonValue::String(String::from_lua(val, scope)?)),
         ScopedValue::Table(tbl) => lua_table_to_json(scope, tbl, depth),
         ScopedValue::Vector(_)
@@ -1446,7 +1510,10 @@ fn install_fs_dir_and_copy_fns(builder: &mut dyn Installer, rt: &Arc<TaskRuntime
                 ));
             }
             let full = rt_rmdir.resolve_path(&path);
-            if full.parent().is_none() {
+            let normalized = normalize_lexical_path(&full);
+            let is_root = normalized.parent().is_none()
+                || fs::canonicalize(&full).is_ok_and(|canon| canon.parent().is_none());
+            if is_root {
                 return Err(RuntimeError::external(format!(
                     "fs.remove_dir: refusing to remove filesystem root `{}`",
                     full.display()
@@ -1537,6 +1604,23 @@ fn make_exec_result<'s>(
     tbl.set(scope, "stdout", stdout)?;
     tbl.set(scope, "stderr", stderr)?;
     Ok(tbl)
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
 }
 
 fn atomic_copy(src: &Path, dst: &Path) -> io::Result<()> {

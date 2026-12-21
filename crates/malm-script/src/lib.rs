@@ -176,7 +176,9 @@ local function make_task_builder(spec)
             if type(opts) == "table" then
                 entry.default = opts.default
                 entry.desc = opts.desc
-                entry.choices = opts.choices
+                if type(opts.choices) == "table" and #opts.choices > 0 then
+                    entry.choices = opts.choices
+                end
             end
             table.insert(spec.args, entry)
         end,
@@ -419,17 +421,22 @@ pub fn eval_malm_luau_with_limits(
             .map_err(|err| ScriptError::Init(err.to_string()))?
             .map_err(|err| match err {
                 PrepareGraphError::DiagnosticsRejected { ref graph, .. } => {
-                    let items: Vec<(u32, u32, String)> = graph
+                    let items: Vec<(String, u32, u32, String)> = graph
                         .diagnostics()
                         .entries()
                         .iter()
                         .map(|entry| {
                             let view = entry.view();
                             let begin = view.diagnostic.primary_location.begin;
-                            (begin.line, begin.column, view.diagnostic.message)
+                            (
+                                view.display_name.to_owned(),
+                                begin.line,
+                                begin.column,
+                                view.diagnostic.message,
+                            )
                         })
                         .collect();
-                    let formatted = format_typecheck_diagnostics(source, &items);
+                    let formatted = format_typecheck_diagnostics(filename, source, &items);
                     ScriptError::TypeCheck(if formatted.is_empty() {
                         err.to_string()
                     } else {
@@ -480,23 +487,33 @@ pub fn eval_malm_luau_with_limits(
 
 const MAX_DISPLAYED_DIAGNOSTICS: usize = 5;
 
-fn format_typecheck_diagnostics(source: &str, entries: &[(u32, u32, String)]) -> String {
+fn format_typecheck_diagnostics(
+    root_name: &str,
+    source: &str,
+    entries: &[(String, u32, u32, String)],
+) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let total = entries.len();
     let mut out = Vec::new();
 
-    for (line_no, col_no, message) in entries.iter().take(MAX_DISPLAYED_DIAGNOSTICS) {
-        out.push(format!("  line {line_no}:{col_no}: {message}"));
-        if let Some(src_line) = usize::try_from(*line_no)
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|idx| lines.get(idx))
-        {
-            let gutter = format!("{line_no}");
-            let pad = " ".repeat(gutter.len());
-            let caret_pad = " ".repeat(usize::try_from(*col_no).unwrap_or(1).saturating_sub(1));
-            out.push(format!("    {gutter} | {src_line}"));
-            out.push(format!("    {pad} | {caret_pad}^"));
+    for (module_name, line_no, col_no, message) in entries.iter().take(MAX_DISPLAYED_DIAGNOSTICS) {
+        let is_root = module_name == root_name;
+        if is_root {
+            out.push(format!("  line {line_no}:{col_no}: {message}"));
+            if let Some(src_line) = usize::try_from(*line_no)
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|idx| lines.get(idx))
+            {
+                let gutter = format!("{line_no}");
+                let pad = " ".repeat(gutter.len());
+                let caret_pad = " ".repeat(usize::try_from(*col_no).unwrap_or(1).saturating_sub(1));
+                out.push(format!("    {gutter} | {src_line}"));
+                out.push(format!("    {pad} | {caret_pad}^"));
+            }
+        } else {
+            let display = module_name.strip_prefix("@local/").unwrap_or(module_name);
+            out.push(format!("  {display}:{line_no}:{col_no}: {message}"));
         }
     }
 
@@ -930,7 +947,8 @@ malm.task("probe", function(t)
         local fallback = ctx.prompt("Host", { default = "kolbo", choices = { "kolbo", "laptop" } })
         local picked = ctx.select("Loader", { "systemd-boot", "limine" }, 2)
         local feats = ctx.multi_select("Features", { "sb", "tpm2" }, { "sb", "tpm2" })
-        local encoded = ctx.json.encode({ host = fallback, loader = picked, feats = feats, ok = true })
+        local encoded = ctx.json.encode({ host = fallback, loader = picked, feats = feats, ok = true, count = 2 })
+        assert(string.find(encoded, '"count":2', 1, true) ~= nil)
         ctx.fs.write(ctx.path.join(ctx.cwd, "result.json"), encoded)
     end)
 end)
