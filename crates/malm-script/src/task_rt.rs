@@ -1231,7 +1231,12 @@ fn install_style_fns(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
     for (name, code) in styles {
         let rt_clone = Arc::clone(rt);
         builder.scoped_function_fn(name, ModuleBinding::Global, move |_scope, text: String| {
-            Ok(ui::paint(&text, code, rt_clone.ui_color_mode()))
+            let mode = if rt_clone.json_mode {
+                ColorMode::Plain
+            } else {
+                rt_clone.ui_color_mode()
+            };
+            Ok(ui::paint(&text, code, mode))
         });
     }
 }
@@ -1348,6 +1353,11 @@ fn decode_step_items<'s>(
             )));
         };
         let status = String::from_lua(entry_tbl.get(scope, "status")?, scope)?;
+        if !matches!(status.as_str(), "done" | "next" | "todo" | "warn" | "fail") {
+            return Err(RuntimeError::external(format!(
+                "ctx.ui.steps item {idx}: invalid status `{status}` (expected done, next, todo, warn, or fail)"
+            )));
+        }
         let label = String::from_lua(entry_tbl.get(scope, "label")?, scope)?;
         let detail_val: ScopedValue<'s> = entry_tbl.get(scope, "detail")?;
         let detail = if matches!(detail_val, ScopedValue::Nil) {
@@ -1383,6 +1393,12 @@ fn decode_kv_rows<'s>(
             break;
         }
         let pair = decode_string_list(scope, row, "ctx.ui.kv row")?;
+        if pair.len() != 2 {
+            return Err(RuntimeError::external(format!(
+                "ctx.ui.kv row {idx} must have exactly 2 elements {{ key, value }}, got {}",
+                pair.len()
+            )));
+        }
         let key = pair.first().cloned().unwrap_or_default();
         let value = pair.get(1).cloned().unwrap_or_default();
         out.push((key, value));

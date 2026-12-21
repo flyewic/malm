@@ -143,7 +143,7 @@ export type StyleApi = {
 --- Single step entry passed to `ctx.ui.steps(title, items)`.
 export type StepItem = {
     --- Step state: `"done"`, `"next"`, `"todo"`, `"warn"`, or `"fail"`.
-    status: string,
+    status: "done" | "next" | "todo" | "warn" | "fail",
     --- Short human-readable label for the step.
     label: string,
     --- Optional muted detail shown beside the label.
