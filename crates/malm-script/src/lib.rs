@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod project_source;
 mod task_rt;
 mod types;
 
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 use malm_core::config::ConfigFile;
 use ruau_bytecode::{CompileOptions, compile_source};
 use ruau_declaration::DeclarationSource;
-use ruau_source::{InMemorySource, ModuleId, Source, SourceMetadata};
+use ruau_source::{ModuleId, Source, SourceMetadata};
 use ruau_surface::{PrepareGraphError, PrepareOptions, Surface, VmConfig};
 use ruau_vm::{
     Ambient, CallOptions, Deadline, ExecError, Limits, ModuleBinding, ModuleExport, NativeModule,
@@ -175,6 +176,7 @@ local function make_task_builder(spec)
             if type(opts) == "table" then
                 entry.default = opts.default
                 entry.desc = opts.desc
+                entry.choices = opts.choices
             end
             table.insert(spec.args, entry)
         end,
@@ -400,12 +402,11 @@ pub fn eval_malm_luau_with_limits(
     timeout: Duration,
     limits: Limits,
 ) -> Result<ConfigFile, ScriptError> {
-    let mut mem = InMemorySource::new();
-    mem.insert(ModuleId::new("@project"), source);
+    let source_provider = project_source::ProjectSource::new(source, filename);
 
     let surface = Surface::builder()
         .typed_module(Arc::new(MalmModule::new(ctx.clone())), ["@malm"])
-        .module_source(Arc::new(mem))
+        .module_source(Arc::new(source_provider))
         .build()
         .map_err(|err| ScriptError::Init(err.to_string()))?;
 
@@ -958,5 +959,95 @@ end)
         assert_eq!(parsed["feats"], serde_json::json!(["sb", "tpm2"]));
         assert_eq!(parsed["ok"], true);
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn supports_relative_require_and_blocks_parent_escape() {
+        let dir = std::env::temp_dir().join(format!("malm-script-req-{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("malm-script-outside-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        drop(std::fs::remove_dir_all(&outside));
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(
+            dir.join("scripts/helper.luau"),
+            r#"
+--!strict
+local M = {}
+function M.greeting(name: string): string
+    return "hello " .. name
+end
+return M
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(outside.join("secret.luau"), "return { secret = true }\n").unwrap();
+
+        let main_path = dir.join("malm.luau");
+        let main_src = r#"
+--!strict
+local malm = require("@malm")
+local helper = require("./scripts/helper")
+
+malm.task("hi", function(t)
+    t.arg("who", { default = "kolbo", choices = { "kolbo", "laptop" } })
+    t.on_run(function(ctx)
+        ctx.fs.mkdir("sub")
+        ctx.fs.write("sub/a.txt", helper.greeting(ctx.args.who))
+        local names = ctx.fs.read_dir("sub")
+        assert(names[1] == "a.txt")
+        local cap = ctx.capture({ cmd = { "cat" }, stdin = "piped-ok" })
+        assert(cap.stdout == "piped-ok")
+        assert(ctx.which("sh") ~= nil)
+        ctx.info("checked")
+        ctx.fs.write("out.txt", helper.greeting(ctx.args.who) .. ":" .. cap.stdout)
+        ctx.fs.remove_dir("sub")
+        assert(not ctx.fs.exists("sub"))
+    end)
+end)
+"#;
+        std::fs::write(&main_path, main_src).unwrap();
+
+        let filename = main_path.to_string_lossy().into_owned();
+        let cfg = eval_malm_luau(main_src, &filename, &HostContext::default()).unwrap();
+        assert_eq!(cfg.tasks["hi"].args[0].choices, vec!["kolbo", "laptop"]);
+
+        let mut env = BTreeMap::new();
+        if let Ok(path_val) = std::env::var("PATH") {
+            env.insert("PATH".into(), path_val);
+        }
+        let mut args = BTreeMap::new();
+        args.insert("who".into(), "kolbo".into());
+        run_malm_luau_task(
+            main_src,
+            &filename,
+            "hi",
+            &HostContext::default(),
+            TaskRuntime {
+                cwd: dir.clone(),
+                env,
+                args,
+                passthrough: Vec::new(),
+                json_mode: true,
+                auto_yes: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("out.txt")).unwrap(),
+            "hello kolbo:piped-ok"
+        );
+
+        let escape_src = format!(
+            "local _ = require(\"../{}/secret\")\nreturn {{}}\n",
+            outside.file_name().unwrap().to_string_lossy()
+        );
+        assert!(eval_malm_luau(&escape_src, &filename, &HostContext::default()).is_err());
+
+        drop(std::fs::remove_dir_all(&dir));
+        drop(std::fs::remove_dir_all(&outside));
     }
 }

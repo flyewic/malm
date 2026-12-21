@@ -102,6 +102,21 @@ pub enum TaskError {
         /// Invalid directory path.
         dir: String,
     },
+    /// A task argument value (or default) is not in its declared `choices` list.
+    #[error(
+        "task `{task}` argument `{arg}` got invalid value `{value}` (expected one of: {})",
+        choices.join(", ")
+    )]
+    InvalidArgChoice {
+        /// Task name.
+        task: String,
+        /// Argument name.
+        arg: String,
+        /// Rejected value.
+        value: String,
+        /// Allowed values.
+        choices: Vec<String>,
+    },
     /// A task depends on another task that has a required argument with no default.
     #[error("task `{task}` depends on `{dependency}`, which requires argument `{arg}`")]
     DependencyRequiresArg {
@@ -169,6 +184,9 @@ pub struct TaskArgSpec {
     /// Optional short description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desc: Option<String>,
+    /// Optional list of allowed values validated during argument binding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
 }
 
 /// Declarative task definition in `malm.toml` or `malm.luau`.
@@ -233,6 +251,17 @@ impl TaskSpec {
                 return Err(TaskError::DuplicateArg {
                     task: name.to_owned(),
                     arg: arg.name.clone(),
+                });
+            }
+            if let Some(ref default) = arg.default
+                && !arg.choices.is_empty()
+                && !arg.choices.iter().any(|c| c == default)
+            {
+                return Err(TaskError::InvalidArgChoice {
+                    task: name.to_owned(),
+                    arg: arg.name.clone(),
+                    value: default.clone(),
+                    choices: arg.choices.clone(),
                 });
             }
         }
@@ -309,15 +338,25 @@ impl TaskSpec {
         }
 
         for spec in &self.args {
-            if bound.contains_key(&spec.name) {
-                continue;
+            if !bound.contains_key(&spec.name) {
+                if let Some(ref default) = spec.default {
+                    bound.insert(spec.name.clone(), default.clone());
+                } else {
+                    return Err(TaskError::MissingRequiredArg {
+                        task: task_name.to_owned(),
+                        arg: spec.name.clone(),
+                    });
+                }
             }
-            if let Some(ref default) = spec.default {
-                bound.insert(spec.name.clone(), default.clone());
-            } else {
-                return Err(TaskError::MissingRequiredArg {
+            if !spec.choices.is_empty()
+                && let Some(val) = bound.get(&spec.name)
+                && !spec.choices.iter().any(|c| c == val)
+            {
+                return Err(TaskError::InvalidArgChoice {
                     task: task_name.to_owned(),
                     arg: spec.name.clone(),
+                    value: val.clone(),
+                    choices: spec.choices.clone(),
                 });
             }
         }
@@ -535,11 +574,13 @@ mod tests {
                 name: "profile".into(),
                 default: Some("debug".into()),
                 desc: None,
+                choices: vec!["debug".into(), "release".into()],
             },
             TaskArgSpec {
                 name: "bin".into(),
                 default: None,
                 desc: None,
+                choices: Vec::new(),
             },
         ];
 
@@ -587,6 +628,7 @@ mod tests {
             name: "x".into(),
             default: None,
             desc: None,
+            choices: Vec::new(),
         }];
         let mut tasks = BTreeMap::new();
         tasks.insert("req".into(), req);
@@ -594,6 +636,24 @@ mod tests {
         assert!(matches!(
             validate_task_graph(&tasks),
             Err(TaskError::DependencyRequiresArg { .. })
+        ));
+
+        let mut bad_choice = make_task(&[], "echo {{mode}}");
+        bad_choice.args = vec![TaskArgSpec {
+            name: "mode".into(),
+            default: Some("bogus".into()),
+            desc: None,
+            choices: vec!["continue".into(), "status".into()],
+        }];
+        assert!(matches!(
+            bad_choice.validate("sb"),
+            Err(TaskError::InvalidArgChoice { .. })
+        ));
+        bad_choice.args[0].default = Some("continue".into());
+        assert!(bad_choice.validate("sb").is_ok());
+        assert!(matches!(
+            bad_choice.bind_args("sb", &["nope".into()]),
+            Err(TaskError::InvalidArgChoice { .. })
         ));
     }
 }

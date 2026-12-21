@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use ruau_bytecode::{CompileOptions, compile_source};
 use ruau_declaration::DeclarationSource;
-use ruau_source::{InMemorySource, ModuleId};
+use ruau_source::ModuleId;
 use ruau_surface::{Surface, VmConfig};
 use ruau_vm::{
     Ambient, CallOptions, FromLua as _, IntoLua as _, IntoLuaMulti as _, Limits, ModuleBinding,
@@ -57,8 +57,8 @@ impl TaskRuntime {
         }
     }
 
-    fn build_command(&self, cmd: &CommandInput) -> Result<Command, RuntimeError> {
-        let mut command = match cmd {
+    fn build_command(&self, spec: &ExecSpec) -> Result<Command, RuntimeError> {
+        let mut command = match &spec.cmd {
             CommandInput::Shell(script) => {
                 let mut c = Command::new("sh");
                 c.arg("-c").arg(script);
@@ -73,20 +73,40 @@ impl TaskRuntime {
                 c
             }
         };
-        command.current_dir(&self.cwd);
+        let work_dir = spec
+            .cwd
+            .as_deref()
+            .map_or_else(|| self.cwd.clone(), |raw| self.resolve_path(raw));
+        command.current_dir(work_dir);
         command.env_clear();
         command.envs(&self.env);
+        command.envs(&spec.env);
         Ok(command)
     }
 
-    fn exec(&self, cmd: &CommandInput, mode: FailureMode) -> Result<i64, RuntimeError> {
-        let mut command = self.build_command(cmd)?;
+    fn exec(&self, spec: &ExecSpec, mode: FailureMode) -> Result<i64, RuntimeError> {
+        let mut command = self.build_command(spec)?;
         if self.json_mode {
             command.stdout(Stdio::from(io::stderr()));
         }
-        let status = command
-            .status()
-            .map_err(|err| RuntimeError::external(format!("failed to spawn command: {err}")))?;
+        let status = if let Some(ref input) = spec.stdin {
+            command.stdin(Stdio::piped());
+            let mut child = command
+                .spawn()
+                .map_err(|err| RuntimeError::external(format!("failed to spawn command: {err}")))?;
+            if let Some(mut child_stdin) = child.stdin.take() {
+                child_stdin.write_all(input.as_bytes()).map_err(|err| {
+                    RuntimeError::external(format!("failed to write command stdin: {err}"))
+                })?;
+            }
+            child.wait().map_err(|err| {
+                RuntimeError::external(format!("failed to wait on command: {err}"))
+            })?
+        } else {
+            command
+                .status()
+                .map_err(|err| RuntimeError::external(format!("failed to spawn command: {err}")))?
+        };
         let code = i64::from(status.code().unwrap_or(1));
         if !status.success() && mode == FailureMode::FailOnError {
             return Err(RuntimeError::external(format!(
@@ -98,13 +118,31 @@ impl TaskRuntime {
 
     fn capture(
         &self,
-        cmd: &CommandInput,
+        spec: &ExecSpec,
         mode: FailureMode,
     ) -> Result<(i64, String, String), RuntimeError> {
-        let mut command = self.build_command(cmd)?;
-        let output = command
-            .output()
-            .map_err(|err| RuntimeError::external(format!("failed to spawn command: {err}")))?;
+        let mut command = self.build_command(spec)?;
+        let output = if let Some(ref input) = spec.stdin {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = command
+                .spawn()
+                .map_err(|err| RuntimeError::external(format!("failed to spawn command: {err}")))?;
+            if let Some(mut child_stdin) = child.stdin.take() {
+                child_stdin.write_all(input.as_bytes()).map_err(|err| {
+                    RuntimeError::external(format!("failed to write command stdin: {err}"))
+                })?;
+            }
+            child.wait_with_output().map_err(|err| {
+                RuntimeError::external(format!("failed to wait on command: {err}"))
+            })?
+        } else {
+            command
+                .output()
+                .map_err(|err| RuntimeError::external(format!("failed to spawn command: {err}")))?
+        };
         let code = i64::from(output.status.code().unwrap_or(1));
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -119,6 +157,30 @@ impl TaskRuntime {
         }
         Ok((code, stdout, stderr))
     }
+
+    fn which(&self, program: &str) -> Option<String> {
+        if program.is_empty() {
+            return None;
+        }
+        let candidate = Path::new(program);
+        if candidate.components().count() > 1 {
+            let resolved = self.resolve_path(program);
+            return is_executable_file(&resolved).then(|| resolved.to_string_lossy().into_owned());
+        }
+        let path_env = self.env.get("PATH")?;
+        for dir in std::env::split_paths(path_env) {
+            let full = dir.join(program);
+            if is_executable_file(&full) {
+                return Some(full.to_string_lossy().into_owned());
+            }
+        }
+        None
+    }
+
+    fn allows_color(&self) -> bool {
+        self.env.get("NO_COLOR").is_none_or(String::is_empty)
+            && self.env.get("TERM").is_none_or(|t| t != "dumb")
+    }
 }
 
 enum CommandInput {
@@ -126,7 +188,76 @@ enum CommandInput {
     Argv(Vec<String>),
 }
 
-fn decode_cmd<'s>(scope: &Scope<'s>, val: ScopedValue<'s>) -> Result<CommandInput, RuntimeError> {
+struct ExecSpec {
+    cmd: CommandInput,
+    cwd: Option<String>,
+    env: BTreeMap<String, String>,
+    stdin: Option<String>,
+}
+
+fn decode_cmd<'s>(scope: &Scope<'s>, val: ScopedValue<'s>) -> Result<ExecSpec, RuntimeError> {
+    if matches!(val, ScopedValue::String(_)) {
+        return Ok(ExecSpec {
+            cmd: CommandInput::Shell(String::from_lua(val, scope)?),
+            cwd: None,
+            env: BTreeMap::new(),
+            stdin: None,
+        });
+    }
+    if let ScopedValue::Table(tbl) = val {
+        let cmd_field: ScopedValue<'s> = tbl.get(scope, "cmd")?;
+        if !matches!(cmd_field, ScopedValue::Nil) {
+            let cmd = decode_raw_cmd(scope, cmd_field)?;
+            let cwd_val: ScopedValue<'s> = tbl.get(scope, "cwd")?;
+            let cwd = if matches!(cwd_val, ScopedValue::Nil) {
+                None
+            } else {
+                Some(String::from_lua(cwd_val, scope)?)
+            };
+            let stdin_val: ScopedValue<'s> = tbl.get(scope, "stdin")?;
+            let stdin = if matches!(stdin_val, ScopedValue::Nil) {
+                None
+            } else {
+                Some(String::from_lua(stdin_val, scope)?)
+            };
+            let env_val: ScopedValue<'s> = tbl.get(scope, "env")?;
+            let mut env = BTreeMap::new();
+            if let ScopedValue::Table(env_tbl) = env_val {
+                for (k, v) in env_tbl.pairs(scope)? {
+                    let key = String::from_lua(k, scope)?;
+                    let val_s = String::from_lua(v, scope)?;
+                    env.insert(key, val_s);
+                }
+            } else if !matches!(env_val, ScopedValue::Nil) {
+                return Err(RuntimeError::external(format!(
+                    "exec opts.env must be table, got {}",
+                    env_val.type_name()
+                )));
+            }
+            return Ok(ExecSpec {
+                cmd,
+                cwd,
+                env,
+                stdin,
+            });
+        }
+        return Ok(ExecSpec {
+            cmd: decode_raw_cmd(scope, ScopedValue::Table(tbl))?,
+            cwd: None,
+            env: BTreeMap::new(),
+            stdin: None,
+        });
+    }
+    Err(RuntimeError::external(format!(
+        "exec expects string, {{ string }}, or ExecOpts table, got {}",
+        val.type_name()
+    )))
+}
+
+fn decode_raw_cmd<'s>(
+    scope: &Scope<'s>,
+    val: ScopedValue<'s>,
+) -> Result<CommandInput, RuntimeError> {
     if matches!(val, ScopedValue::String(_)) {
         return Ok(CommandInput::Shell(String::from_lua(val, scope)?));
     }
@@ -151,7 +282,7 @@ fn decode_cmd<'s>(scope: &Scope<'s>, val: ScopedValue<'s>) -> Result<CommandInpu
         return Ok(CommandInput::Argv(argv));
     }
     Err(RuntimeError::external(format!(
-        "exec expects string or {{ string }}, got {}",
+        "exec cmd expects string or {{ string }}, got {}",
         val.type_name()
     )))
 }
@@ -170,19 +301,26 @@ declare __malm_cwd: string
 declare __malm_args: () -> { [string]: string }
 declare __malm_passthrough: () -> { string }
 declare __malm_env: (name: string) -> string?
+declare __malm_which: (program: string) -> string?
 declare __malm_exec: (cmd: any) -> number
 declare __malm_try_exec: (cmd: any) -> number
 declare __malm_capture: (cmd: any) -> { code: number, stdout: string, stderr: string }
 declare __malm_try_capture: (cmd: any) -> { code: number, stdout: string, stderr: string }
 declare __malm_print: (msg: string) -> ()
 declare __malm_eprint: (msg: string) -> ()
+declare __malm_log_info: (msg: string) -> ()
+declare __malm_log_ok: (msg: string) -> ()
+declare __malm_log_warn: (msg: string) -> ()
+declare __malm_log_error: (msg: string) -> ()
 declare __malm_fs_exists: (path: string) -> boolean
 declare __malm_fs_is_file: (path: string) -> boolean
 declare __malm_fs_is_dir: (path: string) -> boolean
 declare __malm_fs_read: (path: string) -> string?
 declare __malm_fs_write: (path: string, content: string) -> ()
 declare __malm_fs_mkdir: (path: string) -> ()
+declare __malm_fs_read_dir: (path: string) -> { string }
 declare __malm_fs_remove: (path: string) -> ()
+declare __malm_fs_remove_dir: (path: string) -> ()
 declare __malm_fs_copy: (src: string, dst: string) -> ()
 declare __malm_fs_chmod: (path: string, mode: number) -> ()
 declare __malm_path_join: (...string) -> string
@@ -293,6 +431,13 @@ fn install_exec_fns(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
         move |_scope, name: String| Ok(rt_env.env.get(&name).cloned()),
     );
 
+    let rt_which = Arc::clone(rt);
+    builder.scoped_function_fn(
+        "__malm_which",
+        ModuleBinding::Global,
+        move |_scope, program: String| Ok(rt_which.which(&program)),
+    );
+
     let rt_exec = Arc::clone(rt);
     builder.scoped_function(
         "__malm_exec",
@@ -376,6 +521,50 @@ fn install_exec_fns(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
         ModuleBinding::Global,
         move |_scope, msg: String| {
             drop(writeln!(io::stderr(), "{msg}"));
+            Ok(())
+        },
+    );
+
+    install_log_fns(builder, rt);
+}
+
+fn install_log_fns(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
+    let rt_info = Arc::clone(rt);
+    builder.scoped_function_fn(
+        "__malm_log_info",
+        ModuleBinding::Global,
+        move |_scope, msg: String| {
+            write_styled_log(&rt_info, LogLevel::Info, &msg);
+            Ok(())
+        },
+    );
+
+    let rt_ok = Arc::clone(rt);
+    builder.scoped_function_fn(
+        "__malm_log_ok",
+        ModuleBinding::Global,
+        move |_scope, msg: String| {
+            write_styled_log(&rt_ok, LogLevel::Ok, &msg);
+            Ok(())
+        },
+    );
+
+    let rt_warn = Arc::clone(rt);
+    builder.scoped_function_fn(
+        "__malm_log_warn",
+        ModuleBinding::Global,
+        move |_scope, msg: String| {
+            write_styled_log(&rt_warn, LogLevel::Warn, &msg);
+            Ok(())
+        },
+    );
+
+    let rt_err = Arc::clone(rt);
+    builder.scoped_function_fn(
+        "__malm_log_error",
+        ModuleBinding::Global,
+        move |_scope, msg: String| {
+            write_styled_log(&rt_err, LogLevel::Error, &msg);
             Ok(())
         },
     );
@@ -1198,6 +1387,37 @@ fn install_fs_fns(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
         },
     );
 
+    install_fs_dir_and_copy_fns(builder, rt);
+}
+
+fn install_fs_dir_and_copy_fns(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
+    let rt_readdir = Arc::clone(rt);
+    builder.scoped_function(
+        "__malm_fs_read_dir",
+        ModuleBinding::Global,
+        borrowed_scoped_host_fn(move |scope, args: MultiValue<'_>| {
+            let val = args
+                .into_vec()
+                .into_iter()
+                .next()
+                .unwrap_or(ScopedValue::Nil);
+            let path = String::from_lua(val, scope)?;
+            let full = rt_readdir.resolve_path(&path);
+            let entries = fs::read_dir(&full).map_err(|err| {
+                RuntimeError::external(format!("fs.read_dir(`{}`): {err}", full.display()))
+            })?;
+            let mut names = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|err| {
+                    RuntimeError::external(format!("fs.read_dir(`{}`): {err}", full.display()))
+                })?;
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+            names.sort();
+            encode_string_list(scope, &names)?.into_lua_multi(scope)
+        }),
+    );
+
     let rt_remove = Arc::clone(rt);
     builder.scoped_function_fn(
         "__malm_fs_remove",
@@ -1209,6 +1429,34 @@ fn install_fs_fns(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
                 Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
                 Err(err) => Err(RuntimeError::external(format!(
                     "fs.remove(`{}`): {err}",
+                    full.display()
+                ))),
+            }
+        },
+    );
+
+    let rt_rmdir = Arc::clone(rt);
+    builder.scoped_function_fn(
+        "__malm_fs_remove_dir",
+        ModuleBinding::Global,
+        move |_scope, path: String| {
+            if path.trim().is_empty() {
+                return Err(RuntimeError::external(
+                    "fs.remove_dir: path cannot be empty",
+                ));
+            }
+            let full = rt_rmdir.resolve_path(&path);
+            if full.parent().is_none() {
+                return Err(RuntimeError::external(format!(
+                    "fs.remove_dir: refusing to remove filesystem root `{}`",
+                    full.display()
+                )));
+            }
+            match fs::remove_dir_all(&full) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(RuntimeError::external(format!(
+                    "fs.remove_dir(`{}`): {err}",
                     full.display()
                 ))),
             }
@@ -1318,6 +1566,51 @@ fn chmod_path(_path: &Path, _mode: i64) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+#[derive(Clone, Copy)]
+enum LogLevel {
+    Info,
+    Ok,
+    Warn,
+    Error,
+}
+
+fn write_styled_log(rt: &TaskRuntime, level: LogLevel, msg: &str) {
+    let to_stderr = rt.json_mode || matches!(level, LogLevel::Warn | LogLevel::Error);
+    let stream_tty = if to_stderr {
+        io::stderr().is_terminal()
+    } else {
+        io::stdout().is_terminal()
+    };
+    let colored = stream_tty && rt.allows_color();
+    let (code, prefix) = match level {
+        LogLevel::Info => ("1;34", "==>"),
+        LogLevel::Ok => ("32", "[ok]"),
+        LogLevel::Warn => ("33", "[warn]"),
+        LogLevel::Error => ("1;31", "[error]"),
+    };
+    let line = if colored {
+        format!("\x1b[{code}m{prefix}\x1b[0m {msg}")
+    } else {
+        format!("{prefix} {msg}")
+    };
+    if to_stderr {
+        drop(writeln!(io::stderr(), "{line}"));
+    } else {
+        drop(writeln!(io::stdout(), "{line}"));
+    }
+}
+
 const TASK_RUNNER_DRIVER: &str = r#"
 local malm = require("@malm")
 local ret = require("@project")
@@ -1337,12 +1630,17 @@ local ctx = {
     args = __malm_args(),
     passthrough = __malm_passthrough(),
     env = __malm_env,
+    which = __malm_which,
     exec = __malm_exec,
     try_exec = __malm_try_exec,
     capture = __malm_capture,
     try_capture = __malm_try_capture,
     print = __malm_print,
     eprint = __malm_eprint,
+    info = __malm_log_info,
+    ok = __malm_log_ok,
+    warn = __malm_log_warn,
+    error = __malm_log_error,
     fs = {
         exists = __malm_fs_exists,
         is_file = __malm_fs_is_file,
@@ -1350,7 +1648,9 @@ local ctx = {
         read = __malm_fs_read,
         write = __malm_fs_write,
         mkdir = __malm_fs_mkdir,
+        read_dir = __malm_fs_read_dir,
         remove = __malm_fs_remove,
+        remove_dir = __malm_fs_remove_dir,
         copy = __malm_fs_copy,
         chmod = __malm_fs_chmod,
     },
@@ -1386,8 +1686,7 @@ pub fn run_malm_luau_task(
     host_ctx: &HostContext,
     runtime: TaskRuntime,
 ) -> Result<(), ScriptError> {
-    let mut mem = InMemorySource::new();
-    mem.insert(ModuleId::new("@project"), source);
+    let source_provider = crate::project_source::ProjectSource::new(source, filename);
 
     let surface = Surface::builder()
         .typed_module(Arc::new(MalmModule::new(host_ctx.clone())), ["@malm"])
@@ -1396,7 +1695,7 @@ pub fn run_malm_luau_task(
             rt: Arc::new(runtime),
             task_name: task_name.to_owned(),
         }))
-        .module_source(Arc::new(mem))
+        .module_source(Arc::new(source_provider))
         .build()
         .map_err(|err| ScriptError::Init(err.to_string()))?;
 
