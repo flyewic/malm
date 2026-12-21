@@ -65,7 +65,8 @@ done
         /// Builds a command that can't see the real user's config or cache.
         fn program(&self, program: &str) -> Command {
             let root = self.tmp.path();
-            let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+            let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+            let path = format!("{}:{base_path}", root.join("bin").display());
             let mut command = Command::new(program);
             command
                 .current_dir(self.project())
