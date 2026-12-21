@@ -122,6 +122,48 @@ export type JsonApi = {
     encode: (value: any) -> string,
 }
 
+--- Inline ANSI styling helpers available on `ctx.style` (automatically plain text when piped, under `NO_COLOR`, or `--json`).
+export type StyleApi = {
+    --- Bold text.
+    bold: (text: string) -> string,
+    --- Dimmed/muted text.
+    dim: (text: string) -> string,
+    --- Red text.
+    red: (text: string) -> string,
+    --- Green text.
+    green: (text: string) -> string,
+    --- Yellow text.
+    yellow: (text: string) -> string,
+    --- Blue text.
+    blue: (text: string) -> string,
+    --- Cyan text.
+    cyan: (text: string) -> string,
+}
+
+--- Single step entry passed to `ctx.ui.steps(title, items)`.
+export type StepItem = {
+    --- Step state: `"done"`, `"next"`, `"todo"`, `"warn"`, or `"fail"`.
+    status: string,
+    --- Short human-readable label for the step.
+    label: string,
+    --- Optional muted detail shown beside the label.
+    detail: string?,
+}
+
+--- Declarative terminal UI helpers available on `ctx.ui` inside `t.on_run(function(ctx) ... end)`.
+export type UiApi = {
+    --- Print a bold section heading with a subtle divider.
+    header: (title: string) -> (),
+    --- Print a status-badged checklist (`done`, `next`, `todo`, `warn`, `fail`).
+    steps: (title: string, items: { StepItem }) -> (),
+    --- Print an aligned key-value summary block (`title` optional; rows are `{ key, value }` pairs).
+    kv: (title: string?, rows: { { string } }) -> (),
+    --- Print an aligned multi-column table with headers and rows.
+    table: (headers: { string }, rows: { { string } }) -> (),
+    --- Print a bordered callout box around `lines` with an optional `title`.
+    panel: (title: string?, lines: { string }) -> (),
+}
+
 --- Runtime context (`ctx`) passed to `t.on_run(function(ctx) ... end)` during `malm run`.
 export type TaskContext = {
     --- Host OS (`linux`, `macos`, `windows`).
@@ -152,6 +194,10 @@ export type TaskContext = {
     path: PathApi,
     --- JSON encode/decode helpers (see `malm explain ctx.json`).
     json: JsonApi,
+    --- Inline ANSI text styling helpers (see `malm explain ctx.style`).
+    style: StyleApi,
+    --- Declarative terminal UI helpers (see `malm explain ctx.ui`).
+    ui: UiApi,
     --- True when `--yes` / `-y` was passed to `malm run`.
     yes: boolean,
     --- True when standard input is attached to an interactive terminal.

@@ -10,6 +10,7 @@
 mod project_source;
 mod task_rt;
 mod types;
+mod ui;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -977,6 +978,56 @@ end)
         assert_eq!(parsed["feats"], serde_json::json!(["sb", "tpm2"]));
         assert_eq!(parsed["ok"], true);
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn ui_helpers_align_ansi_text_and_render_cleanly() {
+        use ui::ColorMode;
+        let green = ui::paint("enabled", "32", ColorMode::Color);
+        assert_eq!(ui::visible_width(&green), 7);
+        assert_eq!(ui::paint("plain", "32", ColorMode::Plain), "plain");
+
+        let steps = ui::render_steps(
+            "Setup",
+            &[
+                ui::StepEntry {
+                    status: "done".into(),
+                    label: "First".into(),
+                    detail: None,
+                },
+                ui::StepEntry {
+                    status: "next".into(),
+                    label: "Second".into(),
+                    detail: Some("ready".into()),
+                },
+            ],
+            ColorMode::Plain,
+        );
+        assert!(steps.contains("✓ 1. First"));
+        assert!(steps.contains("→ 2. Second (ready)"));
+
+        let kv = ui::render_kv(
+            Some("Probes"),
+            &[("Boot".into(), green), ("Secure Boot".into(), "yes".into())],
+            ColorMode::Plain,
+        );
+        assert!(kv.contains("Boot         \x1b[32menabled\x1b[0m"));
+
+        let tbl = ui::render_table(
+            &["Host".into(), "Loader".into()],
+            &[vec!["kolbo".into(), "limine".into()]],
+            ColorMode::Plain,
+        );
+        assert!(tbl.contains("kolbo"));
+        assert!(tbl.contains("limine"));
+
+        let panel = ui::render_panel(
+            Some("BIOS"),
+            &["1. Enable Secure Boot".into()],
+            ColorMode::Plain,
+        );
+        assert!(panel.contains("╭─ BIOS"));
+        assert!(panel.contains("│ 1. Enable Secure Boot"));
     }
 
     #[test]
