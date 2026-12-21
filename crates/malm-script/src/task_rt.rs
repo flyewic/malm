@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, ErrorKind, Write as _};
+use std::io::{self, ErrorKind, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -15,10 +15,12 @@ use ruau_declaration::DeclarationSource;
 use ruau_source::{InMemorySource, ModuleId};
 use ruau_surface::{Surface, VmConfig};
 use ruau_vm::{
-    Ambient, CallOptions, FromLua as _, IntoLuaMulti as _, Limits, ModuleBinding, ModuleExport,
-    MultiValue, NativeModule, RuntimeError, Scope, ScopedValue, Table, borrowed_scoped_host_fn,
+    Ambient, CallOptions, FromLua as _, IntoLua as _, IntoLuaMulti as _, Limits, ModuleBinding,
+    ModuleExport, MultiValue, NativeModule, RuntimeError, Scope, ScopedValue, Table,
+    borrowed_scoped_host_fn,
     module::{Installer, InstallerExt as _},
 };
+use serde_json::{Map, Number, Value as JsonValue};
 
 use crate::{HostContext, MalmModule, ScriptError};
 
@@ -35,6 +37,8 @@ pub struct TaskRuntime {
     pub passthrough: Vec<String>,
     /// When `true` (`--json` mode), route `ctx.print` and `ctx.exec` stdout to stderr so JSON on stdout stays valid.
     pub json_mode: bool,
+    /// When `true` (`--yes` / `-y` flag), `ctx.confirm` returns `true` without prompting.
+    pub auto_yes: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,6 +188,15 @@ declare __malm_fs_chmod: (path: string, mode: number) -> ()
 declare __malm_path_join: (...string) -> string
 declare __malm_path_basename: (path: string) -> string
 declare __malm_path_dirname: (path: string) -> string
+declare __malm_yes: boolean
+declare __malm_is_tty: () -> boolean
+declare __malm_is_root: () -> boolean
+declare __malm_confirm: (prompt: string, default: boolean?) -> boolean
+declare __malm_prompt: (prompt: string, opts: any) -> string
+declare __malm_select: (prompt: string, choices: { string }, default: any) -> string
+declare __malm_multi_select: (prompt: string, choices: { string }, defaults: any) -> { string }
+declare __malm_json_decode: (text: string) -> any
+declare __malm_json_encode: (value: any) -> string
 ";
 
 impl NativeModule for TaskHostModule {
@@ -202,6 +215,8 @@ impl NativeModule for TaskHostModule {
     fn install(&self, builder: &mut dyn Installer) {
         install_task_constants(builder, &self.task_name, &self.host_ctx, &self.rt);
         install_exec_fns(builder, &self.rt);
+        install_io_fns(builder, &self.rt);
+        install_json_fns(builder);
         install_fs_fns(builder, &self.rt);
         install_path_fns(builder);
     }
@@ -232,6 +247,11 @@ fn install_task_constants(
         "__malm_cwd",
         ModuleBinding::Global,
         ruau_vm::module::Value::Bytes(rt.cwd.to_string_lossy().as_bytes().to_vec()),
+    );
+    builder.constant(
+        "__malm_yes",
+        ModuleBinding::Global,
+        ruau_vm::module::Value::Boolean(rt.auto_yes),
     );
 
     let rt_args = Arc::clone(rt);
@@ -359,6 +379,760 @@ fn install_exec_fns(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
             Ok(())
         },
     );
+}
+
+fn install_io_fns(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
+    builder.scoped_function_fn("__malm_is_tty", ModuleBinding::Global, |_scope, ()| {
+        Ok(io::stdin().is_terminal())
+    });
+
+    builder.scoped_function_fn("__malm_is_root", ModuleBinding::Global, |_scope, ()| {
+        Ok(is_effective_root())
+    });
+
+    install_confirm_fn(builder, rt);
+    install_prompt_fn(builder, rt);
+    install_select_fn(builder, rt);
+    install_multi_select_fn(builder, rt);
+}
+
+fn install_confirm_fn(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
+    let rt_confirm = Arc::clone(rt);
+    builder.scoped_function(
+        "__malm_confirm",
+        ModuleBinding::Global,
+        borrowed_scoped_host_fn(move |scope, args: MultiValue<'_>| {
+            let mut iter = args.into_vec().into_iter();
+            let prompt_val = iter.next().unwrap_or(ScopedValue::Nil);
+            let prompt = String::from_lua(prompt_val, scope)?;
+            let default_val = iter.next().unwrap_or(ScopedValue::Nil);
+            let default = if matches!(default_val, ScopedValue::Nil) {
+                ConfirmDefault::No
+            } else if bool::from_lua(default_val, scope)? {
+                ConfirmDefault::Yes
+            } else {
+                ConfirmDefault::No
+            };
+            if rt_confirm.auto_yes {
+                return true.into_lua_multi(scope);
+            }
+            if rt_confirm.json_mode || !io::stdin().is_terminal() {
+                return Err(RuntimeError::external(
+                    "ctx.confirm requires an interactive terminal (pass `--yes` to auto-confirm)",
+                ));
+            }
+            let hint = match default {
+                ConfirmDefault::Yes => "[Y/n]",
+                ConfirmDefault::No => "[y/N]",
+            };
+            let mut err_out = io::stderr();
+            write!(err_out, "{prompt} {hint} ")
+                .and_then(|()| err_out.flush())
+                .map_err(|err| RuntimeError::external(format!("ctx.confirm write error: {err}")))?;
+            let mut line = String::new();
+            io::stdin()
+                .read_line(&mut line)
+                .map_err(|err| RuntimeError::external(format!("ctx.confirm read error: {err}")))?;
+            parse_confirm_answer(&line, default).into_lua_multi(scope)
+        }),
+    );
+}
+
+fn install_prompt_fn(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
+    let rt_prompt = Arc::clone(rt);
+    builder.scoped_function(
+        "__malm_prompt",
+        ModuleBinding::Global,
+        borrowed_scoped_host_fn(move |scope, args: MultiValue<'_>| {
+            let mut iter = args.into_vec().into_iter();
+            let prompt_val = iter.next().unwrap_or(ScopedValue::Nil);
+            let prompt = String::from_lua(prompt_val, scope)?;
+            let opts_val = iter.next().unwrap_or(ScopedValue::Nil);
+            let opts = decode_prompt_opts(scope, opts_val)?;
+
+            if let Some(ref def) = opts.default
+                && !opts.choices.is_empty()
+                && !opts.choices.iter().any(|c| c == def)
+            {
+                return Err(RuntimeError::external(format!(
+                    "ctx.prompt: default `{def}` is not in allowed choices"
+                )));
+            }
+
+            if rt_prompt.json_mode || !io::stdin().is_terminal() {
+                if let Some(def) = opts.default {
+                    return def.into_lua_multi(scope);
+                }
+                if opts.allow_empty && opts.choices.is_empty() {
+                    return String::new().into_lua_multi(scope);
+                }
+                return Err(RuntimeError::external(
+                    "ctx.prompt requires an interactive terminal",
+                ));
+            }
+
+            let choices_hint = if opts.choices.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", opts.choices.join("/"))
+            };
+            let default_hint = match opts.default.as_deref() {
+                Some(def) if !def.is_empty() => format!(" [{def}]"),
+                _ => String::new(),
+            };
+
+            let mut err_out = io::stderr();
+            loop {
+                write!(err_out, "{prompt}{choices_hint}{default_hint} ")
+                    .and_then(|()| err_out.flush())
+                    .map_err(|err| {
+                        RuntimeError::external(format!("ctx.prompt write error: {err}"))
+                    })?;
+                let mut line = String::new();
+                let n = io::stdin().read_line(&mut line).map_err(|err| {
+                    RuntimeError::external(format!("ctx.prompt read error: {err}"))
+                })?;
+                if n == 0 {
+                    if let Some(def) = opts.default {
+                        return def.into_lua_multi(scope);
+                    }
+                    return Err(RuntimeError::external(
+                        "ctx.prompt: unexpected EOF on stdin",
+                    ));
+                }
+                match validate_prompt_answer(&line, &opts) {
+                    Ok(ans) => return ans.into_lua_multi(scope),
+                    Err(msg) => {
+                        drop(writeln!(err_out, "  {msg}"));
+                    }
+                }
+            }
+        }),
+    );
+}
+
+fn install_select_fn(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
+    let rt_select = Arc::clone(rt);
+    builder.scoped_function(
+        "__malm_select",
+        ModuleBinding::Global,
+        borrowed_scoped_host_fn(move |scope, args: MultiValue<'_>| {
+            let mut iter = args.into_vec().into_iter();
+            let prompt_val = iter.next().unwrap_or(ScopedValue::Nil);
+            let prompt = String::from_lua(prompt_val, scope)?;
+            let choices_val = iter.next().unwrap_or(ScopedValue::Nil);
+            let choices = decode_string_list(scope, choices_val, "ctx.select choices")?;
+            if choices.is_empty() {
+                return Err(RuntimeError::external(
+                    "ctx.select: choices list cannot be empty",
+                ));
+            }
+            let default_val = iter.next().unwrap_or(ScopedValue::Nil);
+            let default_idx = decode_select_default(scope, default_val, &choices)?;
+
+            if rt_select.auto_yes || rt_select.json_mode || !io::stdin().is_terminal() {
+                if let Some(choice) = default_idx.and_then(|idx| choices.get(idx)) {
+                    return choice.as_str().into_lua_multi(scope);
+                }
+                return Err(RuntimeError::external(
+                    "ctx.select requires an interactive terminal (or a default choice)",
+                ));
+            }
+
+            let mut err_out = io::stderr();
+            writeln!(err_out, "{prompt}")
+                .map_err(|err| RuntimeError::external(format!("ctx.select write error: {err}")))?;
+            for (i, choice) in choices.iter().enumerate() {
+                let suffix = if default_idx == Some(i) {
+                    " (default)"
+                } else {
+                    ""
+                };
+                writeln!(err_out, "  {}) {choice}{suffix}", i + 1).map_err(|err| {
+                    RuntimeError::external(format!("ctx.select write error: {err}"))
+                })?;
+            }
+            let def_hint = default_idx.map_or_else(String::new, |i| format!(" [{}]", i + 1));
+
+            loop {
+                write!(err_out, "Choice{def_hint}: ")
+                    .and_then(|()| err_out.flush())
+                    .map_err(|err| {
+                        RuntimeError::external(format!("ctx.select write error: {err}"))
+                    })?;
+                let mut line = String::new();
+                let n = io::stdin().read_line(&mut line).map_err(|err| {
+                    RuntimeError::external(format!("ctx.select read error: {err}"))
+                })?;
+                if n == 0 {
+                    if let Some(choice) = default_idx.and_then(|idx| choices.get(idx)) {
+                        return choice.as_str().into_lua_multi(scope);
+                    }
+                    return Err(RuntimeError::external(
+                        "ctx.select: unexpected EOF on stdin",
+                    ));
+                }
+                match parse_select_answer(&line, &choices, default_idx) {
+                    Ok(chosen) => return chosen.into_lua_multi(scope),
+                    Err(msg) => {
+                        drop(writeln!(err_out, "  {msg}"));
+                    }
+                }
+            }
+        }),
+    );
+}
+
+fn install_multi_select_fn(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
+    let rt_multi = Arc::clone(rt);
+    builder.scoped_function(
+        "__malm_multi_select",
+        ModuleBinding::Global,
+        borrowed_scoped_host_fn(move |scope, args: MultiValue<'_>| {
+            let mut iter = args.into_vec().into_iter();
+            let prompt_val = iter.next().unwrap_or(ScopedValue::Nil);
+            let prompt = String::from_lua(prompt_val, scope)?;
+            let choices_val = iter.next().unwrap_or(ScopedValue::Nil);
+            let choices = decode_string_list(scope, choices_val, "ctx.multi_select choices")?;
+            if choices.is_empty() {
+                return Err(RuntimeError::external(
+                    "ctx.multi_select: choices list cannot be empty",
+                ));
+            }
+            let defaults_val = iter.next().unwrap_or(ScopedValue::Nil);
+            let defaults = if matches!(defaults_val, ScopedValue::Nil) {
+                None
+            } else {
+                let list = decode_string_list(scope, defaults_val, "ctx.multi_select defaults")?;
+                for d in &list {
+                    if !choices.iter().any(|c| c == d) {
+                        return Err(RuntimeError::external(format!(
+                            "ctx.multi_select: default `{d}` is not in choices"
+                        )));
+                    }
+                }
+                Some(list)
+            };
+
+            if rt_multi.auto_yes || rt_multi.json_mode || !io::stdin().is_terminal() {
+                if let Some(defs) = defaults {
+                    return encode_string_list(scope, &defs)?.into_lua_multi(scope);
+                }
+                return Err(RuntimeError::external(
+                    "ctx.multi_select requires an interactive terminal (or defaults)",
+                ));
+            }
+
+            let default_set = defaults.clone().unwrap_or_default();
+            let mut err_out = io::stderr();
+            writeln!(
+                err_out,
+                "{prompt} (comma-separated numbers/names, 'all', or 'none')"
+            )
+            .map_err(|err| {
+                RuntimeError::external(format!("ctx.multi_select write error: {err}"))
+            })?;
+            let mut def_nums = Vec::new();
+            for (i, choice) in choices.iter().enumerate() {
+                let checked = default_set.iter().any(|d| d == choice);
+                if checked {
+                    def_nums.push((i + 1).to_string());
+                }
+                let mark = if checked { "x" } else { " " };
+                writeln!(err_out, "  {}) [{mark}] {choice}", i + 1).map_err(|err| {
+                    RuntimeError::external(format!("ctx.multi_select write error: {err}"))
+                })?;
+            }
+            let def_hint = if def_nums.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", def_nums.join(","))
+            };
+
+            loop {
+                write!(err_out, "Selection{def_hint}: ")
+                    .and_then(|()| err_out.flush())
+                    .map_err(|err| {
+                        RuntimeError::external(format!("ctx.multi_select write error: {err}"))
+                    })?;
+                let mut line = String::new();
+                let n = io::stdin().read_line(&mut line).map_err(|err| {
+                    RuntimeError::external(format!("ctx.multi_select read error: {err}"))
+                })?;
+                if n == 0 {
+                    if let Some(defs) = defaults {
+                        return encode_string_list(scope, &defs)?.into_lua_multi(scope);
+                    }
+                    return Err(RuntimeError::external(
+                        "ctx.multi_select: unexpected EOF on stdin",
+                    ));
+                }
+                match parse_multi_select_answer(&line, &choices, defaults.as_deref()) {
+                    Ok(selected) => {
+                        return encode_string_list(scope, &selected)?.into_lua_multi(scope);
+                    }
+                    Err(msg) => {
+                        drop(writeln!(err_out, "  {msg}"));
+                    }
+                }
+            }
+        }),
+    );
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PromptOpts {
+    pub(crate) default: Option<String>,
+    pub(crate) allow_empty: bool,
+    pub(crate) choices: Vec<String>,
+}
+
+fn decode_prompt_opts<'s>(
+    scope: &Scope<'s>,
+    val: ScopedValue<'s>,
+) -> Result<PromptOpts, RuntimeError> {
+    if matches!(val, ScopedValue::Nil) {
+        return Ok(PromptOpts::default());
+    }
+    if matches!(val, ScopedValue::String(_)) {
+        return Ok(PromptOpts {
+            default: Some(String::from_lua(val, scope)?),
+            allow_empty: false,
+            choices: Vec::new(),
+        });
+    }
+    if let ScopedValue::Table(tbl) = val {
+        let mut opts = PromptOpts::default();
+        let def_val: ScopedValue<'s> = tbl.get(scope, "default")?;
+        if !matches!(def_val, ScopedValue::Nil) {
+            opts.default = Some(String::from_lua(def_val, scope)?);
+        }
+        let empty_val: ScopedValue<'s> = tbl.get(scope, "allow_empty")?;
+        if !matches!(empty_val, ScopedValue::Nil) {
+            opts.allow_empty = bool::from_lua(empty_val, scope)?;
+        }
+        let choices_val: ScopedValue<'s> = tbl.get(scope, "choices")?;
+        if !matches!(choices_val, ScopedValue::Nil) {
+            opts.choices = decode_string_list(scope, choices_val, "ctx.prompt choices")?;
+        }
+        return Ok(opts);
+    }
+    Err(RuntimeError::external(format!(
+        "ctx.prompt opts expects string or table, got {}",
+        val.type_name()
+    )))
+}
+
+fn decode_string_list<'s>(
+    scope: &Scope<'s>,
+    val: ScopedValue<'s>,
+    label: &str,
+) -> Result<Vec<String>, RuntimeError> {
+    let ScopedValue::Table(tbl) = val else {
+        return Err(RuntimeError::external(format!(
+            "{label} expects {{ string }}, got {}",
+            val.type_name()
+        )));
+    };
+    let mut out = Vec::new();
+    let mut idx = 1i64;
+    loop {
+        let item: ScopedValue<'s> = tbl.get(scope, idx)?;
+        if matches!(item, ScopedValue::Nil) {
+            break;
+        }
+        if matches!(item, ScopedValue::String(_)) {
+            out.push(String::from_lua(item, scope)?);
+        } else {
+            return Err(RuntimeError::external(format!(
+                "{label} element {idx} must be string, got {}",
+                item.type_name()
+            )));
+        }
+        idx += 1;
+    }
+    Ok(out)
+}
+
+fn encode_string_list<'s>(scope: &Scope<'s>, items: &[String]) -> Result<Table<'s>, RuntimeError> {
+    let tbl = scope.create_table()?;
+    for (idx, item) in items.iter().enumerate() {
+        tbl.set_index(
+            scope,
+            u64::try_from(idx + 1).unwrap_or(u64::MAX),
+            item.as_str(),
+        )?;
+    }
+    Ok(tbl)
+}
+
+fn decode_select_default<'s>(
+    scope: &Scope<'s>,
+    val: ScopedValue<'s>,
+    choices: &[String],
+) -> Result<Option<usize>, RuntimeError> {
+    if matches!(val, ScopedValue::Nil) {
+        return Ok(None);
+    }
+    if matches!(val, ScopedValue::String(_)) {
+        let s = String::from_lua(val, scope)?;
+        let pos = choices.iter().position(|c| c == &s).ok_or_else(|| {
+            RuntimeError::external(format!("ctx.select: default `{s}` is not in choices"))
+        })?;
+        return Ok(Some(pos));
+    }
+    if let ScopedValue::Integer(i) = val {
+        let idx = usize::try_from(i)
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .filter(|&n| n < choices.len())
+            .ok_or_else(|| {
+                RuntimeError::external(format!("ctx.select: default index {i} out of range"))
+            })?;
+        return Ok(Some(idx));
+    }
+    if let ScopedValue::Number(n) = val
+        && n.fract() == 0.0
+        && n >= 1.0
+    {
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "validated positive integral 1-based choice index"
+        )]
+        let one_based = n as usize;
+        let idx = one_based
+            .checked_sub(1)
+            .filter(|&k| k < choices.len())
+            .ok_or_else(|| {
+                RuntimeError::external(format!("ctx.select: default index {n} out of range"))
+            })?;
+        return Ok(Some(idx));
+    }
+    Err(RuntimeError::external(format!(
+        "ctx.select default expects string or 1-based number, got {}",
+        val.type_name()
+    )))
+}
+
+pub(crate) fn validate_prompt_answer(input: &str, opts: &PromptOpts) -> Result<String, String> {
+    let trimmed = input.trim_end_matches(['\r', '\n']);
+    let value = if trimmed.is_empty() {
+        if let Some(ref def) = opts.default {
+            def.clone()
+        } else if opts.allow_empty && opts.choices.is_empty() {
+            return Ok(String::new());
+        } else {
+            return Err("Value cannot be empty.".to_owned());
+        }
+    } else {
+        trimmed.to_owned()
+    };
+
+    if !opts.choices.is_empty() && !opts.choices.iter().any(|c| c == &value) {
+        return Err(format!(
+            "Invalid value `{value}`; expected one of: {}",
+            opts.choices.join(", ")
+        ));
+    }
+    Ok(value)
+}
+
+pub(crate) fn parse_select_answer(
+    input: &str,
+    choices: &[String],
+    default_idx: Option<usize>,
+) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return default_idx
+            .and_then(|idx| choices.get(idx).cloned())
+            .ok_or_else(|| format!("Enter a number (1-{}) or choice name.", choices.len()));
+    }
+    if let Ok(num) = trimmed.parse::<usize>()
+        && let Some(choice) = num.checked_sub(1).and_then(|idx| choices.get(idx))
+    {
+        return Ok(choice.clone());
+    }
+    if let Some(choice) = choices.iter().find(|c| c.as_str() == trimmed) {
+        return Ok(choice.clone());
+    }
+    Err(format!(
+        "Invalid choice `{trimmed}`; enter 1-{} or one of: {}",
+        choices.len(),
+        choices.join(", ")
+    ))
+}
+
+pub(crate) fn parse_multi_select_answer(
+    input: &str,
+    choices: &[String],
+    defaults: Option<&[String]>,
+) -> Result<Vec<String>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(defaults.map_or_default(<[String]>::to_vec));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "all" {
+        return Ok(choices.to_vec());
+    }
+    if lower == "none" {
+        return Ok(Vec::new());
+    }
+    let mut picked = vec![false; choices.len()];
+    for token in trimmed.split(',') {
+        let part = token.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Ok(num) = part.parse::<usize>()
+            && let Some(slot) = num.checked_sub(1).and_then(|idx| picked.get_mut(idx))
+        {
+            *slot = true;
+            continue;
+        }
+        if let Some(idx) = choices.iter().position(|c| c == part) {
+            if let Some(slot) = picked.get_mut(idx) {
+                *slot = true;
+            }
+            continue;
+        }
+        return Err(format!(
+            "Invalid item `{part}`; enter comma-separated 1-{}, choice names, 'all', or 'none'.",
+            choices.len()
+        ));
+    }
+    let mut out = Vec::new();
+    for (idx, selected) in picked.into_iter().enumerate() {
+        if selected && let Some(choice) = choices.get(idx) {
+            out.push(choice.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn install_json_fns(builder: &mut dyn Installer) {
+    builder.scoped_function(
+        "__malm_json_decode",
+        ModuleBinding::Global,
+        borrowed_scoped_host_fn(|scope, args: MultiValue<'_>| {
+            let val = args
+                .into_vec()
+                .into_iter()
+                .next()
+                .unwrap_or(ScopedValue::Nil);
+            let text = String::from_lua(val, scope)?;
+            let parsed: JsonValue = serde_json::from_str(&text)
+                .map_err(|err| RuntimeError::external(format!("ctx.json.decode: {err}")))?;
+            json_to_lua(scope, &parsed, 0)?.into_lua_multi(scope)
+        }),
+    );
+
+    builder.scoped_function(
+        "__malm_json_encode",
+        ModuleBinding::Global,
+        borrowed_scoped_host_fn(|scope, args: MultiValue<'_>| {
+            let val = args
+                .into_vec()
+                .into_iter()
+                .next()
+                .unwrap_or(ScopedValue::Nil);
+            let json = lua_to_json(scope, val, 0)?;
+            let encoded = serde_json::to_string(&json)
+                .map_err(|err| RuntimeError::external(format!("ctx.json.encode: {err}")))?;
+            encoded.into_lua_multi(scope)
+        }),
+    );
+}
+
+const MAX_JSON_DEPTH: usize = 64;
+
+fn json_to_lua<'s>(
+    scope: &Scope<'s>,
+    value: &JsonValue,
+    depth: usize,
+) -> Result<ScopedValue<'s>, RuntimeError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(RuntimeError::external(
+            "ctx.json.decode: maximum nesting depth exceeded",
+        ));
+    }
+    match value {
+        JsonValue::Null => Ok(ScopedValue::Nil),
+        JsonValue::Bool(b) => Ok(ScopedValue::Boolean(*b)),
+        JsonValue::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                Ok(ScopedValue::Number(f))
+            } else {
+                Err(RuntimeError::external(format!(
+                    "ctx.json.decode: unsupported JSON number `{n}`"
+                )))
+            }
+        }
+        JsonValue::String(s) => s.as_str().into_lua(scope),
+        JsonValue::Array(items) => {
+            let tbl = scope.create_table()?;
+            for (idx, item) in items.iter().enumerate() {
+                let lua_item = json_to_lua(scope, item, depth + 1)?;
+                tbl.set_index(scope, u64::try_from(idx + 1).unwrap_or(u64::MAX), lua_item)?;
+            }
+            Ok(ScopedValue::Table(tbl))
+        }
+        JsonValue::Object(map) => {
+            let tbl = scope.create_table()?;
+            for (k, v) in map {
+                let lua_val = json_to_lua(scope, v, depth + 1)?;
+                tbl.set(scope, k.as_str(), lua_val)?;
+            }
+            Ok(ScopedValue::Table(tbl))
+        }
+    }
+}
+
+fn lua_to_json<'s>(
+    scope: &Scope<'s>,
+    val: ScopedValue<'s>,
+    depth: usize,
+) -> Result<JsonValue, RuntimeError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(RuntimeError::external(
+            "ctx.json.encode: maximum nesting depth exceeded (cyclic table?)",
+        ));
+    }
+    match val {
+        ScopedValue::Nil => Ok(JsonValue::Null),
+        ScopedValue::Boolean(b) => Ok(JsonValue::Bool(b)),
+        ScopedValue::Integer(i) => Ok(JsonValue::Number(Number::from(i))),
+        ScopedValue::Number(n) => Number::from_f64(n).map(JsonValue::Number).ok_or_else(|| {
+            RuntimeError::external(format!("ctx.json.encode: non-finite number `{n}`"))
+        }),
+        ScopedValue::String(_) => Ok(JsonValue::String(String::from_lua(val, scope)?)),
+        ScopedValue::Table(tbl) => lua_table_to_json(scope, tbl, depth),
+        ScopedValue::Vector(_)
+        | ScopedValue::LightUserdata { .. }
+        | ScopedValue::Function(_)
+        | ScopedValue::Userdata(_)
+        | ScopedValue::Thread(_)
+        | ScopedValue::Buffer(_)
+        | _ => Err(RuntimeError::external(format!(
+            "ctx.json.encode: unsupported Luau type `{}`",
+            val.type_name()
+        ))),
+    }
+}
+
+fn lua_table_to_json<'s>(
+    scope: &Scope<'s>,
+    tbl: Table<'s>,
+    depth: usize,
+) -> Result<JsonValue, RuntimeError> {
+    let pairs = tbl.pairs(scope)?;
+    if pairs.is_empty() {
+        return Ok(JsonValue::Object(Map::new()));
+    }
+
+    let mut int_entries: Vec<(i64, ScopedValue<'s>)> = Vec::with_capacity(pairs.len());
+    let mut all_int = true;
+    for (k, v) in &pairs {
+        if let ScopedValue::Integer(i) = *k
+            && i >= 1
+        {
+            int_entries.push((i, *v));
+        } else if let ScopedValue::Number(n) = *k
+            && n.fract() == 0.0
+            && n >= 1.0
+        {
+            #[expect(
+                clippy::as_conversions,
+                clippy::cast_possible_truncation,
+                reason = "validated integral positive f64 table index"
+            )]
+            int_entries.push((n as i64, *v));
+        } else {
+            all_int = false;
+            break;
+        }
+    }
+
+    if all_int {
+        int_entries.sort_by_key(|(k, _)| *k);
+        let contiguous = int_entries
+            .iter()
+            .enumerate()
+            .all(|(idx, (k, _))| usize::try_from(*k - 1).ok() == Some(idx));
+        if contiguous {
+            let mut arr = Vec::with_capacity(int_entries.len());
+            for (_, v) in int_entries {
+                arr.push(lua_to_json(scope, v, depth + 1)?);
+            }
+            return Ok(JsonValue::Array(arr));
+        }
+    }
+
+    let mut map = Map::new();
+    for (k, v) in pairs {
+        if !matches!(k, ScopedValue::String(_)) {
+            return Err(RuntimeError::external(format!(
+                "ctx.json.encode: object keys must be strings, got `{}`",
+                k.type_name()
+            )));
+        }
+        let key = String::from_lua(k, scope)?;
+        map.insert(key, lua_to_json(scope, v, depth + 1)?);
+    }
+    Ok(JsonValue::Object(map))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmDefault {
+    Yes,
+    No,
+}
+
+pub(crate) fn parse_confirm_answer(input: &str, default: ConfirmDefault) -> bool {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return default == ConfirmDefault::Yes;
+    }
+    matches!(trimmed.to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_effective_uid_from_proc_status(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            // Format: Uid:\t<real>\t<effective>\t<saved>\t<fs>
+            return rest.split_whitespace().nth(1)?.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+fn is_effective_root() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = fs::read_to_string("/proc/self/status")
+            && let Some(euid) = parse_effective_uid_from_proc_status(&status)
+        {
+            return euid == 0;
+        }
+        false
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "0")
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 fn install_fs_fns(builder: &mut dyn Installer, rt: &Arc<TaskRuntime>) {
@@ -585,6 +1359,17 @@ local ctx = {
         basename = __malm_path_basename,
         dirname = __malm_path_dirname,
     },
+    json = {
+        decode = __malm_json_decode,
+        encode = __malm_json_encode,
+    },
+    yes = __malm_yes,
+    is_tty = __malm_is_tty,
+    is_root = __malm_is_root,
+    confirm = __malm_confirm,
+    prompt = __malm_prompt,
+    select = __malm_select,
+    multi_select = __malm_multi_select,
 }
 task.run(ctx)
 "#;

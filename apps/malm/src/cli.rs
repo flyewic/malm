@@ -968,7 +968,7 @@ const BASH_COMPLETIONS: &str = r#"_malm() {
             COMPREPLY=( $(compgen -W "-a --all --json" -- "${cur}") )
             ;;
         explain)
-            COMPREPLY=( $(compgen -W "malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path fs path toml --json" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.luau.ctx.json malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path ctx.json fs path json toml --json" -- "${cur}") )
             ;;
         validate)
             COMPREPLY=( $(compgen -W "--backend --json" -- "${cur}") )
@@ -1058,7 +1058,7 @@ _malm() {
                     _arguments '(-a --all)'{-a,--all}'[Include private tasks]'
                     ;;
                 explain)
-                    _values 'topic' malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path fs path toml
+                    _values 'topic' malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.luau.ctx.json malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path ctx.json fs path json toml
                     ;;
                 validate)
                     _arguments '--backend[Test compatibility against backend]:backend:(nix aqua brew)'
@@ -1122,7 +1122,7 @@ complete -c malm -n '__fish_seen_subcommand_from run' -l dry-run -d 'Preview ste
 complete -c malm -n '__fish_seen_subcommand_from run' -s y -l yes -d 'Skip confirmation prompts'
 complete -c malm -n '__fish_seen_subcommand_from run' -l no-deps -d 'Skip task dependencies'
 complete -c malm -n '__fish_seen_subcommand_from tasks' -s a -l all -d 'Include private tasks'
-complete -c malm -n '__fish_seen_subcommand_from explain' -a 'malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path fs path toml'
+complete -c malm -n '__fish_seen_subcommand_from explain' -a 'malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.luau.ctx.json malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path ctx.json fs path json toml'
 complete -c malm -n '__fish_seen_subcommand_from validate' -l backend -x -a 'nix aqua brew' -d 'Test compatibility against backend'
 complete -c malm -n '__fish_seen_subcommand_from help' -a 'init use remove install update list run tasks check validate types explain shell x search versions activate completions doctor clean cache help'
 complete -c malm -n '__fish_seen_subcommand_from activate completions' -a 'bash zsh fish'

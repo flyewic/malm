@@ -819,6 +819,7 @@ return malm.config({
                 args,
                 passthrough: Vec::new(),
                 json_mode: false,
+                auto_yes: false,
             },
         )
         .unwrap();
@@ -827,6 +828,135 @@ return malm.config({
             std::fs::read_to_string(dir.join("out.txt")).unwrap(),
             "hi flye from malm"
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn confirm_answer_parsing_handles_defaults_and_cases() {
+        use task_rt::ConfirmDefault;
+        assert!(!task_rt::parse_confirm_answer("", ConfirmDefault::No));
+        assert!(task_rt::parse_confirm_answer("", ConfirmDefault::Yes));
+        assert!(task_rt::parse_confirm_answer("y\n", ConfirmDefault::No));
+        assert!(task_rt::parse_confirm_answer(
+            "  YES \r\n",
+            ConfirmDefault::No
+        ));
+        assert!(!task_rt::parse_confirm_answer("n\n", ConfirmDefault::Yes));
+        assert!(!task_rt::parse_confirm_answer("nope", ConfirmDefault::Yes));
+    }
+
+    #[test]
+    fn prompt_select_and_multi_select_parsers_validate_choices_and_defaults() {
+        let opts = task_rt::PromptOpts {
+            default: Some("kolbo".into()),
+            allow_empty: false,
+            choices: vec!["kolbo".into(), "laptop".into(), "bropor".into()],
+        };
+        assert_eq!(
+            task_rt::validate_prompt_answer("\n", &opts).unwrap(),
+            "kolbo"
+        );
+        assert_eq!(
+            task_rt::validate_prompt_answer("laptop\n", &opts).unwrap(),
+            "laptop"
+        );
+        assert!(task_rt::validate_prompt_answer("invalid\n", &opts).is_err());
+
+        let choices = vec!["limine".into(), "tpm2".into(), "cleanup".into()];
+        assert_eq!(
+            task_rt::parse_select_answer("", &choices, Some(1)).unwrap(),
+            "tpm2"
+        );
+        assert_eq!(
+            task_rt::parse_select_answer("3", &choices, None).unwrap(),
+            "cleanup"
+        );
+        assert_eq!(
+            task_rt::parse_select_answer("limine", &choices, None).unwrap(),
+            "limine"
+        );
+        assert!(task_rt::parse_select_answer("9", &choices, None).is_err());
+
+        assert_eq!(
+            task_rt::parse_multi_select_answer("3, 1, 1", &choices, None).unwrap(),
+            vec!["limine", "cleanup"]
+        );
+        assert_eq!(
+            task_rt::parse_multi_select_answer("all", &choices, None).unwrap(),
+            choices
+        );
+        assert_eq!(
+            task_rt::parse_multi_select_answer("none", &choices, None).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(task_rt::parse_multi_select_answer("bogus", &choices, None).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_effective_uid_from_proc_status() {
+        let sample = "Name:\tmalm\nUid:\t1000\t0\t0\t0\nGid:\t100\t100\t100\t100\n";
+        assert_eq!(
+            task_rt::parse_effective_uid_from_proc_status(sample),
+            Some(0)
+        );
+        let user = "Name:\tmalm\nUid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(
+            task_rt::parse_effective_uid_from_proc_status(user),
+            Some(1000)
+        );
+    }
+
+    #[test]
+    fn runs_imperative_luau_task_with_json_confirm_prompt_and_runtime_probes() {
+        let dir = std::env::temp_dir().join(format!("malm-script-rt-io-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let script = r#"
+--!strict
+local malm = require("@malm")
+malm.task("probe", function(t)
+    t.on_run(function(ctx)
+        local decoded = ctx.json.decode('{"installed":true,"vendors":["microsoft","builtin-db"],"count":2}')
+        assert(decoded.installed == true)
+        assert(decoded.vendors[1] == "microsoft")
+        assert(decoded.count == 2)
+        assert(ctx.yes == true)
+        assert(ctx.confirm("Proceed?", false) == true)
+        assert(type(ctx.is_tty()) == "boolean")
+        assert(type(ctx.is_root()) == "boolean")
+        local fallback = ctx.prompt("Host", { default = "kolbo", choices = { "kolbo", "laptop" } })
+        local picked = ctx.select("Loader", { "systemd-boot", "limine" }, 2)
+        local feats = ctx.multi_select("Features", { "sb", "tpm2" }, { "sb", "tpm2" })
+        local encoded = ctx.json.encode({ host = fallback, loader = picked, feats = feats, ok = true })
+        ctx.fs.write(ctx.path.join(ctx.cwd, "result.json"), encoded)
+    end)
+end)
+"#;
+
+        run_malm_luau_task(
+            script,
+            "malm.luau",
+            "probe",
+            &HostContext::default(),
+            TaskRuntime {
+                cwd: dir.clone(),
+                env: BTreeMap::new(),
+                args: BTreeMap::new(),
+                passthrough: Vec::new(),
+                json_mode: true,
+                auto_yes: true,
+            },
+        )
+        .unwrap();
+
+        let written = std::fs::read_to_string(dir.join("result.json")).unwrap();
+        let parsed: JsonValue = serde_json::from_str(&written).unwrap();
+        assert_eq!(parsed["host"], "kolbo");
+        assert_eq!(parsed["loader"], "limine");
+        assert_eq!(parsed["feats"], serde_json::json!(["sb", "tpm2"]));
+        assert_eq!(parsed["ok"], true);
         drop(std::fs::remove_dir_all(&dir));
     }
 }

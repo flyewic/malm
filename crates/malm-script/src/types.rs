@@ -84,6 +84,24 @@ export type PathApi = {
     dirname: (path: string) -> string,
 }
 
+--- Options passed as the second argument to `ctx.prompt(prompt, opts?)`.
+export type PromptOpts = {
+    --- Default value returned when input is empty (or non-interactive).
+    default: string?,
+    --- Allow empty input when no default is set (default: `false`; re-prompts if empty).
+    allow_empty: boolean?,
+    --- Optional list of allowed values (re-prompts until input matches one of them).
+    choices: { string }?,
+}
+
+--- JSON helpers available on `ctx.json` inside `t.on_run(function(ctx) ... end)`.
+export type JsonApi = {
+    --- Parse a UTF-8 JSON string into a Luau value (`nil`, boolean, number, string, or table).
+    decode: (text: string) -> any,
+    --- Serialize a Luau value into a compact UTF-8 JSON string.
+    encode: (value: any) -> string,
+}
+
 --- Runtime context (`ctx`) passed to `t.on_run(function(ctx) ... end)` during `malm run`.
 export type TaskContext = {
     --- Host OS (`linux`, `macos`, `windows`).
@@ -110,6 +128,22 @@ export type TaskContext = {
     fs: FsApi,
     --- Path manipulation helpers (see `malm explain ctx.path`).
     path: PathApi,
+    --- JSON encode/decode helpers (see `malm explain ctx.json`).
+    json: JsonApi,
+    --- True when `--yes` / `-y` was passed to `malm run`.
+    yes: boolean,
+    --- True when standard input is attached to an interactive terminal.
+    is_tty: () -> boolean,
+    --- True when the effective user ID is root (0 on Unix, always false on Windows).
+    is_root: () -> boolean,
+    --- Prompt `[y/N]` (or `[Y/n]` when `default` is true) on stderr; returns true immediately under `--yes`.
+    confirm: (prompt: string, default: boolean?) -> boolean,
+    --- Read a line of text from stdin (`opts` may be a default string or `PromptOpts` table with `default`, `allow_empty`, `choices`).
+    prompt: (prompt: string, opts: (string | PromptOpts)?) -> string,
+    --- Display a numbered menu on stderr and return the selected choice (`default` may be a choice string or 1-based index).
+    select: (prompt: string, choices: { string }, default: (string | number)?) -> string,
+    --- Display a numbered multi-select menu on stderr (comma-separated numbers/names, `all`, `none`) and return selected choices.
+    multi_select: (prompt: string, choices: { string }, defaults: { string }?) -> { string },
     --- Write a line to stdout (or stderr under `--json`).
     print: (msg: string) -> (),
     --- Write a line to stderr.

@@ -590,6 +590,7 @@ pub(crate) fn cmd_run(engine: &Engine, args: &RunArgs, mode: OutputMode) -> Resu
                 &mutations,
                 &args.passthrough,
                 is_target,
+                args.yes,
                 mode,
             )? {
                 if mode == OutputMode::Json {
@@ -724,7 +725,7 @@ fn run_shell_task_cmd(
 
 #[expect(
     clippy::fn_params_excessive_bools,
-    reason = "internal helper forwarding is_target flag"
+    reason = "internal helper forwarding is_target and auto_yes flags"
 )]
 fn run_luau_task_step(
     step: &malm_engine::PreparedTaskStep,
@@ -732,6 +733,7 @@ fn run_luau_task_step(
     mutations: &[EnvMutation],
     passthrough: &[OsString],
     is_target: bool,
+    auto_yes: bool,
     mode: OutputMode,
 ) -> Result<Option<u8>> {
     let source = fs::read_to_string(script_path).map_err(|err| {
@@ -765,6 +767,7 @@ fn run_luau_task_step(
         args: step.bound_args.clone(),
         passthrough: passthrough_strings,
         json_mode: mode == OutputMode::Json,
+        auto_yes,
     };
     let filename = script_path.display().to_string();
     match run_malm_luau_task(

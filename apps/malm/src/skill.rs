@@ -26,7 +26,7 @@ Use `--json` on any inspection or mutation command for structured machine-readab
 - `malm validate [--backend <name>]`: validate configs, Luau types, task DAG, backend compatibility (`[tools]` vs `[libraries]`), host readiness (e.g. `nix` availability), and `malm.lock` checksum integrity. Pass `--backend aqua|brew|nix` to test compatibility against a specific backend without editing configs.
 - `malm types [--setup]`: print `@malm` Luau type definitions (with `---` hover docs), or with `--setup` write `.malm/malm.luau` and `.luaurc` so Zed/VS Code/Neovim (`luau-lsp`) resolve `require("@malm")` automatically.
 - `malm explain [topic]`: inspect authoritative API and schema docs generated directly from `@malm` Luau types and `docs/*.md`.
-  - Topics: `malm.luau` (`luau`), `malm.luau.task` (`task`), `malm.luau.ctx` (`ctx`), `malm.luau.ctx.fs` (`ctx.fs`, `fs`), `malm.luau.ctx.path` (`ctx.path`, `path`), `malm.toml` (`toml`), `backends` (`nix`, `aqua`, `brew`), `env`, `gc`, `versions`, plus any Luau type name (`ExecResult`, `TaskSpec`, `MalmConfig`, `ToolSpec`, etc.).
+  - Topics: `malm.luau` (`luau`), `malm.luau.task` (`task`), `malm.luau.ctx` (`ctx`), `malm.luau.ctx.fs` (`ctx.fs`, `fs`), `malm.luau.ctx.path` (`ctx.path`, `path`), `malm.luau.ctx.json` (`ctx.json`, `json`), `malm.toml` (`toml`), `backends` (`nix`, `aqua`, `brew`), `env`, `gc`, `versions`, plus any Luau type name (`ExecResult`, `TaskSpec`, `MalmConfig`, `ToolSpec`, etc.).
   - Run `malm explain` (or `malm --json explain`) to list all topics and types with their source paths.
 - `malm help [subcommand]`: print top-level or subcommand usage help.
 - `malm shell <pkg[@ver]>...`: launch an ephemeral interactive subshell with those packages.
@@ -93,7 +93,7 @@ older_than = "1d"
 `malm.luau` imports `local malm = require("@malm")` and calls builder functions directly (no `return` required):
 - Environment & packages: `malm.set_backend(name)`, `malm.set_default_task(name)`, `malm.add_tool(name, ver?, opts?)`, `malm.add_tools({ "pkg@ver", ... } | { pkg = "ver" })`, `malm.add_library(name, ver?, opts?)`, `malm.add_libraries(...)`, `malm.set_env(k, v)`, `malm.set_envs({ ... })`, `malm.is_os(os)`, `malm.is_arch(arch)`.
 - Tasks: `malm.task(name, function(t) ... end)` with `t.desc`, `t.depends(...)`, `t.env(k, v)`, `t.dir(path)`, `t.arg(name, { default?, desc? })`, `t.confirm()`, `t.private()`, `t.run(cmd)`, and `t.on_run(function(ctx) ... end)`.
-- `TaskContext` (`ctx` in `on_run`): `ctx.os`, `ctx.arch`, `ctx.cwd`, `ctx.args`, `ctx.passthrough`, `ctx.env(name)`, `ctx.exec(cmd)`, `ctx.try_exec(cmd)`, `ctx.capture(cmd)`, `ctx.try_capture(cmd)`, `ctx.fs.{exists,is_file,is_dir,read,write,mkdir,remove,copy,chmod}`, `ctx.path.{join,basename,dirname}`, `ctx.print`, `ctx.eprint`.
+- `TaskContext` (`ctx` in `on_run`): `ctx.os`, `ctx.arch`, `ctx.cwd`, `ctx.args`, `ctx.passthrough`, `ctx.yes`, `ctx.env(name)`, `ctx.exec(cmd)`, `ctx.try_exec(cmd)`, `ctx.capture(cmd)`, `ctx.try_capture(cmd)`, `ctx.is_tty()`, `ctx.is_root()`, `ctx.confirm(prompt, default?)`, `ctx.prompt(prompt, opts?)`, `ctx.select(prompt, choices, default?)`, `ctx.multi_select(prompt, choices, defaults?)`, `ctx.fs.{exists,is_file,is_dir,read,write,mkdir,remove,copy,chmod}`, `ctx.path.{join,basename,dirname}`, `ctx.json.{decode,encode}`, `ctx.print`, `ctx.eprint`.
 - Run `malm types --setup` (done automatically by `malm init --luau`) to write `.malm/malm.luau` and `.luaurc` for full `--!strict` autocomplete in Zed, VS Code, and Neovim.
 
 ```luau

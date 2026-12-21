@@ -44,6 +44,7 @@ fn luau_type_mapping(type_name: &str) -> (&str, &'static [&'static str], bool) {
         "TaskContext" => ("malm.luau.ctx", &["ctx", "TaskContext"], true),
         "FsApi" => ("malm.luau.ctx.fs", &["ctx.fs", "fs", "FsApi"], true),
         "PathApi" => ("malm.luau.ctx.path", &["ctx.path", "path", "PathApi"], true),
+        "JsonApi" => ("malm.luau.ctx.json", &["ctx.json", "json", "JsonApi"], true),
         other => (other, &[], false),
     }
 }
@@ -304,6 +305,7 @@ fn load_all_topics() -> (Vec<TopicDoc>, Vec<TopicDoc>) {
         "malm.luau.ctx",
         "malm.luau.ctx.fs",
         "malm.luau.ctx.path",
+        "malm.luau.ctx.json",
     ];
     for wanted in priority {
         if let Some(pos) = luau_primary.iter().position(|t| t.name == wanted) {
