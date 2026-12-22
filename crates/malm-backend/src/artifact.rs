@@ -1,4 +1,4 @@
-//! Supply-chain security helpers shared by HTTP/archive backends (`aqua`, `brew`).
+//! Supply-chain security helpers shared by HTTP/archive backends (`aqua`).
 //!
 //! Enforces HTTPS-only downloads, streaming SHA-256 / SHA-512 verification before
 //! extraction, bounded decompression (zip/tar bomb defense), path-traversal checks
@@ -105,7 +105,6 @@ pub fn build_http_agent() -> Agent {
 pub fn download_and_verify(
     agent: &Agent,
     url: &str,
-    bearer_token: Option<&str>,
     algo: ChecksumAlgo,
     expected: Option<&str>,
     dest_dir: &Path,
@@ -121,12 +120,8 @@ pub fn download_and_verify(
     }
 
     fs::create_dir_all(dest_dir)?;
-    let mut req = agent.get(url);
-    if let Some(token) = bearer_token {
-        req = req.header("Authorization", &format!("Bearer {token}"));
-    }
-
-    let response = req
+    let response = agent
+        .get(url)
         .call()
         .map_err(|err| BackendError::Realize(format!("download failed for `{url}`: {err}")))?;
 

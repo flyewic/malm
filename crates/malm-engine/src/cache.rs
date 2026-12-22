@@ -115,18 +115,6 @@ pub struct CleanOptions {
     pub rules: Vec<ExpandedGcRule>,
     /// Run `nix-collect-garbage` after unpinning GC roots.
     pub nix_gc: bool,
-    /// Sweep stale repo build artifact directories (e.g. `target/`).
-    pub artifacts: bool,
-    /// Artifact directory names to sweep (empty defaults to `["target"]`).
-    pub artifact_dirs: Vec<String>,
-    /// Max idle age for artifact directories (falls back to `older_than`).
-    pub artifact_older_than: Option<Duration>,
-    /// Extra workspace root directories to scan for repos with artifact directories.
-    pub scan_dirs: Vec<PathBuf>,
-    /// Optional byte-size cap for the shared cache root (excluding `sccache`).
-    pub shared_max_size: Option<u64>,
-    /// Optional custom shared cache root (defaults to `<cache_dir>/shared`).
-    pub shared_cache_root: Option<PathBuf>,
 }
 
 impl CleanOptions {
@@ -153,22 +141,11 @@ impl CleanOptions {
                 })
                 .collect(),
             nix_gc: cfg.nix_gc,
-            artifacts: cfg.artifacts,
-            artifact_dirs: cfg.artifact_dirs.clone(),
-            artifact_older_than: cfg.artifact_older_than,
-            scan_dirs: cfg
-                .scan_dirs
-                .iter()
-                .map(|p| expand_tilde(p))
-                .filter(|p| p.is_absolute())
-                .collect(),
-            shared_max_size: cfg.shared_max_size,
-            shared_cache_root: None,
         }
     }
 }
 
-/// A single environment or artifact entry removed (or matched during `--dry-run`).
+/// A single cached environment removed (or matched during `--dry-run`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CleanedItem {
     /// Short human-readable label (project dir, ephemeral package list, or env key).
@@ -186,14 +163,10 @@ pub struct CleanReport {
     pub dry_run: bool,
     /// Cached environments removed (or that would be removed).
     pub removed_envs: Vec<CleanedItem>,
-    /// Repo build artifact directories removed (or that would be removed).
-    pub removed_artifacts: Vec<CleanedItem>,
     /// Orphaned GC root directories removed (or that would be removed).
     pub removed_gcroots: usize,
     /// Cached index files removed (or that would be removed).
     pub removed_index_files: usize,
-    /// Shared cache entries pruned to enforce `shared_max_size`.
-    pub removed_shared_entries: usize,
     /// Total approximate bytes reclaimed across all cleaned categories.
     pub reclaimed_bytes: u64,
     /// Whether `nix-collect-garbage` was executed.
@@ -330,7 +303,6 @@ impl EnvCache {
             ..CleanReport::default()
         };
         let mut live_keys = BTreeSet::new();
-        let mut known_project_dirs = BTreeSet::new();
         let mut stale_cache = StaleDiscoveryCache::new(paths);
 
         if self.envs_dir.is_dir() {
@@ -354,13 +326,7 @@ impl EnvCache {
                     .unwrap_or("")
                     .to_owned();
 
-                match evaluate_env_entry(
-                    &path,
-                    &stem,
-                    &mut stale_cache,
-                    &mut known_project_dirs,
-                    opts,
-                ) {
+                match evaluate_env_entry(&path, &stem, &mut stale_cache, opts) {
                     EntryDecision::Keep => {
                         live_keys.insert(stem);
                     }
@@ -403,26 +369,6 @@ impl EnvCache {
             )?;
             report.removed_index_files = count;
             report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
-        }
-
-        // Sweep stale repo build artifact directories (e.g. `target/`).
-        if opts.artifacts {
-            let (items, bytes) = clean_repo_artifacts(&known_project_dirs, opts);
-            report.removed_artifacts = items;
-            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
-        }
-
-        // Enforce optional size cap on the active shared cache root (excluding `sccache`).
-        if let Some(max_bytes) = opts.shared_max_size {
-            let shared_dir = opts
-                .shared_cache_root
-                .clone()
-                .unwrap_or_else(|| paths.shared_cache_dir());
-            if shared_dir.is_dir() {
-                let (count, bytes) = clean_shared_cache(&shared_dir, max_bytes, opts);
-                report.removed_shared_entries = count;
-                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
-            }
         }
 
         // Optionally trigger `nix-collect-garbage` if anything was unpinned.
@@ -537,7 +483,6 @@ fn evaluate_env_entry(
     path: &Path,
     stem: &str,
     stale_cache: &mut StaleDiscoveryCache<'_>,
-    known_project_dirs: &mut BTreeSet<PathBuf>,
     opts: &CleanOptions,
 ) -> EntryDecision {
     let Ok(bytes) = fs::read(path) else {
@@ -552,14 +497,6 @@ fn evaluate_env_entry(
             reason: "corrupted cache entry".to_owned(),
         };
     };
-
-    if let EnvSource::Project { ref config_paths } = cached.source
-        && let Some(primary) = config_paths.last()
-        && *primary != stale_cache.global_config_path
-        && let Some(dir) = primary.parent()
-    {
-        known_project_dirs.insert(dir.to_path_buf());
-    }
 
     let label = describe_source(&cached.source, stem);
 
@@ -804,291 +741,6 @@ fn clean_index_dir(
         }
     }
     Ok((count, bytes))
-}
-
-const DEFAULT_ARTIFACT_DIRS: &[&str] = &["target"];
-const MAX_SCAN_DEPTH: usize = 3;
-
-fn is_single_normal_dir_name(name: &str) -> bool {
-    use std::path::Component;
-    let mut components = Path::new(name).components();
-    matches!(
-        (components.next(), components.next()),
-        (Some(Component::Normal(_)), None)
-    )
-}
-
-fn clean_repo_artifacts(
-    known_project_dirs: &BTreeSet<PathBuf>,
-    opts: &CleanOptions,
-) -> (Vec<CleanedItem>, u64) {
-    let names: Vec<&str> = if opts.artifact_dirs.is_empty() {
-        DEFAULT_ARTIFACT_DIRS.to_vec()
-    } else {
-        opts.artifact_dirs
-            .iter()
-            .map(String::as_str)
-            .filter(|name| is_single_normal_dir_name(name))
-            .collect()
-    };
-    if names.is_empty() {
-        return (Vec::new(), 0);
-    }
-
-    let mut candidates = BTreeSet::new();
-    for dir in known_project_dirs {
-        collect_artifact_dirs_in(dir, &names, &mut candidates);
-    }
-    for scan_root in &opts.scan_dirs {
-        scan_for_artifact_dirs(scan_root, &names, 0, &mut candidates);
-    }
-
-    let mut seen_canonical = BTreeSet::new();
-    let mut items = Vec::new();
-    let mut total_bytes = 0u64;
-
-    for artifact_path in candidates {
-        let Some(repo_dir) = artifact_path.parent() else {
-            continue;
-        };
-        if is_ignored_dir(repo_dir, &opts.ignore_repos) {
-            continue;
-        }
-        let matched_rule = best_matching_rule_for_dir(repo_dir, &opts.rules);
-        if matched_rule.is_some_and(|r| r.ignore) {
-            continue;
-        }
-        if !opts.include_repos.is_empty()
-            && !opts
-                .include_repos
-                .iter()
-                .any(|prefix| repo_dir.starts_with(prefix))
-        {
-            continue;
-        }
-
-        let dir_name = artifact_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if dir_name == "target" && !is_cargo_target_dir(&artifact_path) {
-            continue;
-        }
-
-        let reason = if opts.all {
-            "artifact (all)".to_owned()
-        } else if let Some(max_age) = matched_rule
-            .and_then(|r| r.older_than)
-            .or(opts.artifact_older_than)
-            .or(opts.older_than)
-        {
-            if !is_artifact_older_than(&artifact_path, max_age) {
-                continue;
-            }
-            format!("artifact unused > {}", format_duration(max_age))
-        } else {
-            // Never wipe active artifact dirs when no age filter or `--all` was given.
-            continue;
-        };
-
-        let dedup_key = fs::canonicalize(&artifact_path).unwrap_or_else(|_| artifact_path.clone());
-        if !seen_canonical.insert(dedup_key) {
-            continue;
-        }
-
-        let bytes = entry_size_bytes(&artifact_path);
-        if !opts.dry_run && remove_path(&artifact_path).is_err() {
-            continue;
-        }
-        total_bytes = total_bytes.saturating_add(bytes);
-        items.push(CleanedItem {
-            label: artifact_path.display().to_string(),
-            reason,
-            bytes,
-        });
-    }
-
-    (items, total_bytes)
-}
-
-fn collect_artifact_dirs_in(dir: &Path, names: &[&str], out: &mut BTreeSet<PathBuf>) {
-    for name in names {
-        if !is_single_normal_dir_name(name) {
-            continue;
-        }
-        let candidate = dir.join(name);
-        if let Ok(meta) = fs::symlink_metadata(&candidate)
-            && meta.is_dir()
-        {
-            out.insert(candidate);
-        }
-    }
-}
-
-fn scan_for_artifact_dirs(dir: &Path, names: &[&str], depth: usize, out: &mut BTreeSet<PathBuf>) {
-    if depth > MAX_SCAN_DEPTH {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') || name == "node_modules" {
-            continue;
-        }
-        if names.contains(&name) {
-            out.insert(path);
-            continue;
-        }
-        scan_for_artifact_dirs(&path, names, depth + 1, out);
-    }
-}
-
-/// Checks whether a `target/` directory looks like a Cargo build directory before deleting it.
-fn is_cargo_target_dir(path: &Path) -> bool {
-    const CACHEDIR_SIG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
-
-    let tag_path = path.join("CACHEDIR.TAG");
-    if let Ok(meta) = fs::symlink_metadata(&tag_path)
-        && meta.is_file()
-        && let Ok(mut file) = File::open(&tag_path)
-    {
-        let mut buf = [0u8; 43];
-        if file.read_exact(&mut buf).is_ok() && buf == *CACHEDIR_SIG {
-            return true;
-        }
-    }
-    let is_regular_file = |p: PathBuf| fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
-    let is_real_dir = |p: PathBuf| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-
-    is_regular_file(path.join(".rustc_info.json"))
-        || is_real_dir(path.join("debug").join(".fingerprint"))
-        || is_real_dir(path.join("release").join(".fingerprint"))
-}
-
-fn is_ignored_dir(dir: &Path, ignore: &[PathBuf]) -> bool {
-    !ignore.is_empty() && ignore.iter().any(|prefix| dir.starts_with(prefix))
-}
-
-fn best_matching_rule_for_dir<'a>(
-    dir: &Path,
-    rules: &'a [ExpandedGcRule],
-) -> Option<&'a ExpandedGcRule> {
-    rules
-        .iter()
-        .filter(|rule| dir.starts_with(&rule.path))
-        .max_by_key(|rule| rule.path.as_os_str().len())
-}
-
-/// Walks `dir` iteratively without following symlinks and returns `true` only if every readable
-/// entry is at least `grace` old. Fails closed (`false`) if any directory cannot be read.
-fn is_artifact_older_than(dir: &Path, grace: Duration) -> bool {
-    let now = SystemTime::now();
-    let is_fresh = |t: SystemTime| now.duration_since(t).is_ok_and(|age| age < grace);
-    let mut stack = vec![dir.to_path_buf()];
-
-    while let Some(current) = stack.pop() {
-        let Ok(meta) = fs::symlink_metadata(&current) else {
-            return false;
-        };
-        if let Ok(modified) = meta.modified()
-            && is_fresh(modified)
-        {
-            return false;
-        }
-        if meta.is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&current) else {
-            return false;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                return false;
-            };
-            stack.push(entry.path());
-        }
-    }
-    true
-}
-
-/// Returns the newest modification time found anywhere inside `root` without following symlinks.
-fn newest_mtime_recursive(root: &Path) -> SystemTime {
-    let mut newest = SystemTime::UNIX_EPOCH;
-    let mut stack = vec![root.to_path_buf()];
-
-    while let Some(current) = stack.pop() {
-        let Ok(meta) = fs::symlink_metadata(&current) else {
-            continue;
-        };
-        if let Ok(modified) = meta.modified() {
-            newest = newest.max(modified);
-        }
-        if meta.is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        if let Ok(entries) = fs::read_dir(&current) {
-            for entry in entries.flatten() {
-                stack.push(entry.path());
-            }
-        }
-    }
-    newest
-}
-
-/// Prunes entries under the shared cache root (skipping `sccache`, which manages its own LRU cap)
-/// oldest-first by recursive newest mtime until the total size fits within `max_bytes`.
-fn clean_shared_cache(shared_dir: &Path, max_bytes: u64, opts: &CleanOptions) -> (usize, u64) {
-    let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
-    let mut total = 0u64;
-
-    let Ok(read) = fs::read_dir(shared_dir) else {
-        return (0, 0);
-    };
-    for entry in read.flatten() {
-        let path = entry.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name == "sccache" {
-            continue;
-        }
-        if fs::symlink_metadata(&path).is_err() {
-            continue;
-        }
-        let bytes = entry_size_bytes(&path);
-        let mtime = newest_mtime_recursive(&path);
-        total = total.saturating_add(bytes);
-        entries.push((path, bytes, mtime));
-    }
-
-    if total <= max_bytes {
-        return (0, 0);
-    }
-
-    entries.sort_by_key(|(_, _, mtime)| *mtime);
-    let mut removed_count = 0;
-    let mut reclaimed = 0u64;
-    for (path, bytes, _) in entries {
-        if total <= max_bytes {
-            break;
-        }
-        if !opts.dry_run && remove_path(&path).is_err() {
-            continue;
-        }
-        total = total.saturating_sub(bytes);
-        reclaimed = reclaimed.saturating_add(bytes);
-        removed_count += 1;
-    }
-    (removed_count, reclaimed)
 }
 
 /// Computes the size of a file or directory iteratively without following symlinks, deduplicating

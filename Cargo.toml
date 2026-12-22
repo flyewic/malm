@@ -4,7 +4,6 @@ members = [
   "apps/malm",
   "crates/malm-backend",
   "crates/malm-backend-aqua",
-  "crates/malm-backend-brew",
   "crates/malm-backend-nix",
   "crates/malm-core",
   "crates/malm-engine",
@@ -22,7 +21,6 @@ repository = "https://github.com/flyewic/malm"
 [workspace.dependencies]
 malm-backend = { path = "crates/malm-backend" }
 malm-backend-aqua = { path = "crates/malm-backend-aqua" }
-malm-backend-brew = { path = "crates/malm-backend-brew" }
 malm-backend-nix = { path = "crates/malm-backend-nix" }
 malm-core = { path = "crates/malm-core" }
 malm-engine = { path = "crates/malm-engine" }

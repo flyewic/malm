@@ -1,0 +1,9 @@
+[settings]
+default_backend = "nix"
+default_task = "check"
+
+[tools]
+rust = { flake = ".#dev-rust" }
+gcc = "latest"
+just = "latest"
+nixfmt = "latest"

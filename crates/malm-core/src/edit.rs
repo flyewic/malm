@@ -37,13 +37,20 @@ pub fn set_packages(
 }
 
 fn set_one(table: &mut dyn TableLike, name: &str, spec: &ToolSpec) {
-    let mut new_value = match spec.backend() {
-        None => Value::from(spec.version_str()),
-        Some(backend) => {
-            let mut inline = InlineTable::new();
-            inline.insert("version", Value::from(spec.version_str()));
-            inline.insert("backend", Value::from(backend));
-            Value::InlineTable(inline)
+    let mut new_value = if let Some(flake) = spec.flake_ref() {
+        let mut inline = InlineTable::new();
+        inline.insert("flake", Value::from(flake));
+        Value::InlineTable(inline)
+    } else {
+        let version = spec.version_str().unwrap_or("latest");
+        match spec.backend() {
+            None => Value::from(version),
+            Some(backend) => {
+                let mut inline = InlineTable::new();
+                inline.insert("version", Value::from(version));
+                inline.insert("backend", Value::from(backend));
+                Value::InlineTable(inline)
+            }
         }
     };
 
@@ -141,6 +148,21 @@ FOO = "bar"
         let parsed = ConfigFile::from_toml_str(&out).unwrap();
         assert_eq!(parsed.libraries["openssl"].backend(), Some("nix"));
         assert!(set_packages("tools = 1\n", PackageKind::Tool, &[]).is_err());
+
+        let flake_out = set_packages(
+            "",
+            PackageKind::Tool,
+            &[(
+                "nixfmt".to_owned(),
+                ToolSpec::flake("nixpkgs#nixfmt".to_owned()),
+            )],
+        )
+        .unwrap();
+        let flake_parsed = ConfigFile::from_toml_str(&flake_out).unwrap();
+        assert_eq!(
+            flake_parsed.tools["nixfmt"].flake_ref(),
+            Some("nixpkgs#nixfmt")
+        );
     }
 
     #[test]

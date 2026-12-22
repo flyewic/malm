@@ -10,18 +10,22 @@ export type SettingsSpec = {
     default_task: string?,
 }
 
---- Package version string (`15.2`, `latest`) or table with explicit backend override.
+--- Package version string (`15.2`, `latest`) or table with explicit backend or Nix flake ref.
 export type ToolSpec = string | {
-    --- Version prefix or `latest` (see `malm explain versions`).
-    version: string,
-    --- Explicit backend name override (e.g. `nix`).
+    --- Version prefix or `latest` (see `malm explain versions`). Mutually exclusive with `flake`.
+    version: string?,
+    --- Explicit backend name override (e.g. `nix`, `aqua`).
     backend: string?,
+    --- Explicit Nix flake reference (e.g. `nixpkgs#nixfmt`, `.#dev-rust`).
+    flake: string?,
 }
 
 --- Optional settings passed as the third argument to `malm.add_tool` / `malm.add_library`.
 export type ToolOpts = {
-    --- Explicit backend name override (e.g. `nix`).
+    --- Explicit backend name override (e.g. `nix`, `aqua`).
     backend: string?,
+    --- Explicit Nix flake reference (e.g. `nixpkgs#nixfmt`, `.#dev-rust`).
+    flake: string?,
 }
 
 --- Options passed to `t.arg(name, opts?)` inside `malm.task`.

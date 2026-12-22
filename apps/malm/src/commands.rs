@@ -1062,8 +1062,6 @@ pub(crate) fn cmd_clean_args(
         && !args.ephemeral
         && parsed_age.is_none()
         && !args.index
-        && !args.artifacts
-        && args.scan.is_empty()
         && args.repos.is_empty()
     {
         let mut base = CleanOptions::from_gc_config(&gc);
@@ -1078,15 +1076,6 @@ pub(crate) fn cmd_clean_args(
             ephemeral: args.ephemeral,
             older_than: parsed_age,
             index: args.index,
-            artifacts: args.artifacts || !args.scan.is_empty(),
-            artifact_dirs: base.artifact_dirs,
-            artifact_older_than: if parsed_age.is_some() {
-                None
-            } else {
-                base.artifact_older_than
-            },
-            scan_dirs: base.scan_dirs,
-            shared_max_size: if args.all { base.shared_max_size } else { None },
             ignore_repos: base.ignore_repos,
             rules: base.rules,
             ..CleanOptions::default()
@@ -1095,13 +1084,6 @@ pub(crate) fn cmd_clean_args(
     opts.dry_run = args.dry_run;
     if args.nix_gc {
         opts.nix_gc = true;
-    }
-    if !args.scan.is_empty() {
-        opts.scan_dirs = args
-            .scan
-            .iter()
-            .map(|s| resolve_cli_path(&cwd, s))
-            .collect();
     }
     if !args.repos.is_empty() {
         opts.include_repos = args
@@ -1152,32 +1134,18 @@ pub(crate) fn cmd_clean(
             item.reason
         )?;
     }
-    for item in &report.removed_artifacts {
-        writeln!(
-            out,
-            "  {verb} {} {d}({}, {}){d:#}",
-            sanitize_terminal(&item.label),
-            item.reason,
-            format_byte_size(item.bytes)
-        )?;
-    }
-
     if report.removed_envs.is_empty()
-        && report.removed_artifacts.is_empty()
         && report.removed_gcroots == 0
         && report.removed_index_files == 0
-        && report.removed_shared_entries == 0
     {
         writeln!(out, "{d}nothing to clean{d:#}")?;
     } else {
         writeln!(
             out,
-            "{g}{verb}{g:#} {} env(s), {} artifact dir(s), {} orphaned gc root(s), {} index file(s), {} shared cache entries ({})",
+            "{g}{verb}{g:#} {} env(s), {} orphaned gc root(s), {} index file(s) ({})",
             report.removed_envs.len(),
-            report.removed_artifacts.len(),
             report.removed_gcroots,
             report.removed_index_files,
-            report.removed_shared_entries,
             format_byte_size(report.reclaimed_bytes)
         )?;
     }

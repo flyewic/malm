@@ -12,6 +12,8 @@ default_backend = "nix"
 [tools]
 ripgrep = "15.2"
 fd = "latest"
+nixfmt = { flake = "nixpkgs#nixfmt" }
+# rust = { flake = ".#dev-rust" } # arbitrary local or remote flake output
 
 [libraries]
 openssl = "3.6"
@@ -73,7 +75,6 @@ malm versions ripgrep
 malm cache gc
 malm clean --dry-run
 malm clean --older-than 30d --ephemeral --ignore ~/Projects/malm
-malm clean --artifacts --older-than 14d --scan ~/Projects
 ```
 
 ### Programmable configs & tasks (`malm.luau`)
@@ -132,10 +133,6 @@ ephemeral_older_than = "7d"
 older_than = "30d"
 index_older_than = "14d"
 nix_gc = false
-artifacts = true
-artifact_older_than = "14d"
-scan_dirs = ["~/Projects"]
-shared_max_size = "20G"
 ignore_repos = ["~/Projects/malm"]
 
 [[gc.rules]]

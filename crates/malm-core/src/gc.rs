@@ -5,8 +5,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::cache::{SizeError, parse_byte_size};
-
 /// Errors returned when parsing `[gc]` settings or CLI `--older-than` durations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum DurationError {
@@ -82,21 +80,6 @@ pub struct GcConfig {
     /// Also run `nix-collect-garbage` when GC roots are unpinned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nix_gc: Option<bool>,
-    /// Sweep stale repo build artifact directories (e.g. `target/`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub artifacts: Option<bool>,
-    /// Artifact directory names to sweep (defaults to `["target"]` when `artifacts = true`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub artifact_dirs: Vec<String>,
-    /// Max idle age for artifact directories (falls back to `older_than`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub artifact_older_than: Option<String>,
-    /// Extra workspace root directories to scan for repos with artifact directories.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scan_dirs: Vec<String>,
-    /// Optional size cap for `<cache_dir>/shared` (excluding `sccache`); oldest entries pruned first.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub shared_max_size: Option<String>,
     /// If non-empty, only auto-clean project envs matching one of these path prefixes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include_repos: Vec<String>,
@@ -118,11 +101,6 @@ impl GcConfig {
             && self.older_than.is_none()
             && self.index_older_than.is_none()
             && self.nix_gc.is_none()
-            && self.artifacts.is_none()
-            && self.artifact_dirs.is_empty()
-            && self.artifact_older_than.is_none()
-            && self.scan_dirs.is_empty()
-            && self.shared_max_size.is_none()
             && self.include_repos.is_empty()
             && self.ignore_repos.is_empty()
             && self.rules.is_empty()
@@ -145,10 +123,6 @@ pub struct GcRule {
 
 /// Validated, resolved `[gc]` configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "maps independent [gc] policy toggles from global config.toml"
-)]
 pub struct ResolvedGcConfig {
     /// Whether automatic cleanup is enabled.
     pub enabled: bool,
@@ -164,16 +138,6 @@ pub struct ResolvedGcConfig {
     pub index_older_than: Option<Duration>,
     /// Whether to run `nix-collect-garbage` after unpinning roots.
     pub nix_gc: bool,
-    /// Whether to sweep stale repo build artifact directories.
-    pub artifacts: bool,
-    /// Artifact directory names to sweep (empty defaults to `["target"]` at runtime).
-    pub artifact_dirs: Vec<String>,
-    /// Optional max idle age for artifact directories (falls back to `older_than`).
-    pub artifact_older_than: Option<Duration>,
-    /// Extra workspace directories to scan for repos with artifact directories.
-    pub scan_dirs: Vec<String>,
-    /// Optional byte-size cap for `<cache_dir>/shared` (excluding `sccache`).
-    pub shared_max_size: Option<u64>,
     /// Restrict auto-clean to these repo prefixes when non-empty.
     pub include_repos: Vec<String>,
     /// Never auto-clean these repo prefixes.
@@ -203,11 +167,6 @@ impl Default for ResolvedGcConfig {
             older_than: None,
             index_older_than: None,
             nix_gc: false,
-            artifacts: false,
-            artifact_dirs: Vec::new(),
-            artifact_older_than: None,
-            scan_dirs: Vec::new(),
-            shared_max_size: None,
             include_repos: Vec::new(),
             ignore_repos: Vec::new(),
             rules: Vec::new(),
@@ -215,41 +174,13 @@ impl Default for ResolvedGcConfig {
     }
 }
 
-/// Errors returned when validating a raw [`GcConfig`].
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
-pub enum GcConfigError {
-    /// Invalid duration string.
-    #[error(transparent)]
-    Duration(#[from] DurationError),
-    /// Invalid byte-size string.
-    #[error(transparent)]
-    Size(#[from] SizeError),
-    /// Entry in `artifact_dirs` was not a single normal directory name.
-    #[error(
-        "invalid [gc].artifact_dirs entry `{0}` (expected a single directory name like `target`)"
-    )]
-    InvalidArtifactDir(String),
-    /// Entry in `scan_dirs` was empty or whitespace-only.
-    #[error("[gc].scan_dirs cannot contain empty paths")]
-    EmptyScanDir,
-}
-
-fn is_single_normal_name(name: &str) -> bool {
-    use std::path::{Component, Path};
-    let mut components = Path::new(name).components();
-    matches!(
-        (components.next(), components.next()),
-        (Some(Component::Normal(_)), None)
-    )
-}
-
 impl ResolvedGcConfig {
     /// Validates and resolves a raw [`GcConfig`].
     ///
     /// # Errors
     ///
-    /// Returns [`GcConfigError`] if any configured duration or byte-size string is malformed.
-    pub fn resolve(raw: &GcConfig) -> Result<Self, GcConfigError> {
+    /// Returns [`DurationError`] if any configured duration string is malformed.
+    pub fn resolve(raw: &GcConfig) -> Result<Self, DurationError> {
         let interval = match raw.interval.as_deref() {
             Some(s) => parse_duration(s)?,
             None => Duration::from_hours(24),
@@ -265,27 +196,6 @@ impl ResolvedGcConfig {
             .as_deref()
             .map(parse_duration)
             .transpose()?;
-        let artifact_older_than = raw
-            .artifact_older_than
-            .as_deref()
-            .map(parse_duration)
-            .transpose()?;
-        let shared_max_size = raw
-            .shared_max_size
-            .as_deref()
-            .map(parse_byte_size)
-            .transpose()?;
-
-        for dir_name in &raw.artifact_dirs {
-            if !is_single_normal_name(dir_name) {
-                return Err(GcConfigError::InvalidArtifactDir(dir_name.clone()));
-            }
-        }
-        for scan_dir in &raw.scan_dirs {
-            if scan_dir.trim().is_empty() {
-                return Err(GcConfigError::EmptyScanDir);
-            }
-        }
 
         let mut rules = Vec::with_capacity(raw.rules.len());
         for rule in &raw.rules {
@@ -304,11 +214,6 @@ impl ResolvedGcConfig {
             older_than,
             index_older_than,
             nix_gc: raw.nix_gc.unwrap_or(false),
-            artifacts: raw.artifacts.unwrap_or(false),
-            artifact_dirs: raw.artifact_dirs.clone(),
-            artifact_older_than,
-            scan_dirs: raw.scan_dirs.clone(),
-            shared_max_size,
             include_repos: raw.include_repos.clone(),
             ignore_repos: raw.ignore_repos.clone(),
             rules,

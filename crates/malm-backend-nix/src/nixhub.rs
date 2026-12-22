@@ -82,8 +82,12 @@ pub struct PlatformRecord {
     pub system: String,
     /// Nixpkgs attribute path (e.g. `ripgrep`, `openssl`).
     pub attribute_path: String,
-    /// Nixpkgs git commit hash.
+    /// Nixpkgs git commit hash (empty when resolved from a local path flake).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub commit_hash: String,
+    /// Optional explicit flake URL (used when `commit_hash` is absent, e.g. local nixpkgs registry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flake_url: Option<String>,
     /// Precomputed Nix store output paths, when available.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub outputs: Vec<OutputRecord>,
@@ -126,6 +130,11 @@ pub struct NixhubClient {
 impl NixhubClient {
     /// Creates a Nixhub client storing cached responses under `cache_dir/index/nixhub`.
     pub fn new(cache_dir: &Path) -> Self {
+        Self::with_base_url(cache_dir, None)
+    }
+
+    /// Creates a Nixhub client with an optional custom HTTPS base URL.
+    pub fn with_base_url(cache_dir: &Path, base_url: Option<&str>) -> Self {
         #[expect(
             deprecated,
             reason = "ring is chosen over aws-lc-rs for smaller binary size"
@@ -142,8 +151,15 @@ impl NixhubClient {
             .http_status_as_error(false)
             .https_only(true)
             .build();
+        let effective_url = base_url
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map_or_else(
+                || DEFAULT_BASE_URL.to_owned(),
+                |u| u.trim_end_matches('/').to_owned(),
+            );
         Self {
-            base_url: DEFAULT_BASE_URL.to_owned(),
+            base_url: effective_url,
             cache_dir: cache_dir.join("index").join("nixhub"),
             agent: ureq::Agent::new_with_config(config),
         }

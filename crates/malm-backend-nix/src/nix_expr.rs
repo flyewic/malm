@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 use malm_backend::BackendError;
 use malm_core::env::EnvPatch;
@@ -86,6 +87,95 @@ pub fn validate_commit(commit: &str) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// Escapes a string for safe embedding inside a double-quoted Nix string literal.
+pub(crate) fn escape_nix_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '$' if chars.peek() == Some(&'{') => {
+                out.push_str("\\$");
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Returns `true` if `url` is a portable relative local flake ref (`.` or `./sub`, no `..`, `?`, `#`).
+pub(crate) fn is_relative_flake_url(url: &str) -> bool {
+    if url == "." {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("./") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.contains(['?', '#'])
+        && Path::new(rest)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Validates that a Nix flake URL uses an allowed scheme (`path:/nix/store/...`, relative `.`/`./sub`,
+/// `nixpkgs`, `github:`, `gitlab:`, `sourcehut:`, `git+https://`, or `https://`) and contains no
+/// injection characters.
+///
+/// # Errors
+///
+/// Returns [`BackendError::Realize`] if `url` is empty, starts with `-`, uses a disallowed scheme,
+/// or contains unsafe characters.
+pub fn validate_flake_url(url: &str) -> Result<(), BackendError> {
+    let chars_safe = !url.is_empty()
+        && !url.starts_with('-')
+        && !url.contains("${")
+        && url.bytes().all(|b| {
+            !b.is_ascii_control()
+                && !b.is_ascii_whitespace()
+                && !matches!(b, b'"' | b'\\' | b'\'' | b'`')
+        });
+    if !chars_safe {
+        return Err(BackendError::Realize(format!(
+            "invalid Nix flake URL `{url}`"
+        )));
+    }
+    if is_relative_flake_url(url) {
+        return Ok(());
+    }
+    if let Some(store_part) = url.strip_prefix("path:") {
+        // Strip optional `?query` suffix (e.g. `?lastModified=0&narHash=...`) before validating store path.
+        let store_path = store_part.split('?').next().unwrap_or(store_part);
+        return validate_store_path(store_path);
+    }
+    let allowed_remote = url == "nixpkgs"
+        || url.starts_with("github:")
+        || url.starts_with("gitlab:")
+        || url.starts_with("sourcehut:")
+        || url.starts_with("git+https://")
+        || url.starts_with("https://");
+    if !allowed_remote {
+        return Err(BackendError::Realize(format!(
+            "disallowed Nix flake URL `{url}` (expected relative `.`, `path:/nix/store/...`, `nixpkgs`, or remote HTTPS/GitHub/GitLab/Sourcehut flake)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a `flake_url` for a non-flake (versioned nixpkgs) lock entry.
+fn validate_nixpkgs_flake_url(url: &str) -> Result<(), BackendError> {
+    if let Some(store_part) = url.strip_prefix("path:") {
+        let store_path = store_part.split('?').next().unwrap_or(store_part);
+        return validate_store_path(store_path);
+    }
+    Err(BackendError::Realize(format!(
+        "non-flake locked package cannot use arbitrary `flake_url` `{url}` (expected `path:/nix/store/...` or a nixpkgs `commit`)"
+    )))
+}
+
 /// Validates that a Nix system tuple (e.g. `x86_64-linux`) contains only safe characters.
 ///
 /// # Errors
@@ -119,7 +209,7 @@ pub fn validate_store_path(path: &str) -> Result<(), BackendError> {
     if rest.len() < 34
         || rest.contains("..")
         || rest.contains('/')
-        || std::path::Path::new(rest)
+        || Path::new(rest)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("drv"))
         || !rest
@@ -150,13 +240,17 @@ fn is_safe_store_subpath(segment: &str) -> bool {
         && !segment.bytes().any(|b| b.is_ascii_control())
 }
 
-/// Per-platform Nixpkgs commit, attribute path, and precomputed store paths.
+/// Per-platform Nixpkgs commit (or explicit flake URL), attribute path, and precomputed store paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NixPlatformRef {
-    /// Pinned 40-char nixpkgs commit SHA.
+    /// Pinned 40-char nixpkgs commit SHA (empty when `flake_url` is set instead).
     pub commit: String,
-    /// Nixpkgs attribute path (e.g. `ripgrep`).
+    /// Optional explicit flake URL (e.g. `path:/nix/store/...-source`, `github:oxalica/rust-overlay/...`).
+    pub flake_url: Option<String>,
+    /// Nixpkgs or flake attribute path (e.g. `ripgrep`, `dev-rust`).
     pub attr: String,
+    /// Flake output namespace (`"packages"` or `"legacyPackages"`; defaults to `"legacyPackages"`).
+    pub attr_root: Option<String>,
     /// Precomputed `/nix/store/...` output paths.
     pub store_paths: Vec<String>,
     /// Selected Nix output names (e.g. `bin`, `out`, `dev`), aligned with `store_paths`.
@@ -170,17 +264,63 @@ pub struct NixLockedRef {
     pub name: String,
     /// Tool vs library.
     pub kind: PackageKind,
-    /// Fallback commit hash (host platform when locked).
+    /// Fallback commit hash (host platform when locked; empty if `flake_url` is used).
     pub commit: String,
+    /// Optional explicit flake URL when `commit` is empty.
+    pub flake_url: Option<String>,
     /// Fallback attribute path (host platform when locked).
     pub attr: String,
+    /// Optional flake output namespace (`"packages"` or `"legacyPackages"`).
+    pub attr_root: Option<String>,
+    /// True when this entry came from an explicit `{ flake = "..." }` spec in `malm.toml`.
+    pub explicit_flake: bool,
     /// Per-platform Nixpkgs references keyed by system tuple (e.g. `x86_64-linux`).
     pub platforms: BTreeMap<String, NixPlatformRef>,
 }
 
 impl NixLockedRef {
-    /// Returns `(commit, attr)` for `system`, falling back to legacy top-level fields only
+    /// Returns `true` if this lock entry has metadata for `system`.
+    pub fn has_platform(&self, system: &str) -> bool {
+        self.platforms.is_empty() || self.platforms.contains_key(system)
+    }
+
+    /// Returns `(flake_url, attr)` for `system`, falling back to legacy top-level fields only
     /// when the lock entry predates per-platform metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Realize`] if the entry has per-platform metadata but none for
+    /// `system`, or if the commit/flake URL is malformed.
+    pub fn flake_source_and_attr_for(&self, system: &str) -> Result<(String, &str), BackendError> {
+        let (commit, flake_url, attr) = if let Some(plat) = self.platforms.get(system) {
+            (
+                plat.commit.as_str(),
+                plat.flake_url.as_deref(),
+                plat.attr.as_str(),
+            )
+        } else if self.platforms.is_empty() {
+            (
+                self.commit.as_str(),
+                self.flake_url.as_deref(),
+                self.attr.as_str(),
+            )
+        } else {
+            return Err(BackendError::Realize(format!(
+                "locked package `{}` has no metadata for system `{system}`",
+                self.name
+            )));
+        };
+        let source = if let Some(url) = flake_url {
+            validate_flake_url(url)?;
+            url.to_owned()
+        } else {
+            validate_commit(commit)?;
+            format!("github:NixOS/nixpkgs/{commit}")
+        };
+        Ok((source, attr))
+    }
+
+    /// Returns `(commit, attr)` for `system` (for compatibility and validation).
     ///
     /// # Errors
     ///
@@ -197,6 +337,15 @@ impl NixLockedRef {
                 self.name
             )))
         }
+    }
+
+    /// Returns the flake output namespace (`"packages"` or `"legacyPackages"`) for `system`.
+    pub fn attr_root_for(&self, system: &str) -> &str {
+        self.platforms
+            .get(system)
+            .and_then(|plat| plat.attr_root.as_deref())
+            .or(self.attr_root.as_deref())
+            .unwrap_or("legacyPackages")
     }
 
     /// Returns selected output names for `system`, or an empty slice for legacy locks.
@@ -224,18 +373,41 @@ impl NixLockedRef {
         reason = "parses per-platform lock metadata plus legacy fallback"
     )]
     pub fn from_locked(pkg: &LockedPackage) -> Result<Self, BackendError> {
+        let explicit_flake = pkg
+            .backend_data
+            .get("explicit_flake")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+
+        let flake_url = pkg
+            .backend_data
+            .get("flake_url")
+            .and_then(toml::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(ref url) = flake_url {
+            validate_flake_url(url)?;
+            if !explicit_flake {
+                validate_nixpkgs_flake_url(url)?;
+            }
+        }
+
         let commit = pkg
             .backend_data
             .get("commit")
             .and_then(toml::Value::as_str)
-            .ok_or_else(|| {
-                BackendError::Realize(format!(
-                    "locked package `{}` is missing `backend_data.commit`",
-                    pkg.name
-                ))
-            })?
+            .unwrap_or("")
             .to_owned();
-        validate_commit(&commit)?;
+        if commit.is_empty() {
+            if flake_url.is_none() {
+                return Err(BackendError::Realize(format!(
+                    "locked package `{}` is missing `backend_data.commit` (or `flake_url`)",
+                    pkg.name
+                )));
+            }
+        } else {
+            validate_commit(&commit)?;
+        }
 
         let attr = pkg
             .backend_data
@@ -249,9 +421,11 @@ impl NixLockedRef {
             })?
             .to_owned();
 
+        let attr_root = parse_attr_root(pkg.backend_data.get("attr_root"), &pkg.name)?;
+
         let mut platforms = BTreeMap::new();
 
-        // New per-platform table (`backend_data.platforms.<system> = { commit, attr, store_paths }`).
+        // New per-platform table (`backend_data.platforms.<system> = { commit, flake_url, attr, attr_root, store_paths }`).
         if let Some(table) = pkg
             .backend_data
             .get("platforms")
@@ -259,17 +433,44 @@ impl NixLockedRef {
         {
             for (sys, val) in table {
                 if let Some(pt) = val.as_table() {
-                    let p_commit = pt
+                    let raw_p_flake = pt
+                        .get("flake_url")
+                        .and_then(toml::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let raw_p_commit = pt
                         .get("commit")
                         .and_then(toml::Value::as_str)
-                        .unwrap_or(&commit)
-                        .to_owned();
-                    validate_commit(&p_commit)?;
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let (p_commit, p_flake_url) = match (raw_p_commit, raw_p_flake) {
+                        (Some(c), f) => (c, f),
+                        (None, Some(f)) => (String::new(), Some(f)),
+                        (None, None) => (commit.clone(), flake_url.clone()),
+                    };
+                    if let Some(ref url) = p_flake_url {
+                        validate_flake_url(url)?;
+                        if !explicit_flake {
+                            validate_nixpkgs_flake_url(url)?;
+                        }
+                    }
+                    if p_commit.is_empty() {
+                        if p_flake_url.is_none() {
+                            return Err(BackendError::Realize(format!(
+                                "locked package `{}` platform `{sys}` is missing `commit` (or `flake_url`)",
+                                pkg.name
+                            )));
+                        }
+                    } else {
+                        validate_commit(&p_commit)?;
+                    }
                     let p_attr = pt
                         .get("attr")
                         .and_then(toml::Value::as_str)
                         .unwrap_or(&attr)
                         .to_owned();
+                    let p_attr_root = parse_attr_root(pt.get("attr_root"), &pkg.name)?
+                        .or_else(|| attr_root.clone());
                     let p_paths: Vec<String> = pt
                         .get("store_paths")
                         .and_then(toml::Value::as_array)
@@ -294,7 +495,9 @@ impl NixLockedRef {
                         sys.clone(),
                         NixPlatformRef {
                             commit: p_commit,
+                            flake_url: p_flake_url,
                             attr: p_attr,
+                            attr_root: p_attr_root,
                             store_paths: p_paths,
                             outputs: p_outputs,
                         },
@@ -323,7 +526,9 @@ impl NixLockedRef {
                             sys.clone(),
                             NixPlatformRef {
                                 commit: commit.clone(),
+                                flake_url: flake_url.clone(),
                                 attr: attr.clone(),
+                                attr_root: attr_root.clone(),
                                 store_paths: paths,
                                 outputs: Vec::new(),
                             },
@@ -337,7 +542,10 @@ impl NixLockedRef {
             name: pkg.name.clone(),
             kind: pkg.kind,
             commit,
+            flake_url,
             attr,
+            attr_root,
+            explicit_flake,
             platforms,
         })
     }
@@ -345,21 +553,40 @@ impl NixLockedRef {
     /// Serializes Nix metadata into a `toml::Table` for [`LockedPackage::backend_data`].
     pub fn to_backend_data(&self) -> toml::Table {
         let mut table = toml::Table::new();
-        table.insert(
-            "commit".to_owned(),
-            toml::Value::String(self.commit.clone()),
-        );
+        if self.explicit_flake {
+            table.insert("explicit_flake".to_owned(), toml::Value::Boolean(true));
+        }
+        if !self.commit.is_empty() {
+            table.insert(
+                "commit".to_owned(),
+                toml::Value::String(self.commit.clone()),
+            );
+        }
+        if let Some(ref url) = self.flake_url {
+            table.insert("flake_url".to_owned(), toml::Value::String(url.clone()));
+        }
         table.insert("attr".to_owned(), toml::Value::String(self.attr.clone()));
+        if let Some(ref root) = self.attr_root {
+            table.insert("attr_root".to_owned(), toml::Value::String(root.clone()));
+        }
 
         if !self.platforms.is_empty() {
             let mut plats_table = toml::Table::new();
             for (sys, plat) in &self.platforms {
                 let mut pt = toml::Table::new();
-                pt.insert(
-                    "commit".to_owned(),
-                    toml::Value::String(plat.commit.clone()),
-                );
+                if !plat.commit.is_empty() {
+                    pt.insert(
+                        "commit".to_owned(),
+                        toml::Value::String(plat.commit.clone()),
+                    );
+                }
+                if let Some(ref url) = plat.flake_url {
+                    pt.insert("flake_url".to_owned(), toml::Value::String(url.clone()));
+                }
                 pt.insert("attr".to_owned(), toml::Value::String(plat.attr.clone()));
+                if let Some(ref root) = plat.attr_root {
+                    pt.insert("attr_root".to_owned(), toml::Value::String(root.clone()));
+                }
                 if !plat.store_paths.is_empty() {
                     let arr = plat
                         .store_paths
@@ -393,6 +620,8 @@ impl NixLockedRef {
 pub fn generate_symlink_join_expr(
     system: &str,
     refs: &[NixLockedRef],
+    project_dir: Option<&Path>,
+    package_dirs: &BTreeMap<(PackageKind, String), PathBuf>,
 ) -> Result<String, BackendError> {
     if refs.is_empty() {
         return Err(BackendError::Realize(
@@ -401,15 +630,16 @@ pub fn generate_symlink_join_expr(
     }
     validate_system(system)?;
 
-    let commits = unique_commits(system, refs)?;
+    let resolved_refs = resolve_ref_sources(system, refs, project_dir, package_dirs)?;
+    let sources = unique_resolved_sources(&resolved_refs);
     let mut expr = String::from("let\n");
-    write_nixpkgs_bindings(&mut expr, system, &commits);
+    write_flake_bindings(&mut expr, system, &sources, &resolved_refs);
 
-    write_line(&mut expr, format_args!("in\npkgs_0.symlinkJoin {{"));
+    write_line(&mut expr, format_args!("in\npkgs_sys.symlinkJoin {{"));
     write_line(&mut expr, format_args!("  name = \"malm-env\";"));
     write_line(&mut expr, format_args!("  paths = ["));
-    for r in refs {
-        emit_ref_outputs(&mut expr, r, system, &commits)?;
+    for (r, source) in &resolved_refs {
+        emit_ref_outputs(&mut expr, r, source, system, &sources)?;
     }
     write_line(&mut expr, format_args!("  ];"));
     expr.push_str("}\n");
@@ -421,7 +651,12 @@ pub fn generate_symlink_join_expr(
 /// # Errors
 ///
 /// Returns [`BackendError::Realize`] if `refs` is empty or any ref contains unsafe Nix syntax.
-pub fn generate_mk_shell_expr(system: &str, refs: &[NixLockedRef]) -> Result<String, BackendError> {
+pub fn generate_mk_shell_expr(
+    system: &str,
+    refs: &[NixLockedRef],
+    project_dir: Option<&Path>,
+    package_dirs: &BTreeMap<(PackageKind, String), PathBuf>,
+) -> Result<String, BackendError> {
     if refs.is_empty() {
         return Err(BackendError::Realize(
             "cannot generate mkShellNoCC expression for empty package set".to_owned(),
@@ -429,26 +664,27 @@ pub fn generate_mk_shell_expr(system: &str, refs: &[NixLockedRef]) -> Result<Str
     }
     validate_system(system)?;
 
-    let commits = unique_commits(system, refs)?;
+    let resolved_refs = resolve_ref_sources(system, refs, project_dir, package_dirs)?;
+    let sources = unique_resolved_sources(&resolved_refs);
     let mut expr = String::from("let\n");
-    write_nixpkgs_bindings(&mut expr, system, &commits);
+    write_flake_bindings(&mut expr, system, &sources, &resolved_refs);
 
-    expr.push_str("  lib = pkgs_0.lib;\n");
+    expr.push_str("  lib = pkgs_sys.lib;\n");
     write_package_list(
         &mut expr,
         system,
         "tools",
         PackageKind::Tool,
-        refs,
-        &commits,
+        &resolved_refs,
+        &sources,
     )?;
     write_package_list(
         &mut expr,
         system,
         "libraries",
         PackageKind::Library,
-        refs,
-        &commits,
+        &resolved_refs,
+        &sources,
     )?;
     expr.push_str(MK_SHELL_BODY);
     Ok(expr)
@@ -457,7 +693,7 @@ pub fn generate_mk_shell_expr(system: &str, refs: &[NixLockedRef]) -> Result<Str
 /// Compiler wrappers don't ship `ar` and friends themselves, so their `bintools` join `PATH` too.
 const MK_SHELL_BODY: &str = r#"  bintoolsOf = p: lib.optional ((p.bintools or null) != null) p.bintools;
 in
-pkgs_0.mkShellNoCC {
+pkgs_sys.mkShellNoCC {
   packages = tools;
   buildInputs = libraries;
   MALM_BIN_PATH = lib.makeBinPath (tools ++ libraries ++ lib.concatMap bintoolsOf tools);
@@ -476,39 +712,59 @@ fn write_package_list(
     system: &str,
     binding: &str,
     kind: PackageKind,
-    refs: &[NixLockedRef],
-    commits: &[String],
+    resolved_refs: &[(&NixLockedRef, String)],
+    sources: &[String],
 ) -> Result<(), BackendError> {
     write_line(out, format_args!("  {binding} = ["));
-    for r in refs.iter().filter(|r| r.kind == kind) {
-        emit_ref_outputs(out, r, system, commits)?;
+    for (r, source) in resolved_refs.iter().filter(|(r, _)| r.kind == kind) {
+        emit_ref_outputs(out, r, source, system, sources)?;
     }
     write_line(out, format_args!("  ];"));
     Ok(())
 }
 
-fn unique_commits(system: &str, refs: &[NixLockedRef]) -> Result<Vec<String>, BackendError> {
+fn resolve_ref_sources<'a>(
+    system: &str,
+    refs: &'a [NixLockedRef],
+    project_dir: Option<&Path>,
+    package_dirs: &BTreeMap<(PackageKind, String), PathBuf>,
+) -> Result<Vec<(&'a NixLockedRef, String)>, BackendError> {
+    let mut out = Vec::with_capacity(refs.len());
+    for r in refs {
+        let (raw_source, _) = r.flake_source_and_attr_for(system)?;
+        let dir = package_dirs
+            .get(&(r.kind, r.name.clone()))
+            .map(PathBuf::as_path)
+            .or(project_dir);
+        let runtime = resolve_runtime_flake_url(&raw_source, dir)?;
+        out.push((r, runtime));
+    }
+    Ok(out)
+}
+
+fn unique_resolved_sources(resolved_refs: &[(&NixLockedRef, String)]) -> Vec<String> {
     let mut set = BTreeSet::new();
     let mut ordered = Vec::new();
-    for r in refs {
-        let (commit, _) = r.commit_and_attr_for(system)?;
-        validate_commit(commit)?;
-        if set.insert(commit.to_owned()) {
-            ordered.push(commit.to_owned());
+    for (_, source) in resolved_refs {
+        if set.insert(source.clone()) {
+            ordered.push(source.clone());
         }
     }
-    Ok(ordered)
+    ordered
 }
 
 fn emit_ref_outputs(
     out: &mut String,
     r: &NixLockedRef,
+    resolved_source: &str,
     system: &str,
-    commits: &[String],
+    sources: &[String],
 ) -> Result<(), BackendError> {
-    let (commit, attr_name) = r.commit_and_attr_for(system)?;
-    let idx = commit_index(commits, commit);
-    let attr = nix_attr_access(&format!("pkgs_{idx}"), attr_name)?;
+    let (_, attr_name) = r.flake_source_and_attr_for(system)?;
+    let idx = source_index(sources, resolved_source);
+    let attr_root = r.attr_root_for(system);
+    let root = format!("flake_{idx}.\"{attr_root}\".\"{system}\"");
+    let attr = nix_attr_access(&root, attr_name)?;
     let outputs = r.outputs_for(system);
     if outputs.is_empty() {
         write_line(out, format_args!("    ({attr})"));
@@ -521,7 +777,7 @@ fn emit_ref_outputs(
     Ok(())
 }
 
-fn output_ref(attr: &str, output: &str) -> Result<String, BackendError> {
+pub(crate) fn output_ref(attr: &str, output: &str) -> Result<String, BackendError> {
     if output.is_empty()
         || !output
             .bytes()
@@ -534,16 +790,96 @@ fn output_ref(attr: &str, output: &str) -> Result<String, BackendError> {
     Ok(format!("{attr}.\"{output}\""))
 }
 
-fn commit_index(commits: &[String], commit: &str) -> usize {
-    commits.iter().position(|c| c == commit).unwrap_or(0)
+fn source_index(sources: &[String], source: &str) -> usize {
+    sources.iter().position(|s| s == source).unwrap_or(0)
 }
 
-fn write_nixpkgs_bindings(out: &mut String, system: &str, commits: &[String]) {
-    for (idx, commit) in commits.iter().enumerate() {
+fn parse_attr_root(
+    val: Option<&toml::Value>,
+    pkg_name: &str,
+) -> Result<Option<String>, BackendError> {
+    match val {
+        None => Ok(None),
+        Some(toml::Value::String(s)) if matches!(s.as_str(), "packages" | "legacyPackages") => {
+            Ok(Some(s.clone()))
+        }
+        Some(other) => Err(BackendError::Realize(format!(
+            "locked package `{pkg_name}` has invalid `attr_root` {other} (expected `packages` or `legacyPackages`)"
+        ))),
+    }
+}
+
+fn resolve_runtime_flake_url(
+    source: &str,
+    project_dir: Option<&Path>,
+) -> Result<String, BackendError> {
+    if !is_relative_flake_url(source) {
+        return Ok(source.to_owned());
+    }
+    let base = project_dir.ok_or_else(|| {
+        BackendError::Realize(format!(
+            "relative flake URL `{source}` requires a project directory"
+        ))
+    })?;
+    let canon_base = std::fs::canonicalize(base).map_err(|err| {
+        BackendError::Realize(format!(
+            "failed to canonicalize project directory `{}` for relative flake `{source}`: {err}",
+            base.display()
+        ))
+    })?;
+    let joined = if source == "." {
+        canon_base.clone()
+    } else {
+        canon_base.join(source)
+    };
+    let abs = std::fs::canonicalize(&joined).map_err(|err| {
+        BackendError::Realize(format!(
+            "relative flake URL `{source}` does not exist under `{}`: {err}",
+            canon_base.display()
+        ))
+    })?;
+    if !abs.starts_with(&canon_base) {
+        return Err(BackendError::Realize(format!(
+            "relative flake URL `{source}` escapes project directory"
+        )));
+    }
+    Ok(format!("path:{}", abs.display()))
+}
+
+fn write_flake_bindings(
+    out: &mut String,
+    system: &str,
+    sources: &[String],
+    resolved_refs: &[(&NixLockedRef, String)],
+) {
+    for (idx, source) in sources.iter().enumerate() {
+        let escaped = escape_nix_string(source);
+        write_line(
+            out,
+            format_args!("  flake_{idx} = builtins.getFlake \"{escaped}\";"),
+        );
+    }
+    // Use the first nixpkgs flake for `symlinkJoin` / `mkShellNoCC` / `lib` when available
+    // (including non-explicit NixOS local `path:/nix/store/...` nixpkgs entries), falling back
+    // to host `nixpkgs`.
+    let sys_idx = sources.iter().enumerate().find_map(|(idx, s)| {
+        let is_github_nixpkgs = s.to_ascii_lowercase().starts_with("github:nixos/nixpkgs/");
+        let is_local_nixpkgs = s.starts_with("path:/nix/store/")
+            && resolved_refs.iter().any(|(r, src)| {
+                !r.explicit_flake && src == s && r.attr_root_for(system) == "legacyPackages"
+            });
+        (is_github_nixpkgs || is_local_nixpkgs).then_some(idx)
+    });
+    if let Some(idx) = sys_idx {
+        write_line(
+            out,
+            format_args!("  pkgs_sys = flake_{idx}.legacyPackages.\"{system}\";"),
+        );
+    } else {
         write_line(
             out,
             format_args!(
-                "  pkgs_{idx} = (builtins.getFlake \"github:NixOS/nixpkgs/{commit}\").legacyPackages.\"{system}\";"
+                "  pkgs_sys = (builtins.getFlake \"nixpkgs\").legacyPackages.\"{system}\";"
             ),
         );
     }
@@ -555,7 +891,12 @@ fn write_line(out: &mut String, args: std::fmt::Arguments<'_>) {
     }
 }
 
-fn nix_attr_access(root: &str, attr_path: &str) -> Result<String, BackendError> {
+/// Builds a Nix attribute access expression (`root."seg1"."seg2"`) with safe string escaping.
+///
+/// # Errors
+///
+/// Returns [`BackendError::Realize`] if `attr_path` is empty or contains empty/control segments.
+pub(crate) fn nix_attr_access(root: &str, attr_path: &str) -> Result<String, BackendError> {
     if attr_path.is_empty() {
         return Err(BackendError::Realize(
             "Nix attribute path cannot be empty".to_owned(),
@@ -700,23 +1041,29 @@ mod tests {
             name: "openssl".to_owned(),
             kind: PackageKind::Tool,
             commit: COMMIT_A.to_owned(),
+            flake_url: None,
             attr: "openssl".to_owned(),
+            attr_root: None,
+            explicit_flake: false,
             platforms: BTreeMap::from([(
                 "x86_64-linux".to_owned(),
                 super::NixPlatformRef {
                     commit: COMMIT_A.to_owned(),
+                    flake_url: None,
                     attr: "openssl".to_owned(),
+                    attr_root: None,
                     store_paths: Vec::new(),
                     outputs: vec!["bin".to_owned(), "out".to_owned()],
                 },
             )]),
         }];
-        let join = generate_symlink_join_expr("x86_64-linux", &refs).unwrap();
-        assert!(join.contains("pkgs_0.\"openssl\".\"bin\""));
+        let join =
+            generate_symlink_join_expr("x86_64-linux", &refs, None, &BTreeMap::new()).unwrap();
+        assert!(join.contains("flake_0.\"legacyPackages\".\"x86_64-linux\".\"openssl\".\"bin\""));
         // The bare attribute is `openssl.bin`, so `out` has to be spelled out.
-        assert!(join.contains("pkgs_0.\"openssl\".\"out\""));
-        let shell = generate_mk_shell_expr("x86_64-linux", &refs).unwrap();
-        assert!(shell.contains("pkgs_0.\"openssl\".\"bin\""));
+        assert!(join.contains("flake_0.\"legacyPackages\".\"x86_64-linux\".\"openssl\".\"out\""));
+        let shell = generate_mk_shell_expr("x86_64-linux", &refs, None, &BTreeMap::new()).unwrap();
+        assert!(shell.contains("flake_0.\"legacyPackages\".\"x86_64-linux\".\"openssl\".\"bin\""));
     }
 
     #[test]
@@ -725,18 +1072,23 @@ mod tests {
             name: "openssl".to_owned(),
             kind: PackageKind::Tool,
             commit: COMMIT_A.to_owned(),
+            flake_url: None,
             attr: "openssl".to_owned(),
+            attr_root: None,
+            explicit_flake: false,
             platforms: BTreeMap::from([(
                 "aarch64-darwin".to_owned(),
                 super::NixPlatformRef {
                     commit: COMMIT_B.to_owned(),
+                    flake_url: None,
                     attr: "openssl".to_owned(),
+                    attr_root: None,
                     store_paths: Vec::new(),
                     outputs: Vec::new(),
                 },
             )]),
         }];
-        assert!(generate_symlink_join_expr("x86_64-linux", &refs).is_err());
+        assert!(generate_symlink_join_expr("x86_64-linux", &refs, None, &BTreeMap::new()).is_err());
     }
 
     #[test]
@@ -746,27 +1098,61 @@ mod tests {
                 name: "ripgrep".to_owned(),
                 kind: PackageKind::Tool,
                 commit: COMMIT_A.to_owned(),
+                flake_url: None,
                 attr: "ripgrep".to_owned(),
+                attr_root: None,
+                explicit_flake: false,
                 platforms: BTreeMap::new(),
             },
             NixLockedRef {
                 name: "openssl".to_owned(),
                 kind: PackageKind::Library,
                 commit: COMMIT_B.to_owned(),
+                flake_url: None,
                 attr: "openssl".to_owned(),
+                attr_root: None,
+                explicit_flake: false,
                 platforms: BTreeMap::new(),
             },
         ];
 
-        let join = generate_symlink_join_expr("x86_64-linux", &refs).unwrap();
-        assert!(join.contains("pkgs_0.symlinkJoin"));
-        assert!(join.contains("pkgs_0.\"ripgrep\""));
-        assert!(join.contains("pkgs_1.\"openssl\""));
+        let join =
+            generate_symlink_join_expr("x86_64-linux", &refs, None, &BTreeMap::new()).unwrap();
+        assert!(join.contains("pkgs_sys.symlinkJoin"));
+        assert!(join.contains("flake_0.\"legacyPackages\".\"x86_64-linux\".\"ripgrep\""));
+        assert!(join.contains("flake_1.\"legacyPackages\".\"x86_64-linux\".\"openssl\""));
 
-        let shell = generate_mk_shell_expr("x86_64-linux", &refs).unwrap();
-        assert!(shell.contains("pkgs_0.mkShellNoCC"));
-        assert!(shell.contains("tools = [\n    (pkgs_0.\"ripgrep\")\n  ];"));
-        assert!(shell.contains("libraries = [\n    (pkgs_1.\"openssl\")\n  ];"));
+        let shell = generate_mk_shell_expr("x86_64-linux", &refs, None, &BTreeMap::new()).unwrap();
+        assert!(shell.contains("pkgs_sys.mkShellNoCC"));
+        assert!(shell.contains(
+            "tools = [\n    (flake_0.\"legacyPackages\".\"x86_64-linux\".\"ripgrep\")\n  ];"
+        ));
+        assert!(shell.contains(
+            "libraries = [\n    (flake_1.\"legacyPackages\".\"x86_64-linux\".\"openssl\")\n  ];"
+        ));
+    }
+
+    #[test]
+    fn generates_custom_flake_packages_expr_with_nixpkgs_sys_fallback() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let refs = vec![NixLockedRef {
+            name: "dev-rust".to_owned(),
+            kind: PackageKind::Tool,
+            commit: String::new(),
+            flake_url: Some(".".to_owned()),
+            attr: "dev-rust".to_owned(),
+            attr_root: Some("packages".to_owned()),
+            explicit_flake: true,
+            platforms: BTreeMap::new(),
+        }];
+        let join =
+            generate_symlink_join_expr("x86_64-linux", &refs, Some(tmp.path()), &BTreeMap::new())
+                .unwrap();
+        assert!(join.contains("flake_0 = builtins.getFlake \"path:"));
+        assert!(join.contains(
+            "pkgs_sys = (builtins.getFlake \"nixpkgs\").legacyPackages.\"x86_64-linux\";"
+        ));
+        assert!(join.contains("flake_0.\"packages\".\"x86_64-linux\".\"dev-rust\""));
     }
 
     #[test]
@@ -774,6 +1160,21 @@ mod tests {
         assert!(validate_commit("55ba7f49ef2962b42cbd126522b7df5f95037679").is_ok());
         assert!(validate_commit("55ba7f4").is_err());
         assert!(validate_commit("aaaa\"; builtins.readFile /etc/passwd").is_err());
+
+        assert!(super::validate_flake_url("github:NixOS/nixpkgs/nixos-unstable").is_ok());
+        assert!(
+            super::validate_flake_url("path:/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-source")
+                .is_ok()
+        );
+        assert!(super::validate_flake_url(".").is_ok());
+        assert!(super::validate_flake_url("./sub").is_ok());
+        assert!(super::validate_flake_url("./symlink?").is_err());
+        assert!(super::validate_flake_url("./symlink?foo=1").is_err());
+        assert!(super::validate_flake_url("..").is_err());
+        assert!(super::validate_flake_url("path:/etc").is_err());
+        assert!(super::validate_flake_url("--impure").is_err());
+        assert!(super::validate_flake_url("foo\"bar").is_err());
+        assert!(super::validate_flake_url("foo${bar}").is_err());
 
         let escaped = nix_attr_access("pkgs_0", "foo${bar}").unwrap();
         assert_eq!(escaped, "pkgs_0.\"foo\\${bar}\"");

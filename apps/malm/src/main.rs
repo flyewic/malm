@@ -15,7 +15,6 @@ use std::process::ExitCode;
 use log::{Level, LevelFilter, Metadata, Record};
 use malm_backend::BackendRegistry;
 use malm_backend_aqua::AquaBackend;
-use malm_backend_brew::BrewBackend;
 use malm_backend_nix::NixBackend;
 use malm_core::lockfile::PackageKind;
 use malm_engine::cache::CleanOptions;
@@ -101,16 +100,35 @@ fn main() -> ExitCode {
 
 fn build_engine() -> Engine {
     let paths = MalmPaths::discover();
-    Engine::with_lazy_registry(paths, |cache_dir| {
+    let global_config_path = paths.global_config_file();
+    Engine::with_lazy_registry(paths, move |cache_dir| {
         let mut registry = BackendRegistry::new();
-        match NixBackend::with_nixhub(cache_dir) {
+        let nixhub_url = resolve_nixhub_url(&global_config_path);
+        match NixBackend::with_nixhub_url(cache_dir, nixhub_url.as_deref()) {
             Ok(nix) => registry.register(Box::new(nix)),
             Err(err) => eprintln!("malm: warning: {err}"),
         }
         registry.register(Box::new(AquaBackend::new(cache_dir.to_path_buf())));
-        registry.register(Box::new(BrewBackend::new(cache_dir.to_path_buf())));
         registry
     })
+}
+
+fn resolve_nixhub_url(global_config_path: &std::path::Path) -> Option<String> {
+    if let Ok(raw) = env::var("MALM_NIXHUB_URL")
+        && !raw.trim().is_empty()
+    {
+        if let Some(valid) = malm_core::config::normalize_https_url(&raw) {
+            return Some(valid);
+        }
+        eprintln!(
+            "malm: warning: ignoring invalid MALM_NIXHUB_URL `{}`",
+            raw.trim()
+        );
+    }
+    let text = std::fs::read_to_string(global_config_path).ok()?;
+    let cfg = malm_core::config::ConfigFile::from_toml_str(&text).ok()?;
+    let url = cfg.settings.nixhub_url?;
+    malm_core::config::normalize_https_url(&url)
 }
 
 fn run() -> Result<ExitCode> {

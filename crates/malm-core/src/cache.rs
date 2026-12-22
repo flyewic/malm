@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Errors returned when parsing `[cache]` or `[gc]` byte sizes.
+/// Errors returned when parsing `[cache]` byte sizes.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum SizeError {
     /// Size string was empty.

@@ -73,6 +73,16 @@ pub struct LockedPackage {
     pub backend_data: toml::Table,
 }
 
+impl LockedPackage {
+    /// Returns `true` when this lock entry was resolved from an explicit `{ flake = "..." }` spec.
+    pub fn is_explicit_flake(&self) -> bool {
+        self.backend_data
+            .get("explicit_flake")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false)
+    }
+}
+
 /// Serializable `malm.lock` document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Lockfile {
@@ -217,5 +227,23 @@ resolved_version = "1"
         let parsed = Lockfile::from_toml_str(&raw).unwrap();
         assert_eq!(parsed.version, LOCKFILE_VERSION);
         assert_eq!(parsed, lock);
+        assert!(
+            !parsed
+                .get(PackageKind::Tool, "ripgrep")
+                .unwrap()
+                .is_explicit_flake()
+        );
+
+        let mut flake_data = toml::Table::new();
+        flake_data.insert("explicit_flake".to_owned(), toml::Value::Boolean(true));
+        let flake_pkg = LockedPackage {
+            name: "rust".to_owned(),
+            kind: PackageKind::Tool,
+            backend: "nix".to_owned(),
+            requested: ".#dev-rust".to_owned(),
+            resolved_version: "1.100.0".to_owned(),
+            backend_data: flake_data,
+        };
+        assert!(flake_pkg.is_explicit_flake());
     }
 }

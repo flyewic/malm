@@ -1,0 +1,108 @@
+version = 1
+
+[packages."tool:gcc"]
+name = "gcc"
+kind = "tool"
+backend = "nix"
+requested = "latest"
+resolved_version = "16.2.0"
+
+[packages."tool:gcc".backend_data]
+attr = "gcc16"
+commit = "55ba7f49ef2962b42cbd126522b7df5f95037679"
+
+[packages."tool:gcc".backend_data.platforms.aarch64-darwin]
+attr = "gcc16"
+commit = "c27cdad491a991b11ed731760aa2ef8db0cb0410"
+outputs = ["out"]
+store_paths = ["/nix/store/z3zd0lklg2b8705zmx11cq35crddbpj4-gcc-wrapper-16.2.0"]
+
+[packages."tool:gcc".backend_data.platforms.aarch64-linux]
+attr = "gcc16"
+commit = "55ba7f49ef2962b42cbd126522b7df5f95037679"
+outputs = ["out"]
+store_paths = ["/nix/store/g6c5l2hbn3zj1blch1bwfz0rp1dwb31w-gcc-wrapper-16.2.0"]
+
+[packages."tool:gcc".backend_data.platforms.x86_64-linux]
+attr = "gcc16"
+commit = "55ba7f49ef2962b42cbd126522b7df5f95037679"
+outputs = ["out"]
+store_paths = ["/nix/store/knjm34wzxs05a7pn0jbha4xxalbi3pb9-gcc-wrapper-16.2.0"]
+
+[packages."tool:just"]
+name = "just"
+kind = "tool"
+backend = "nix"
+requested = "latest"
+resolved_version = "1.58.0"
+
+[packages."tool:just".backend_data]
+attr = "just"
+commit = "55ba7f49ef2962b42cbd126522b7df5f95037679"
+
+[packages."tool:just".backend_data.platforms.aarch64-darwin]
+attr = "just"
+commit = "55ba7f49ef2962b42cbd126522b7df5f95037679"
+outputs = ["out"]
+store_paths = ["/nix/store/7myigx4c7gvdmy66z82v4gsca1y6rcsg-just-1.58.0"]
+
+[packages."tool:just".backend_data.platforms.aarch64-linux]
+attr = "just"
+commit = "55ba7f49ef2962b42cbd126522b7df5f95037679"
+outputs = ["out"]
+store_paths = ["/nix/store/6byz8zyiqvnj7kn3kadfdks3if6sb37k-just-1.58.0"]
+
+[packages."tool:just".backend_data.platforms.x86_64-linux]
+attr = "just"
+commit = "55ba7f49ef2962b42cbd126522b7df5f95037679"
+outputs = ["out"]
+store_paths = ["/nix/store/qgliqnslmd0pgxar92s306ipxz5vdxx2-just-1.58.0"]
+
+[packages."tool:nixfmt"]
+name = "nixfmt"
+kind = "tool"
+backend = "nix"
+requested = "latest"
+resolved_version = "1.5.0"
+
+[packages."tool:nixfmt".backend_data]
+attr = "nixfmt"
+commit = "55ba7f49ef2962b42cbd126522b7df5f95037679"
+
+[packages."tool:nixfmt".backend_data.platforms.aarch64-darwin]
+attr = "nixfmt"
+commit = "55ba7f49ef2962b42cbd126522b7df5f95037679"
+outputs = ["out"]
+store_paths = ["/nix/store/g3fqjg0dbfz5mzzg16l6hqwwff4kym3s-nixfmt-1.5.0"]
+
+[packages."tool:nixfmt".backend_data.platforms.aarch64-linux]
+attr = "nixfmt"
+commit = "55ba7f49ef2962b42cbd126522b7df5f95037679"
+outputs = ["out"]
+store_paths = ["/nix/store/gfws7fimfbhxkc10spia4cj03z860jmk-nixfmt-1.5.0"]
+
+[packages."tool:nixfmt".backend_data.platforms.x86_64-linux]
+attr = "nixfmt"
+commit = "55ba7f49ef2962b42cbd126522b7df5f95037679"
+outputs = ["out"]
+store_paths = ["/nix/store/792kd74c7w4imngr8qq5nlv9cx1b83xg-nixfmt-1.5.0"]
+
+[packages."tool:rust"]
+name = "rust"
+kind = "tool"
+backend = "nix"
+requested = ".#dev-rust"
+resolved_version = "1.100.0"
+
+[packages."tool:rust".backend_data]
+attr = "dev-rust"
+attr_root = "packages"
+explicit_flake = true
+flake_url = "."
+
+[packages."tool:rust".backend_data.platforms.x86_64-linux]
+attr = "dev-rust"
+attr_root = "packages"
+flake_url = "."
+outputs = ["out"]
+store_paths = ["/nix/store/4md58c5amqffq640gl0i8g5ii44aq9i7-rust-default-1.100.0"]

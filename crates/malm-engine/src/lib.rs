@@ -831,8 +831,14 @@ impl Engine {
             return Ok(cached.patch);
         }
 
-        let (patch, gc_roots) =
-            self.realize_locked(&env_key, &locked, &BTreeMap::new(), &BTreeMap::new())?;
+        let (patch, gc_roots) = self.realize_locked(
+            &env_key,
+            &locked,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            &BTreeMap::new(),
+        )?;
         let cached = CachedEnv {
             version: CACHE_SCHEMA_VERSION,
             env_key,
@@ -974,11 +980,13 @@ impl Engine {
         ] {
             for (name, spec) in map {
                 let key = (kind, name.clone());
-                let requested = spec.version.to_string();
+                let requested = spec.requested_label();
                 let locked_ver = locked.get(&key).and_then(|entry| {
-                    let valid = entry.backend == spec.backend
-                        && entry.requested == requested
-                        && spec.version.matches(&entry.resolved_version);
+                    let valid = is_locked_reusable(entry, spec)
+                        && self
+                            .registry()
+                            .get(&spec.backend)
+                            .is_ok_and(|backend| backend.has_host_platform(entry));
                     valid.then(|| entry.resolved_version.clone())
                 });
                 out.push(PackageInfo {
@@ -1113,6 +1121,16 @@ impl Engine {
                     continue;
                 };
 
+                if spec.flake.is_some() && target_backend != "nix" {
+                    diagnostics.push(BackendDiagnostic::error(
+                        "unsupported_flake",
+                        format!(
+                            "`{name}` uses a Nix `flake` reference, which backend `{target_backend}` does not support"
+                        ),
+                    ));
+                    continue;
+                }
+
                 if !backend.supports_kind(kind) {
                     let kind_label = match kind {
                         PackageKind::Tool => "[tools]",
@@ -1140,10 +1158,17 @@ impl Engine {
                     });
                 if let Some(entry) = locked_entry {
                     if entry.backend == target_backend {
-                        let requested = spec.version.to_string();
-                        if entry.requested != requested
-                            || !spec.version.matches(&entry.resolved_version)
-                        {
+                        let requested = spec.requested_label();
+                        let version_ok =
+                            spec.flake.is_some() || spec.version.matches(&entry.resolved_version);
+                        let flake_flag_ok = if entry.backend == "nix" {
+                            entry.is_explicit_flake() == spec.flake.is_some()
+                        } else {
+                            true
+                        };
+                        if entry.requested == requested && version_ok && flake_flag_ok {
+                            diagnostics.extend(backend.validate_locked(entry));
+                        } else {
                             diagnostics.push(BackendDiagnostic::warning(
                                 "stale_lock",
                                 format!(
@@ -1151,8 +1176,6 @@ impl Engine {
                                     entry.backend, entry.name, entry.resolved_version
                                 ),
                             ));
-                        } else {
-                            diagnostics.extend(backend.validate_locked(entry));
                         }
                     } else {
                         diagnostics.push(BackendDiagnostic::warning(
@@ -1416,21 +1439,10 @@ impl Engine {
             return;
         }
         drop(write_atomic(&stamp, b""));
-        let mut opts = CleanOptions::from_gc_config(gc);
-        opts.shared_cache_root = self.global_shared_cache_root();
+        let opts = CleanOptions::from_gc_config(gc);
         if let Err(err) = self.cache.clean(&self.paths, &opts) {
             warn!("automatic cleanup failed: {err}");
         }
-    }
-
-    fn global_shared_cache_root(&self) -> Option<PathBuf> {
-        let global = self.paths.global_config_file();
-        let raw = fs::read_to_string(global).ok()?;
-        let cfg = ConfigFile::from_toml_str(&raw).ok()?;
-        let cache = ResolvedCacheConfig::resolve(&cfg.cache).ok()?;
-        let root = cache.root?;
-        let expanded = cache::expand_tilde(&root);
-        expanded.is_absolute().then_some(expanded)
     }
 
     fn default_backend_name(&self) -> String {
@@ -1570,6 +1582,7 @@ impl Engine {
                 self.registry(),
                 specs,
                 kind,
+                &discovered.layers,
                 &mut merged_lock,
                 &|name| should_refresh(kind, name),
             )?);
@@ -1581,21 +1594,27 @@ impl Engine {
             discovered.recompute_key();
         }
 
-        let cache_env = self.resolve_cache_env(
-            &discovered.resolved.cache,
-            discovered.primary_layer().and_then(|l| {
-                if l.is_global {
-                    None
-                } else {
-                    l.config_path.parent()
-                }
-            }),
-        );
+        let project_dir = discovered.primary_layer().and_then(|l| {
+            if l.is_global {
+                None
+            } else {
+                l.config_path.parent()
+            }
+        });
+        let mut package_dirs = BTreeMap::new();
+        for pkg in &active_packages {
+            if let Some(dir) = declaring_config_dir(&discovered.layers, pkg.kind, &pkg.name) {
+                package_dirs.insert((pkg.kind, pkg.name.clone()), dir.to_path_buf());
+            }
+        }
+        let cache_env = self.resolve_cache_env(&discovered.resolved.cache, project_dir);
         let (patch, gc_roots) = self.realize_locked(
             &discovered.env_key,
             &active_packages,
             &cache_env,
             &discovered.resolved.env,
+            project_dir,
+            &package_dirs,
         )?;
 
         let cached = CachedEnv {
@@ -1692,6 +1711,8 @@ impl Engine {
         packages: &[LockedPackage],
         cache_env: &BTreeMap<String, String>,
         config_env: &BTreeMap<String, String>,
+        project_dir: Option<&Path>,
+        package_dirs: &BTreeMap<(PackageKind, String), PathBuf>,
     ) -> Result<(EnvPatch, Vec<PathBuf>), EngineError> {
         let mut grouped: BTreeMap<&str, Vec<LockedPackage>> = BTreeMap::new();
         for pkg in packages {
@@ -1710,6 +1731,8 @@ impl Engine {
                 env_key,
                 packages: &pkgs,
                 cache_dir: &self.paths.cache_dir,
+                project_dir,
+                package_dirs: package_dirs.clone(),
             };
             let realized = backend.realize(&req)?;
             merged_patch.merge(realized.patch);
@@ -1741,10 +1764,35 @@ enum ConfigWrite<'a> {
     Replace(&'a Path),
 }
 
+fn is_locked_reusable(locked: &LockedPackage, spec: &ResolvedToolSpec) -> bool {
+    let version_ok = spec.flake.is_some() || spec.version.matches(&locked.resolved_version);
+    let flake_flag_ok = if locked.backend == "nix" {
+        locked.is_explicit_flake() == spec.flake.is_some()
+    } else {
+        true
+    };
+    locked.backend == spec.backend
+        && locked.requested == spec.requested_label()
+        && version_ok
+        && flake_flag_ok
+}
+
+fn declaring_config_dir<'a>(
+    layers: &'a [DiscoveredLayer],
+    kind: PackageKind,
+    name: &str,
+) -> Option<&'a Path> {
+    layers
+        .iter()
+        .rfind(|layer| layer.declares(kind, name))
+        .and_then(|layer| layer.config_path.parent())
+}
+
 fn resolve_section(
     registry: &BackendRegistry,
     specs: &BTreeMap<String, ResolvedToolSpec>,
     kind: PackageKind,
+    layers: &[DiscoveredLayer],
     merged_lock: &mut Lockfile,
     should_refresh: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<LockedPackage>, EngineError> {
@@ -1761,9 +1809,10 @@ fn resolve_section(
             .get(kind, name)
             .filter(|locked| {
                 !refresh
-                    && locked.backend == spec.backend
-                    && locked.requested == spec.version.to_string()
-                    && spec.version.matches(&locked.resolved_version)
+                    && is_locked_reusable(locked, spec)
+                    && registry
+                        .get(&spec.backend)
+                        .is_ok_and(|backend| backend.has_host_platform(locked))
             })
             .cloned();
 
@@ -1794,6 +1843,8 @@ fn resolve_section(
                     let ctx = ResolveContext {
                         existing_lock: Some(merged_lock),
                         refresh,
+                        flake_ref: spec.flake.as_deref(),
+                        config_dir: declaring_config_dir(layers, kind, name),
                     };
                     let resolved = resolve_one_pkg(registry, name, kind, spec, &ctx)?;
                     merged_lock.insert(resolved.clone());
@@ -1818,6 +1869,8 @@ fn resolve_section(
                     let ctx = ResolveContext {
                         existing_lock: Some(existing_lock),
                         refresh,
+                        flake_ref: spec.flake.as_deref(),
+                        config_dir: declaring_config_dir(layers, kind, name),
                     };
                     resolve_one_pkg(registry, name, kind, spec, &ctx)
                 })),
@@ -2903,110 +2956,5 @@ target_dir = "per_parent"
         let out = fx.prompt(&app_a);
         assert!(out.notice.is_none());
         assert_eq!(fx.env["RUSTC_WRAPPER"], "sccache");
-    }
-
-    #[test]
-    fn clean_sweeps_cargo_targets_and_skips_ignored_and_non_cargo_dirs() {
-        let fx = Fixture::new();
-        let ws = fx.tmp.path().join("workspace");
-        let cargo_repo = ws.join("cargo-repo");
-        let ignored_repo = ws.join("ignored-repo");
-        let plain_repo = ws.join("plain-repo");
-
-        for (dir, is_cargo) in [
-            (&cargo_repo, true),
-            (&ignored_repo, true),
-            (&plain_repo, false),
-        ] {
-            let target = dir.join("target");
-            fs::create_dir_all(&target).unwrap();
-            if is_cargo {
-                fs::write(
-                    target.join("CACHEDIR.TAG"),
-                    "Signature: 8a477f597d28d172789f06886806bc55",
-                )
-                .unwrap();
-            }
-            fs::write(target.join("artifact.bin"), vec![0u8; 4096]).unwrap();
-        }
-
-        // Without an age filter or `--all`, artifact sweeping must stay a safe no-op.
-        let no_age = fx
-            .engine
-            .clean(&CleanOptions {
-                artifacts: true,
-                scan_dirs: vec![ws.clone()],
-                ..CleanOptions::default()
-            })
-            .unwrap();
-        assert_eq!(no_age.removed_artifacts, []);
-        assert!(cargo_repo.join("target").is_dir());
-
-        let opts = CleanOptions {
-            dry_run: true,
-            artifacts: true,
-            older_than: Some(std::time::Duration::ZERO),
-            scan_dirs: vec![ws],
-            ignore_repos: vec![ignored_repo.clone()],
-            ..CleanOptions::default()
-        };
-        let dry = fx.engine.clean(&opts).unwrap();
-        assert_eq!(dry.removed_artifacts.len(), 1);
-        assert!(dry.removed_artifacts[0].label.contains("cargo-repo"));
-        assert!(dry.reclaimed_bytes >= 4096);
-        assert!(cargo_repo.join("target").is_dir());
-
-        let live = fx
-            .engine
-            .clean(&CleanOptions {
-                dry_run: false,
-                ..opts
-            })
-            .unwrap();
-        assert_eq!(live.removed_artifacts.len(), 1);
-        assert!(!cargo_repo.join("target").exists());
-        assert!(ignored_repo.join("target").is_dir());
-        assert!(plain_repo.join("target").is_dir());
-    }
-
-    #[test]
-    fn clean_caps_shared_cache_oldest_first_and_skips_sccache() {
-        let fx = Fixture::new();
-        let shared = fx.engine.paths().shared_cache_dir();
-        let old_dir = shared.join("go-build");
-        let new_dir = shared.join("uv");
-        let sccache_dir = shared.join("sccache");
-        fs::create_dir_all(&old_dir).unwrap();
-        fs::create_dir_all(&new_dir).unwrap();
-        fs::create_dir_all(&sccache_dir).unwrap();
-
-        fs::write(old_dir.join("blob"), vec![0u8; 2000]).unwrap();
-        fs::write(new_dir.join("blob"), vec![0u8; 2000]).unwrap();
-        fs::write(sccache_dir.join("blob"), vec![0u8; 5000]).unwrap();
-
-        let older = std::time::SystemTime::now() - std::time::Duration::from_hours(48);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(old_dir.join("blob"))
-            .unwrap()
-            .set_modified(older)
-            .unwrap();
-        fs::File::open(&old_dir)
-            .unwrap()
-            .set_modified(older)
-            .unwrap();
-
-        let report = fx
-            .engine
-            .clean(&CleanOptions {
-                shared_max_size: Some(2500),
-                ..CleanOptions::default()
-            })
-            .unwrap();
-        assert_eq!(report.removed_shared_entries, 1);
-        assert!(report.reclaimed_bytes >= 2000);
-        assert!(!old_dir.exists());
-        assert!(new_dir.exists());
-        assert!(sccache_dir.exists());
     }
 }

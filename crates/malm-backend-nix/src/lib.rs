@@ -22,15 +22,374 @@ use malm_core::lockfile::{LockedPackage, PackageKind};
 use malm_core::version::VersionReq;
 
 use crate::nix_expr::{
-    NixLockedRef, NixPlatformRef, extract_dev_env_patch, generate_mk_shell_expr,
-    generate_symlink_join_expr, validate_store_path,
+    NixLockedRef, NixPlatformRef, escape_nix_string, extract_dev_env_patch, generate_mk_shell_expr,
+    generate_symlink_join_expr, is_relative_flake_url, nix_attr_access, output_ref,
+    validate_commit, validate_flake_url, validate_store_path, validate_system,
 };
-use crate::nixhub::{Freshness, NixhubClient, OutputRecord, PlatformRecord, VersionIndex};
+use crate::nixhub::{
+    Freshness, NixhubClient, OutputRecord, PackageRecord, PlatformRecord, ReleaseRecord,
+    VersionIndex,
+};
 
-/// Nix backend backed by a [`VersionIndex`] (default: Nixhub v2 + local cache).
+/// Fallback resolver used when Nixhub is unreachable or missing a nixpkgs attribute.
+pub trait NixpkgsFallback: Send + Sync {
+    /// Resolves `name` for `system` against a local nixpkgs flake.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if `nix` is unavailable or `name` cannot be evaluated.
+    fn fetch_package(&self, name: &str, system: &str) -> Result<PackageRecord, BackendError>;
+}
+
+/// Default [`NixpkgsFallback`] that evaluates `builtins.getFlake "nixpkgs"` via `nix eval`.
+#[derive(Debug, Default)]
+pub struct LocalNixpkgsFallback;
+
+#[derive(Debug, serde::Deserialize)]
+struct LocalEvalRecord {
+    #[serde(default)]
+    rev: Option<String>,
+    #[serde(default)]
+    flake_out_path: Option<String>,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    outputs: Vec<OutputRecord>,
+}
+
+impl NixpkgsFallback for LocalNixpkgsFallback {
+    fn fetch_package(&self, name: &str, system: &str) -> Result<PackageRecord, BackendError> {
+        validate_system(system)?;
+        let attr_expr = nix_attr_access(&format!("f.legacyPackages.\"{system}\""), name)?;
+        let expr = format!(
+            "let f = builtins.getFlake \"nixpkgs\"; p = {attr_expr}; in {{ \
+             rev = f.rev or null; \
+             flake_out_path = if f ? outPath then builtins.unsafeDiscardStringContext f.outPath else null; \
+             version = p.version or (builtins.parseDrvName (p.name or \"\")).version; \
+             outputs = map (o: {{ name = o; path = builtins.unsafeDiscardStringContext p.${{o}}.outPath; default = o == (p.outputName or \"out\"); }}) (p.outputs or [\"out\"]); \
+             }}"
+        );
+        let nix_bin = resolve_executable("nix");
+        let output = Command::new(&nix_bin)
+            .args([
+                "eval",
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "--impure",
+                "--json",
+                "--expr",
+                &expr,
+            ])
+            .output()
+            .map_err(|e| BackendError::Index(format!("failed to spawn nix eval: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(BackendError::Index(format!(
+                "local nixpkgs fallback failed for `{name}`: {}",
+                stderr.trim()
+            )));
+        }
+        let parsed: LocalEvalRecord = serde_json::from_slice(&output.stdout).map_err(|e| {
+            BackendError::Index(format!("failed parsing local nixpkgs eval JSON: {e}"))
+        })?;
+        let (commit_hash, flake_url) = match parsed.rev {
+            Some(rev) if validate_commit(&rev).is_ok() => (rev, None),
+            _ => {
+                let out_path = parsed.flake_out_path.ok_or_else(|| {
+                    BackendError::Index(
+                        "local nixpkgs flake has neither `rev` nor `outPath`".to_owned(),
+                    )
+                })?;
+                validate_store_path(&out_path)?;
+                let url = format!("path:{out_path}");
+                validate_flake_url(&url)?;
+                (String::new(), Some(url))
+            }
+        };
+        let version = if parsed.version.is_empty() {
+            "0".to_owned()
+        } else {
+            parsed.version
+        };
+        Ok(PackageRecord {
+            name: name.to_owned(),
+            summary: String::new(),
+            releases: vec![ReleaseRecord {
+                version,
+                platforms: vec![PlatformRecord {
+                    system: system.to_owned(),
+                    attribute_path: name.to_owned(),
+                    commit_hash,
+                    flake_url,
+                    outputs: parsed.outputs,
+                }],
+            }],
+        })
+    }
+}
+
+/// Resolved output of a Nix flake reference (`nixpkgs#nixfmt`, `.#dev-rust`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedFlakePkg {
+    /// Immutable locked flake URL (or `path:<dir>` for local flakes).
+    pub flake_url: String,
+    /// Resolved attribute path inside `packages.<system>` or `legacyPackages.<system>`.
+    pub attr: String,
+    /// Flake output namespace (`"packages"` or `"legacyPackages"`).
+    pub attr_root: String,
+    /// Resolved package version string.
+    pub version: String,
+    /// Output records (`name`, `path`, `default`).
+    pub outputs: Vec<OutputRecord>,
+}
+
+/// Pluggable resolver for explicit `{ flake = "..." }` specs in `malm.toml`.
+pub trait FlakeResolver: Send + Sync {
+    /// Evaluates and locks `flake_ref` for `system`, resolving relative paths against `config_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if `flake_ref` is invalid or Nix evaluation fails.
+    fn resolve_flake(
+        &self,
+        flake_ref: &str,
+        system: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<ResolvedFlakePkg, BackendError>;
+}
+
+/// Default [`FlakeResolver`] backed by `nix flake metadata` and `nix eval`.
+#[derive(Debug, Default)]
+pub struct LocalFlakeResolver;
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedFlakeRef {
+    /// URL passed to `nix eval` / `nix flake metadata` (resolved `path:<abs>` for local flakes).
+    eval_uri: String,
+    /// Portable URL persisted in `malm.lock` (`.` or `./sub` for local flakes).
+    lock_uri: String,
+    attr: String,
+    is_local: bool,
+}
+
+fn parse_flake_ref(
+    raw_ref: &str,
+    config_dir: Option<&Path>,
+) -> Result<ParsedFlakeRef, BackendError> {
+    let trimmed = raw_ref.trim();
+    let mut parts = trimmed.split('#');
+    let raw_uri = parts.next().unwrap_or("");
+    let raw_attr = match (parts.next(), parts.next()) {
+        (None, _) | (Some(""), None) => "default",
+        (Some(a), None) => a,
+        (Some(_), Some(_)) => {
+            return Err(BackendError::Realize(format!(
+                "invalid flake reference `{raw_ref}` (multiple `#` separators)"
+            )));
+        }
+    };
+    if raw_uri.is_empty() {
+        return Err(BackendError::Realize(format!(
+            "empty flake URI in `{raw_ref}`"
+        )));
+    }
+    if raw_uri == ".." || raw_uri.starts_with("../") {
+        return Err(BackendError::Realize(format!(
+            "relative flake reference `{raw_ref}` cannot traverse above project directory"
+        )));
+    }
+    validate_flake_url(raw_uri)?;
+    if raw_uri.starts_with("path:") {
+        let _checked = nix_attr_access("root", raw_attr)?;
+        return Ok(ParsedFlakeRef {
+            eval_uri: raw_uri.to_owned(),
+            lock_uri: raw_uri.to_owned(),
+            attr: raw_attr.to_owned(),
+            is_local: true,
+        });
+    }
+    let (eval_uri, lock_uri, is_local) = if is_relative_flake_url(raw_uri) {
+        let base = config_dir.ok_or_else(|| {
+            BackendError::Realize(format!(
+                "relative flake reference `{raw_ref}` requires a project config directory"
+            ))
+        })?;
+        let canon_base = fs::canonicalize(base).map_err(|err| {
+            BackendError::Realize(format!(
+                "failed to canonicalize project directory `{}` for `{raw_ref}`: {err}",
+                base.display()
+            ))
+        })?;
+        let joined = if raw_uri == "." {
+            canon_base.clone()
+        } else {
+            canon_base.join(raw_uri)
+        };
+        let canon_target = fs::canonicalize(&joined).map_err(|err| {
+            BackendError::Realize(format!(
+                "relative flake reference `{raw_ref}` does not exist under `{}`: {err}",
+                canon_base.display()
+            ))
+        })?;
+        if !canon_target.starts_with(&canon_base) {
+            return Err(BackendError::Realize(format!(
+                "relative flake reference `{raw_ref}` escapes project directory"
+            )));
+        }
+        (
+            format!("path:{}", canon_target.display()),
+            raw_uri.to_owned(),
+            true,
+        )
+    } else {
+        (raw_uri.to_owned(), raw_uri.to_owned(), false)
+    };
+    let _checked = nix_attr_access("root", raw_attr)?;
+    Ok(ParsedFlakeRef {
+        eval_uri,
+        lock_uri,
+        attr: raw_attr.to_owned(),
+        is_local,
+    })
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FlakeMetadataJson {
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FlakeEvalJson {
+    #[serde(default)]
+    root: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    outputs: Vec<OutputRecord>,
+}
+
+impl FlakeResolver for LocalFlakeResolver {
+    fn resolve_flake(
+        &self,
+        flake_ref: &str,
+        system: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<ResolvedFlakePkg, BackendError> {
+        validate_system(system)?;
+        let parsed = parse_flake_ref(flake_ref, config_dir)?;
+        let nix_bin = resolve_executable("nix");
+
+        let (eval_url, locked_url) = if parsed.is_local {
+            (parsed.eval_uri.clone(), parsed.lock_uri.clone())
+        } else {
+            let meta_out = Command::new(&nix_bin)
+                .args([
+                    "flake",
+                    "metadata",
+                    "--extra-experimental-features",
+                    "nix-command flakes",
+                    "--json",
+                    &parsed.eval_uri,
+                ])
+                .output()
+                .map_err(|e| {
+                    BackendError::Realize(format!("failed to spawn nix flake metadata: {e}"))
+                })?;
+            if !meta_out.status.success() {
+                let stderr = String::from_utf8_lossy(&meta_out.stderr);
+                return Err(BackendError::Realize(format!(
+                    "nix flake metadata failed for `{}`: {}",
+                    parsed.eval_uri,
+                    stderr.trim()
+                )));
+            }
+            let meta: FlakeMetadataJson =
+                serde_json::from_slice(&meta_out.stdout).map_err(|e| {
+                    BackendError::Realize(format!("failed parsing nix flake metadata JSON: {e}"))
+                })?;
+            let locked = if meta.url.is_empty() {
+                parsed.lock_uri.clone()
+            } else {
+                validate_flake_url(&meta.url)?;
+                meta.url
+            };
+            (locked.clone(), locked)
+        };
+
+        let escaped_eval_url = escape_nix_string(&eval_url);
+        let path_list: Vec<String> = parsed
+            .attr
+            .split('.')
+            .map(|seg| format!("\"{}\"", escape_nix_string(seg)))
+            .collect();
+        let nix_path_list = format!("[ {} ]", path_list.join(" "));
+        let expr = format!(
+            "let \
+               f = builtins.getFlake \"{escaped_eval_url}\"; \
+               path = {nix_path_list}; \
+               lookup = root: builtins.foldl' (acc: k: if acc != null && builtins.isAttrs acc && builtins.hasAttr k acc then acc.${{k}} else null) root path; \
+               fromPkgs = lookup (f.packages.\"{system}\" or {{}}); \
+               fromLegacy = lookup (f.legacyPackages.\"{system}\" or {{}}); \
+               root = if fromPkgs != null then \"packages\" else \"legacyPackages\"; \
+               p = if fromPkgs != null then fromPkgs else if fromLegacy != null then fromLegacy else builtins.throw \"flake attribute not found in packages.{system} or legacyPackages.{system}\"; \
+             in {{ \
+               inherit root; \
+               version = p.version or (builtins.parseDrvName (p.name or \"\")).version; \
+               outputs = map (o: {{ name = o; path = builtins.unsafeDiscardStringContext p.${{o}}.outPath; default = o == (p.outputName or \"out\"); }}) (p.outputs or [\"out\"]); \
+             }}"
+        );
+
+        let eval_out = Command::new(&nix_bin)
+            .args([
+                "eval",
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "--impure",
+                "--json",
+                "--expr",
+                &expr,
+            ])
+            .output()
+            .map_err(|e| BackendError::Realize(format!("failed to spawn nix eval: {e}")))?;
+        if !eval_out.status.success() {
+            let stderr = String::from_utf8_lossy(&eval_out.stderr);
+            return Err(BackendError::Realize(format!(
+                "nix eval failed for flake `{flake_ref}`: {}",
+                stderr.trim()
+            )));
+        }
+        let evaluated: FlakeEvalJson = serde_json::from_slice(&eval_out.stdout).map_err(|e| {
+            BackendError::Realize(format!("failed parsing nix flake eval JSON: {e}"))
+        })?;
+        let attr_root = if evaluated.root == "packages" {
+            "packages".to_owned()
+        } else {
+            "legacyPackages".to_owned()
+        };
+        let version = if evaluated.version.is_empty() {
+            "0".to_owned()
+        } else {
+            evaluated.version
+        };
+
+        Ok(ResolvedFlakePkg {
+            flake_url: locked_url,
+            attr: parsed.attr,
+            attr_root,
+            version,
+            outputs: evaluated.outputs,
+        })
+    }
+}
+
+/// Nix backend backed by a [`VersionIndex`] (default: Nixhub v2 + local cache) with an optional
+/// local nixpkgs flake fallback and explicit flake resolver.
 pub struct NixBackend {
     system: String,
     index: Box<dyn VersionIndex>,
+    fallback: Option<Box<dyn NixpkgsFallback>>,
+    flake_resolver: Option<Box<dyn FlakeResolver>>,
 }
 
 impl fmt::Debug for NixBackend {
@@ -48,21 +407,142 @@ impl NixBackend {
     ///
     /// Returns [`BackendError::Realize`] if the current host arch/OS is not supported by Nix.
     pub fn with_nixhub(cache_dir: &Path) -> Result<Self, BackendError> {
+        Self::with_nixhub_url(cache_dir, None)
+    }
+
+    /// Creates a [`NixBackend`] with an optional custom Nixhub HTTPS base URL and local nixpkgs
+    /// flake fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Realize`] if the current host arch/OS is not supported by Nix.
+    pub fn with_nixhub_url(cache_dir: &Path, base_url: Option<&str>) -> Result<Self, BackendError> {
         let system = detect_nix_system()?.to_owned();
         Ok(Self {
             system,
-            index: Box::new(NixhubClient::new(cache_dir)),
+            index: Box::new(NixhubClient::with_base_url(cache_dir, base_url)),
+            fallback: Some(Box::new(LocalNixpkgsFallback)),
+            flake_resolver: Some(Box::new(LocalFlakeResolver)),
         })
     }
 
     /// Creates a [`NixBackend`] with a custom system tuple and [`VersionIndex`] (for testing).
     pub fn new(system: String, index: Box<dyn VersionIndex>) -> Self {
-        Self { system, index }
+        Self {
+            system,
+            index,
+            fallback: None,
+            flake_resolver: None,
+        }
+    }
+
+    /// Attaches a custom [`NixpkgsFallback`] (for testing).
+    #[must_use]
+    pub fn with_fallback(mut self, fallback: Box<dyn NixpkgsFallback>) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+
+    /// Attaches a custom [`FlakeResolver`] (for testing).
+    #[must_use]
+    pub fn with_flake_resolver(mut self, resolver: Box<dyn FlakeResolver>) -> Self {
+        self.flake_resolver = Some(resolver);
+        self
     }
 
     /// Returns the Nix system tuple used by this backend (e.g. `x86_64-linux`).
     pub fn system(&self) -> &str {
         &self.system
+    }
+    fn resolve_explicit_flake(
+        &self,
+        name: &str,
+        kind: PackageKind,
+        flake_ref: &str,
+        ctx: &ResolveContext<'_>,
+    ) -> Result<LockedPackage, BackendError> {
+        let resolver = self.flake_resolver.as_deref().ok_or_else(|| {
+            BackendError::Realize(format!(
+                "flake resolver unavailable for `{name}` (`{flake_ref}`)"
+            ))
+        })?;
+        let pkg = resolver.resolve_flake(flake_ref, &self.system, ctx.config_dir)?;
+        let plat_record = PlatformRecord {
+            system: self.system.clone(),
+            attribute_path: pkg.attr.clone(),
+            commit_hash: String::new(),
+            flake_url: Some(pkg.flake_url.clone()),
+            outputs: pkg.outputs,
+        };
+        let (outputs, store_paths) = select_outputs(&plat_record, kind);
+        let mut platforms = if !ctx.refresh
+            && let Some(existing) = ctx.existing_lock.and_then(|l| l.get(kind, name))
+            && existing.backend == "nix"
+            && existing.requested == flake_ref
+            && let Ok(parsed_existing) = NixLockedRef::from_locked(existing)
+        {
+            parsed_existing.platforms
+        } else {
+            BTreeMap::new()
+        };
+        platforms.insert(
+            self.system.clone(),
+            NixPlatformRef {
+                commit: String::new(),
+                flake_url: Some(pkg.flake_url.clone()),
+                attr: pkg.attr.clone(),
+                attr_root: Some(pkg.attr_root.clone()),
+                store_paths,
+                outputs,
+            },
+        );
+        let locked_ref = NixLockedRef {
+            name: name.to_owned(),
+            kind,
+            commit: String::new(),
+            flake_url: Some(pkg.flake_url),
+            attr: pkg.attr,
+            attr_root: Some(pkg.attr_root),
+            explicit_flake: true,
+            platforms,
+        };
+        Ok(LockedPackage {
+            name: name.to_owned(),
+            kind,
+            backend: "nix".to_owned(),
+            requested: flake_ref.to_owned(),
+            resolved_version: pkg.version,
+            backend_data: locked_ref.to_backend_data(),
+        })
+    }
+
+    fn fetch_package_with_fallback(
+        &self,
+        name: &str,
+        freshness: Freshness,
+    ) -> Result<PackageRecord, BackendError> {
+        match self.index.fetch_package(name, freshness) {
+            Ok(record) => Ok(record),
+            Err(nixhub_err @ (BackendError::Index(_) | BackendError::PackageNotFound { .. })) => {
+                if let Some(ref fallback) = self.fallback {
+                    match fallback.fetch_package(name, &self.system) {
+                        Ok(rec) => {
+                            warn!(
+                                "nixhub lookup failed for `{name}` ({nixhub_err}), resolved from local nixpkgs flake"
+                            );
+                            Ok(rec)
+                        }
+                        Err(fb_err) => {
+                            debug!("local nixpkgs fallback also failed for `{name}`: {fb_err}");
+                            Err(nixhub_err)
+                        }
+                    }
+                } else {
+                    Err(nixhub_err)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -88,6 +568,10 @@ impl Backend for NixBackend {
         "nix"
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "resolves flake refs or Nixhub/nixpkgs versions and merges cross-platform lock pins"
+    )]
     fn resolve(
         &self,
         name: &str,
@@ -95,12 +579,15 @@ impl Backend for NixBackend {
         req: &VersionReq,
         ctx: &ResolveContext<'_>,
     ) -> Result<LockedPackage, BackendError> {
+        if let Some(flake_ref) = ctx.flake_ref {
+            return self.resolve_explicit_flake(name, kind, flake_ref, ctx);
+        }
         let freshness = if ctx.refresh {
             Freshness::Refresh
         } else {
             Freshness::AllowCached
         };
-        let record = self.index.fetch_package(name, freshness)?;
+        let record = self.fetch_package_with_fallback(name, freshness)?;
 
         let existing_commits: BTreeSet<String> = ctx.existing_lock.map_or_default(|lock| {
             lock.packages
@@ -175,19 +662,33 @@ impl Backend for NixBackend {
                 system: self.system.clone(),
             })?;
 
-        let platforms = collect_platform_refs(
+        let mut platforms = collect_platform_refs(
             &record.releases,
             chosen_version,
             chosen_release,
             &self.system,
             kind,
         );
+        if !ctx.refresh
+            && let Some(existing) = ctx.existing_lock.and_then(|l| l.get(kind, name))
+            && existing.backend == "nix"
+            && !existing.is_explicit_flake()
+            && existing.resolved_version == chosen_version
+            && let Ok(parsed_existing) = NixLockedRef::from_locked(existing)
+        {
+            for (sys, plat) in parsed_existing.platforms {
+                platforms.entry(sys).or_insert(plat);
+            }
+        }
 
         let locked_ref = NixLockedRef {
             name: name.to_owned(),
             kind,
             commit: host_platform.commit_hash.clone(),
+            flake_url: host_platform.flake_url.clone(),
             attr: host_platform.attribute_path.clone(),
+            attr_root: None,
+            explicit_flake: false,
             platforms,
         };
 
@@ -247,8 +748,13 @@ impl Backend for NixBackend {
         if let Some(items) = all_direct
             && !items.is_empty()
         {
-            match realize_store_paths(&items, &gcroot_dir) {
-                Ok(realized) => return Ok(realized),
+            match realize_store_paths(&self.system, &items, &gcroot_dir) {
+                Ok(DirectRealize::Ready(realized)) => return Ok(realized),
+                Ok(DirectRealize::NeedsMkShell { hook_path }) => {
+                    debug!(
+                        "library `{hook_path}` ships nix-support/setup-hook; falling back to mkShellNoCC"
+                    );
+                }
                 Err(err) => {
                     warn!("direct store-path realization failed, falling back to nix build: {err}");
                 }
@@ -258,7 +764,12 @@ impl Backend for NixBackend {
         let has_libraries = refs.iter().any(|r| r.kind == PackageKind::Library);
 
         if !has_libraries {
-            let expr = generate_symlink_join_expr(&self.system, &refs)?;
+            let expr = generate_symlink_join_expr(
+                &self.system,
+                &refs,
+                req.project_dir,
+                &req.package_dirs,
+            )?;
             let out_link = gcroot_dir.join("profile");
             run_nix_build_expr(&expr, &out_link)?;
 
@@ -275,10 +786,14 @@ impl Backend for NixBackend {
         }
 
         // Fallback library path when store paths aren't cached: evaluate `mkShellNoCC`.
-        let shell_expr = generate_mk_shell_expr(&self.system, &refs)?;
+        let shell_expr =
+            generate_mk_shell_expr(&self.system, &refs, req.project_dir, &req.package_dirs)?;
         let profile_link = gcroot_dir.join("dev-profile");
         let dev_env_json = run_nix_print_dev_env(&shell_expr, &profile_link)?;
         let mut patch = extract_dev_env_patch(&dev_env_json)?;
+        if self.system.ends_with("-darwin") {
+            patch.env_prepend.remove("LD_RUN_PATH");
+        }
         retain_existing_dirs(&mut patch);
 
         Ok(RealizedEnv {
@@ -297,40 +812,21 @@ impl Backend for NixBackend {
         } else {
             vec![BackendDiagnostic::error(
                 "missing_nix",
-                "`nix` binary not found on PATH; install Nix or switch `default_backend` to `aqua` (tools) or `brew`",
+                "`nix` binary not found on PATH; install Nix or switch `default_backend` to `aqua` (tools)",
             )]
         }
+    }
+
+    fn has_host_platform(&self, pkg: &LockedPackage) -> bool {
+        NixLockedRef::from_locked(pkg)
+            .is_ok_and(|locked| locked.flake_source_and_attr_for(&self.system).is_ok())
     }
 
     fn validate_locked(&self, pkg: &LockedPackage) -> Vec<BackendDiagnostic> {
         let mut diags = Vec::new();
         match NixLockedRef::from_locked(pkg) {
-            Ok(locked) => match locked.commit_and_attr_for(&self.system) {
-                Ok((_commit, attr)) => {
-                    if attr.trim().is_empty() {
-                        diags.push(BackendDiagnostic::error(
-                            "invalid_lock_entry",
-                            format!(
-                                "`{}` has an empty Nix attribute for system `{}`",
-                                pkg.name, self.system
-                            ),
-                        ));
-                    }
-                    if let Some(paths) = locked.store_paths_for(&self.system) {
-                        for store_path in paths {
-                            if let Err(err) = validate_store_path(store_path) {
-                                diags.push(BackendDiagnostic::error(
-                                    "invalid_lock_entry",
-                                    format!(
-                                        "`{}` has invalid Nix store path `{store_path}`: {err}",
-                                        pkg.name
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                }
-                Err(_) => {
+            Ok(locked) => {
+                if !locked.has_platform(&self.system) {
                     diags.push(BackendDiagnostic::error(
                         "missing_platform",
                         format!(
@@ -338,8 +834,52 @@ impl Backend for NixBackend {
                             pkg.name, self.system
                         ),
                     ));
+                    return diags;
                 }
-            },
+                match locked.flake_source_and_attr_for(&self.system) {
+                    Ok((_source, attr)) => {
+                        if let Err(err) = nix_attr_access("root", attr) {
+                            diags.push(BackendDiagnostic::error(
+                                "invalid_lock_entry",
+                                format!(
+                                    "`{}` has invalid Nix attribute `{attr}` for system `{}`: {err}",
+                                    pkg.name, self.system
+                                ),
+                            ));
+                        }
+                        for out_name in locked.outputs_for(&self.system) {
+                            if let Err(err) = output_ref("p", out_name) {
+                                diags.push(BackendDiagnostic::error(
+                                    "invalid_lock_entry",
+                                    format!(
+                                        "`{}` has invalid Nix output `{out_name}` for system `{}`: {err}",
+                                        pkg.name, self.system
+                                    ),
+                                ));
+                            }
+                        }
+                        if let Some(paths) = locked.store_paths_for(&self.system) {
+                            for store_path in paths {
+                                if let Err(err) = validate_store_path(store_path) {
+                                    diags.push(BackendDiagnostic::error(
+                                        "invalid_lock_entry",
+                                        format!(
+                                            "`{}` has invalid Nix store path `{store_path}`: {err}",
+                                            pkg.name
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        diags.push(BackendDiagnostic::error(
+                            "invalid_lock_entry",
+                            format!("`{}` has invalid Nix lock metadata: {err}", pkg.name),
+                        ));
+                    }
+                }
+            }
             Err(err) => {
                 diags.push(BackendDiagnostic::error(
                     "invalid_lock_entry",
@@ -397,10 +937,16 @@ fn is_useful_default(out: &OutputRecord) -> bool {
     out.default && out.name != "man" && out.name != "doc"
 }
 
+enum DirectRealize {
+    Ready(RealizedEnv),
+    NeedsMkShell { hook_path: String },
+}
+
 fn realize_store_paths(
+    system: &str,
     items: &[(PackageKind, String)],
     gcroot_dir: &Path,
-) -> Result<RealizedEnv, BackendError> {
+) -> Result<DirectRealize, BackendError> {
     let mut unique_paths: Vec<(&str, PackageKind)> = Vec::new();
     for (kind, path) in items {
         validate_store_path(path)?;
@@ -430,6 +976,14 @@ fn realize_store_paths(
         .map_err(|e| BackendError::Realize(format!("failed to spawn nix-store: {e}")))?;
 
     if !output.status.success() {
+        for idx in 0..unique_paths.len() {
+            let root_link = if idx == 0 {
+                root_prefix.clone()
+            } else {
+                gcroot_dir.join(format!("item-{idx}"))
+            };
+            drop(fs::remove_file(&root_link));
+        }
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(BackendError::Realize(format!(
             "nix-store --realise failed: {}",
@@ -437,7 +991,6 @@ fn realize_store_paths(
         )));
     }
 
-    let mut patch = EnvPatch::default();
     let mut gc_roots = Vec::with_capacity(unique_paths.len());
     for idx in 0..unique_paths.len() {
         let root_link = if idx == 0 {
@@ -450,14 +1003,48 @@ fn realize_store_paths(
         }
     }
 
-    for (store_path, kind) in with_propagated_libraries(&unique_paths) {
-        let base = Path::new(&store_path);
+    let expanded = with_propagated_libraries(&unique_paths);
+    if let Some(hook_path) = has_library_setup_hook(&expanded) {
+        let hook_path = hook_path.to_owned();
+        for link in &gc_roots {
+            drop(fs::remove_file(link));
+        }
+        return Ok(DirectRealize::NeedsMkShell { hook_path });
+    }
+
+    let patch = build_direct_env_patch(system, &expanded);
+    Ok(DirectRealize::Ready(RealizedEnv { patch, gc_roots }))
+}
+
+/// Returns the first store path that ships `nix-support/setup-hook` when the environment
+/// contains any library, since compiler/pkg-config tool wrappers and libraries with setup hooks
+/// need `mkShellNoCC` to evaluate wrapper flags and hook exports accurately.
+fn has_library_setup_hook(expanded: &[(String, PackageKind)]) -> Option<&str> {
+    let has_any_library = expanded
+        .iter()
+        .any(|(_, kind)| *kind == PackageKind::Library);
+    if !has_any_library {
+        return None;
+    }
+    expanded.iter().find_map(|(store_path, _)| {
+        Path::new(store_path)
+            .join("nix-support/setup-hook")
+            .is_file()
+            .then_some(store_path.as_str())
+    })
+}
+
+fn build_direct_env_patch(system: &str, expanded: &[(String, PackageKind)]) -> EnvPatch {
+    let is_darwin = system.ends_with("-darwin");
+    let mut patch = EnvPatch::default();
+    for (store_path, kind) in expanded {
+        let base = Path::new(store_path);
         let bin_dir = base.join("bin");
         if bin_dir.is_dir() {
             push_unique(&mut patch.path_prepend, bin_dir.display().to_string());
         }
 
-        if kind == PackageKind::Library {
+        if *kind == PackageKind::Library {
             for sub in ["lib/pkgconfig", "share/pkgconfig"] {
                 let dir = base.join(sub);
                 if dir.is_dir() {
@@ -471,9 +1058,11 @@ fn realize_store_paths(
             let lib_dir = base.join("lib");
             if lib_dir.is_dir() {
                 push_prepend(&mut patch, "LIBRARY_PATH", &lib_dir);
-                // `ld` uses this as the rpath when none is passed, so linked binaries start. Setting
-                // LD_LIBRARY_PATH instead would also swap libraries under every host program.
-                push_prepend(&mut patch, "LD_RUN_PATH", &lib_dir);
+                // `ld` on Linux uses `LD_RUN_PATH` as the rpath when none is passed, so linked
+                // binaries start without setting `LD_LIBRARY_PATH`. macOS `dyld` ignores it.
+                if !is_darwin {
+                    push_prepend(&mut patch, "LD_RUN_PATH", &lib_dir);
+                }
                 if lib_dir.join("cmake").is_dir() {
                     push_prepend(&mut patch, "CMAKE_PREFIX_PATH", base);
                 }
@@ -484,8 +1073,7 @@ fn realize_store_paths(
             }
         }
     }
-
-    Ok(RealizedEnv { patch, gc_roots })
+    patch
 }
 
 /// Appends the libraries that `paths` list as propagated, which their headers and `.pc` files need.
@@ -517,9 +1105,9 @@ fn with_propagated_libraries(paths: &[(&str, PackageKind)]) -> Vec<(String, Pack
 }
 
 fn collect_platform_refs(
-    releases: &[nixhub::ReleaseRecord],
+    releases: &[ReleaseRecord],
     chosen_version: &str,
-    chosen_release: &nixhub::ReleaseRecord,
+    chosen_release: &ReleaseRecord,
     host_system: &str,
     kind: PackageKind,
 ) -> BTreeMap<String, NixPlatformRef> {
@@ -533,7 +1121,9 @@ fn collect_platform_refs(
                     plat.system.clone(),
                     NixPlatformRef {
                         commit: plat.commit_hash.clone(),
+                        flake_url: plat.flake_url.clone(),
                         attr: plat.attribute_path.clone(),
+                        attr_root: None,
                         store_paths,
                         outputs,
                     },
@@ -658,7 +1248,10 @@ mod tests {
     use malm_core::lockfile::{Lockfile, PackageKind};
     use malm_core::version::VersionReq;
 
-    use super::NixBackend;
+    use super::{
+        FlakeResolver, NixBackend, NixpkgsFallback, ResolvedFlakePkg, build_direct_env_patch,
+        has_library_setup_hook, parse_flake_ref,
+    };
     use crate::nixhub::{
         Freshness, OutputRecord, PackageRecord, PlatformRecord, ReleaseRecord, VersionIndex,
     };
@@ -729,6 +1322,7 @@ mod tests {
                             system: "aarch64-darwin".to_owned(),
                             attribute_path: "ripgrep".to_owned(),
                             commit_hash: COMMIT_DARWIN.to_owned(),
+                            flake_url: None,
                             outputs: vec![OutputRecord {
                                 name: "out".to_owned(),
                                 path: "/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-rg-darwin"
@@ -743,6 +1337,7 @@ mod tests {
                             system: "x86_64-linux".to_owned(),
                             attribute_path: "ripgrep".to_owned(),
                             commit_hash: COMMIT_1.to_owned(),
+                            flake_url: None,
                             outputs: vec![OutputRecord {
                                 name: "out".to_owned(),
                                 path: "/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-rg-15.1.0"
@@ -757,6 +1352,7 @@ mod tests {
                             system: "x86_64-linux".to_owned(),
                             attribute_path: "ripgrep".to_owned(),
                             commit_hash: COMMIT_2.to_owned(),
+                            flake_url: None,
                             outputs: vec![OutputRecord {
                                 name: "out".to_owned(),
                                 path: "/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-rg-15.1.4"
@@ -778,6 +1374,8 @@ mod tests {
                 &ResolveContext {
                     existing_lock: Some(&Lockfile::default()),
                     refresh: false,
+                    flake_ref: None,
+                    config_dir: None,
                 },
             )
             .unwrap();
@@ -791,5 +1389,185 @@ mod tests {
             plats["aarch64-darwin"]["commit"].as_str(),
             Some(COMMIT_DARWIN)
         );
+    }
+
+    #[test]
+    fn detects_library_setup_hook_and_omits_ld_run_path_on_darwin() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lib_dir = tmp.path().join("lib");
+        let support = tmp.path().join("nix-support");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&support).unwrap();
+
+        let path = tmp.path().to_str().unwrap().to_owned();
+        let items = vec![(path.clone(), PackageKind::Library)];
+        assert!(has_library_setup_hook(&items).is_none());
+
+        let linux_patch = build_direct_env_patch("x86_64-linux", &items);
+        assert!(linux_patch.env_prepend.contains_key("LIBRARY_PATH"));
+        assert!(linux_patch.env_prepend.contains_key("LD_RUN_PATH"));
+
+        let darwin_patch = build_direct_env_patch("aarch64-darwin", &items);
+        assert!(darwin_patch.env_prepend.contains_key("LIBRARY_PATH"));
+        assert!(!darwin_patch.env_prepend.contains_key("LD_RUN_PATH"));
+
+        std::fs::write(support.join("setup-hook"), "addEnvHooks ...").unwrap();
+        assert_eq!(has_library_setup_hook(&items), Some(path.as_str()));
+        assert!(has_library_setup_hook(&[(path, PackageKind::Tool)]).is_none());
+    }
+
+    struct FailingIndex;
+
+    impl VersionIndex for FailingIndex {
+        fn fetch_package(
+            &self,
+            _name: &str,
+            _freshness: Freshness,
+        ) -> Result<PackageRecord, BackendError> {
+            Err(BackendError::Index("nixhub offline".to_owned()))
+        }
+
+        fn search(&self, _query: &str) -> Result<Vec<SearchResult>, BackendError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct FakeFallback {
+        record: PackageRecord,
+    }
+
+    impl NixpkgsFallback for FakeFallback {
+        fn fetch_package(&self, _name: &str, _system: &str) -> Result<PackageRecord, BackendError> {
+            Ok(self.record.clone())
+        }
+    }
+
+    #[test]
+    fn falls_back_to_local_nixpkgs_when_nixhub_is_unreachable() {
+        let fallback = FakeFallback {
+            record: PackageRecord {
+                name: "nixfmt".to_owned(),
+                summary: String::new(),
+                releases: vec![ReleaseRecord {
+                    version: "1.0.0".to_owned(),
+                    platforms: vec![PlatformRecord {
+                        system: "x86_64-linux".to_owned(),
+                        attribute_path: "nixfmt".to_owned(),
+                        commit_hash: String::new(),
+                        flake_url: Some(
+                            "path:/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-source".to_owned(),
+                        ),
+                        outputs: vec![OutputRecord {
+                            name: "out".to_owned(),
+                            path: "/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-nixfmt-1.0.0"
+                                .to_owned(),
+                            default: true,
+                        }],
+                    }],
+                }],
+            },
+        };
+        let backend = NixBackend::new("x86_64-linux".to_owned(), Box::new(FailingIndex))
+            .with_fallback(Box::new(fallback));
+
+        let locked = backend
+            .resolve(
+                "nixfmt",
+                PackageKind::Tool,
+                &VersionReq::parse("latest").unwrap(),
+                &ResolveContext::default(),
+            )
+            .unwrap();
+        assert_eq!(locked.resolved_version, "1.0.0");
+        assert_eq!(backend.validate_locked(&locked), []);
+        let nix_ref = crate::nix_expr::NixLockedRef::from_locked(&locked).unwrap();
+        let expr = crate::nix_expr::generate_symlink_join_expr(
+            "x86_64-linux",
+            &[nix_ref],
+            None,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(expr.contains(
+            "builtins.getFlake \"path:/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-source\""
+        ));
+    }
+
+    struct FakeFlakeResolver {
+        pkg: ResolvedFlakePkg,
+    }
+
+    impl FlakeResolver for FakeFlakeResolver {
+        fn resolve_flake(
+            &self,
+            _flake_ref: &str,
+            _system: &str,
+            _config_dir: Option<&std::path::Path>,
+        ) -> Result<ResolvedFlakePkg, BackendError> {
+            Ok(self.pkg.clone())
+        }
+    }
+
+    #[test]
+    fn parses_and_resolves_explicit_flake_refs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rel = parse_flake_ref(".#dev-rust", Some(tmp.path())).unwrap();
+        assert!(rel.is_local);
+        assert_eq!(rel.attr, "dev-rust");
+        assert_eq!(rel.lock_uri, ".");
+        assert!(rel.eval_uri.starts_with("path:"));
+
+        let remote = parse_flake_ref("nixpkgs#nixfmt", None).unwrap();
+        assert!(!remote.is_local);
+        assert_eq!(remote.eval_uri, "nixpkgs");
+        assert_eq!(remote.lock_uri, "nixpkgs");
+        assert_eq!(remote.attr, "nixfmt");
+
+        let default_attr = parse_flake_ref("github:owner/repo", None).unwrap();
+        assert_eq!(default_attr.attr, "default");
+
+        assert!(parse_flake_ref(".#dev-rust", None).is_err());
+        assert!(parse_flake_ref("..#dev-rust", Some(tmp.path())).is_err());
+        assert!(parse_flake_ref("../other#foo", Some(tmp.path())).is_err());
+        assert!(parse_flake_ref("path:/etc#foo", Some(tmp.path())).is_err());
+        assert!(parse_flake_ref("foo#bar#baz", None).is_err());
+        assert!(parse_flake_ref("--impure#foo", None).is_err());
+
+        let resolver = FakeFlakeResolver {
+            pkg: ResolvedFlakePkg {
+                flake_url: "github:oxalica/rust-overlay/1111111111111111111111111111111111111111"
+                    .to_owned(),
+                attr: "rust-bin.stable.latest.default".to_owned(),
+                attr_root: "legacyPackages".to_owned(),
+                version: "1.100.0".to_owned(),
+                outputs: vec![OutputRecord {
+                    name: "out".to_owned(),
+                    path: "/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-rust-default-1.100.0"
+                        .to_owned(),
+                    default: true,
+                }],
+            },
+        };
+        let backend = NixBackend::new("x86_64-linux".to_owned(), Box::new(FailingIndex))
+            .with_flake_resolver(Box::new(resolver));
+        let locked = backend
+            .resolve(
+                "rust",
+                PackageKind::Tool,
+                &VersionReq::Latest,
+                &ResolveContext {
+                    existing_lock: None,
+                    refresh: false,
+                    flake_ref: Some("github:oxalica/rust-overlay#rust-bin.stable.latest.default"),
+                    config_dir: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            locked.requested,
+            "github:oxalica/rust-overlay#rust-bin.stable.latest.default"
+        );
+        assert_eq!(locked.resolved_version, "1.100.0");
+        assert_eq!(backend.validate_locked(&locked), []);
     }
 }

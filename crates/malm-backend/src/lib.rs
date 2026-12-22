@@ -75,6 +75,10 @@ pub struct ResolveContext<'a> {
     pub existing_lock: Option<&'a Lockfile>,
     /// Skip cached index data, because the user explicitly asked for an update.
     pub refresh: bool,
+    /// Optional explicit Nix flake reference (e.g. `"nixpkgs#nixfmt"`, `".#dev-rust"`).
+    pub flake_ref: Option<&'a str>,
+    /// Directory containing the config file that declared this package (for relative flake refs).
+    pub config_dir: Option<&'a Path>,
 }
 
 /// Request passed to [`Backend::realize`] for a batch of locked packages belonging to one backend.
@@ -86,6 +90,11 @@ pub struct RealizeRequest<'a> {
     pub packages: &'a [LockedPackage],
     /// Root cache directory (e.g. `~/.cache/malm`).
     pub cache_dir: &'a Path,
+    /// Optional fallback project directory (used to resolve portable relative local flake refs).
+    pub project_dir: Option<&'a Path>,
+    /// Per-package declaring config directory (so inherited parent relative flakes resolve against
+    /// their declaring `malm.toml`'s directory).
+    pub package_dirs: BTreeMap<(PackageKind, String), PathBuf>,
 }
 
 /// Result of realizing a backend's packages into the local machine.
@@ -190,6 +199,15 @@ pub trait Backend: Send + Sync {
     /// Validates a locked package entry's backend metadata (e.g., required checksums/URLs).
     fn validate_locked(&self, _pkg: &LockedPackage) -> Vec<BackendDiagnostic> {
         Vec::new()
+    }
+
+    /// Returns `true` if `pkg` already contains locked metadata for the current host platform.
+    ///
+    /// When `false`, `malm install` re-invokes [`Backend::resolve`] so the backend can resolve
+    /// and merge the current host's platform entry into the existing lock without clobbering
+    /// other platforms.
+    fn has_host_platform(&self, _pkg: &LockedPackage) -> bool {
+        true
     }
 }
 

@@ -96,9 +96,10 @@
         { pkgs, ... }:
         let
           malm = mkMalm pkgs;
+          dev-rust = mkDevRustToolchain pkgs;
         in
         {
-          inherit malm;
+          inherit malm dev-rust;
           default = malm;
         }
       );

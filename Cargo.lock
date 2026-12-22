@@ -745,7 +745,6 @@ dependencies = [
  "log",
  "malm-backend",
  "malm-backend-aqua",
- "malm-backend-brew",
  "malm-backend-nix",
  "malm-core",
  "malm-engine",
@@ -783,21 +782,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "tempfile",
- "toml",
- "ureq",
-]
-
-[[package]]
-name = "malm-backend-brew"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "log",
- "malm-backend",
- "malm-core",
- "serde",
- "serde_json",
  "tempfile",
  "toml",
  "ureq",

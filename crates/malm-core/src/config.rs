@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::cache::{CacheConfig, ResolvedCacheConfig, SizeError};
-use crate::gc::{DurationError, GcConfig, GcConfigError, ResolvedGcConfig};
+use crate::gc::{DurationError, GcConfig, ResolvedGcConfig};
 use crate::shell::{is_reserved_env_name, is_valid_shell_ident};
 use crate::task::{TaskError, TaskSpec};
 use crate::version::{VersionError, VersionReq};
@@ -59,10 +59,7 @@ pub enum ConfigError {
     /// Invalid duration string in `[gc]`.
     #[error("invalid [gc] duration: {0}")]
     InvalidGcDuration(#[from] DurationError),
-    /// Invalid `[gc]` policy setting.
-    #[error(transparent)]
-    InvalidGc(#[from] GcConfigError),
-    /// Invalid byte size string in `[cache]` or `[gc]`.
+    /// Invalid byte size string in `[cache]`.
     #[error("invalid byte size: {0}")]
     InvalidSize(#[from] SizeError),
     /// Invalid task definition in `[tasks]` or `malm.luau`.
@@ -71,6 +68,17 @@ pub enum ConfigError {
     /// `[settings].default_task` references a task that is not declared.
     #[error("default task `{0}` is not declared in `[tasks]` or `malm.luau`")]
     UnknownDefaultTask(String),
+    /// `[settings].nixhub_url` was not a valid HTTPS URL.
+    #[error("invalid [settings].nixhub_url `{0}` (expected an `https://` URL)")]
+    InvalidNixhubUrl(String),
+    /// A tool or library entry in `[tools]` or `[libraries]` is malformed.
+    #[error("invalid spec for `{package}`: {reason}")]
+    InvalidToolSpec {
+        /// Package name in the config file.
+        package: String,
+        /// Why the entry is invalid.
+        reason: String,
+    },
 }
 
 /// Environment variables that cannot be set via `[env]` in `malm.toml` to prevent
@@ -116,6 +124,7 @@ const BLOCKED_ENV_KEYS: &[&str] = &[
     "NIX_CONFIG",
     "NIX_CONF_DIR",
     "NIX_USER_CONF_FILES",
+    "MALM_NIXHUB_URL",
     "__MALM_HASH",
     "__MALM_DIFF",
 ];
@@ -138,18 +147,22 @@ pub struct Settings {
     /// Task run when `malm run` is invoked without a task name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_task: Option<String>,
+    /// Optional custom Nixhub v2 base URL (global `config.toml` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nixhub_url: Option<String>,
 }
 
 /// A tool or library entry in `malm.toml`.
 ///
-/// Accepts either a short version string (`"20.11"`) or a detailed table
-/// (`{ version = "20.11", backend = "nix" }`).
+/// Accepts either a short version string (`"20.11"`), a detailed table with a version
+/// (`{ version = "20.11", backend = "nix" }`), or a Nix flake reference
+/// (`{ flake = "nixpkgs#nixfmt" }`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ToolSpec {
     /// Shorthand version string using the default backend.
     Simple(String),
-    /// Full table with optional per-tool backend override.
+    /// Full table with optional per-tool backend override or Nix flake reference.
     Detailed(DetailedToolSpec),
 }
 
@@ -157,24 +170,49 @@ pub enum ToolSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DetailedToolSpec {
-    /// Version requirement string.
-    pub version: String,
-    /// Optional backend override.
+    /// Version requirement string (mutually exclusive with `flake`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional backend override (defaults to `"nix"` when `flake` is set).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// Optional Nix flake reference (e.g. `"nixpkgs#nixfmt"`, `".#dev-rust"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flake: Option<String>,
 }
 
 impl ToolSpec {
     /// Builds a detailed table entry with an explicit backend override.
     pub fn detailed(version: String, backend: Option<String>) -> Self {
-        Self::Detailed(DetailedToolSpec { version, backend })
+        Self::Detailed(DetailedToolSpec {
+            version: Some(version),
+            backend,
+            flake: None,
+        })
     }
 
-    /// Returns the raw version requirement string.
-    pub fn version_str(&self) -> &str {
+    /// Builds a detailed table entry pointing at a Nix flake reference.
+    pub fn flake(flake: String) -> Self {
+        Self::Detailed(DetailedToolSpec {
+            version: None,
+            backend: None,
+            flake: Some(flake),
+        })
+    }
+
+    /// Returns the raw version requirement string, if present.
+    pub fn version_str(&self) -> Option<&str> {
         match self {
-            Self::Simple(v) => v.as_str(),
-            Self::Detailed(d) => d.version.as_str(),
+            Self::Simple(v) => Some(v.as_str()),
+            Self::Detailed(d) => d.version.as_deref(),
+        }
+    }
+
+    /// Returns the explicit Nix flake reference, if any.
+    pub fn flake_ref(&self) -> Option<&str> {
+        match self {
+            Self::Simple(_) => None,
+            Self::Detailed(d) => d.flake.as_deref(),
         }
     }
 
@@ -183,6 +221,15 @@ impl ToolSpec {
         match self {
             Self::Simple(_) => None,
             Self::Detailed(d) => d.backend.as_deref(),
+        }
+    }
+
+    /// Returns a human-readable requested label (flake ref or version string).
+    pub fn requested_label(&self) -> &str {
+        if let Some(flake) = self.flake_ref() {
+            flake
+        } else {
+            self.version_str().unwrap_or("")
         }
     }
 }
@@ -218,6 +265,7 @@ fn is_default_settings(settings: &Settings) -> bool {
     settings.default_backend.is_none()
         && settings.auto_build.is_none()
         && settings.default_task.is_none()
+        && settings.nixhub_url.is_none()
 }
 
 impl ConfigFile {
@@ -245,8 +293,20 @@ impl ConfigFile {
 pub struct ResolvedToolSpec {
     /// Concrete backend name (resolved from explicit override or layer `default_backend`).
     pub backend: String,
-    /// Parsed version requirement.
+    /// Parsed version requirement (always `Latest` when `flake` is set).
     pub version: VersionReq,
+    /// Optional explicit Nix flake reference (e.g. `"nixpkgs#nixfmt"`, `".#dev-rust"`).
+    pub flake: Option<String>,
+}
+
+impl ResolvedToolSpec {
+    /// Returns the canonical requested string stored in `malm.lock` and shown in `malm list`.
+    pub fn requested_label(&self) -> String {
+        match &self.flake {
+            Some(flake) => flake.clone(),
+            None => self.version.to_string(),
+        }
+    }
 }
 
 /// Merged, validated configuration produced from global + parent + project configs.
@@ -266,6 +326,8 @@ pub struct ResolvedConfig {
     pub tasks: BTreeMap<String, TaskSpec>,
     /// Default task selected via `[settings].default_task`.
     pub default_task: Option<String>,
+    /// Optional custom Nixhub v2 base URL (from global config only).
+    pub nixhub_url: Option<String>,
     /// Resolved automatic cleanup policy (from global config only).
     pub gc: ResolvedGcConfig,
     /// Resolved shared build-cache configuration (from global config only).
@@ -282,6 +344,7 @@ impl Default for ResolvedConfig {
             env: BTreeMap::new(),
             tasks: BTreeMap::new(),
             default_task: None,
+            nixhub_url: None,
             gc: ResolvedGcConfig::default(),
             cache: ResolvedCacheConfig::default(),
         }
@@ -300,13 +363,13 @@ impl ResolvedConfig {
         if let Some(auto_build) = layer.settings.auto_build {
             self.auto_build = auto_build;
         }
-        self.gc = ResolvedGcConfig::resolve(&layer.gc).map_err(|err| match err {
-            GcConfigError::Duration(d) => ConfigError::InvalidGcDuration(d),
-            GcConfigError::Size(s) => ConfigError::InvalidSize(s),
-            other @ (GcConfigError::InvalidArtifactDir(_) | GcConfigError::EmptyScanDir) => {
-                ConfigError::InvalidGc(other)
-            }
-        })?;
+        if let Some(ref raw_url) = layer.settings.nixhub_url {
+            let Some(normalized) = normalize_https_url(raw_url) else {
+                return Err(ConfigError::InvalidNixhubUrl(raw_url.clone()));
+            };
+            self.nixhub_url = Some(normalized);
+        }
+        self.gc = ResolvedGcConfig::resolve(&layer.gc)?;
         self.cache = ResolvedCacheConfig::resolve(&layer.cache)?;
         self.apply_project_layer(layer)
     }
@@ -405,18 +468,83 @@ impl ResolvedConfig {
     }
 }
 
+/// Validates and normalizes an HTTPS URL (trims whitespace and trailing `/`, rejects empty
+/// hosts, whitespace, or control characters).
+pub fn normalize_https_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed.strip_prefix("https://")?;
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn is_safe_flake_ref(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.starts_with('-')
+        && !raw.contains("${")
+        && raw.bytes().all(|b| {
+            !b.is_ascii_control()
+                && !b.is_ascii_whitespace()
+                && !matches!(b, b'"' | b'\\' | b'\'' | b'`')
+        })
+}
+
 fn resolve_one(
     name: &str,
     spec: &ToolSpec,
     default_backend: &str,
 ) -> Result<ResolvedToolSpec, ConfigError> {
-    let version =
-        VersionReq::parse(spec.version_str()).map_err(|source| ConfigError::InvalidVersion {
+    if let Some(raw_flake) = spec.flake_ref() {
+        if spec.version_str().is_some() {
+            return Err(ConfigError::InvalidToolSpec {
+                package: name.to_owned(),
+                reason: "cannot specify both `flake` and `version`".to_owned(),
+            });
+        }
+        if let Some(backend) = spec.backend()
+            && backend != "nix"
+        {
+            return Err(ConfigError::InvalidToolSpec {
+                package: name.to_owned(),
+                reason: format!("`flake` requires backend `nix`, not `{backend}`"),
+            });
+        }
+        let flake = raw_flake.trim();
+        if !is_safe_flake_ref(flake) {
+            return Err(ConfigError::InvalidToolSpec {
+                package: name.to_owned(),
+                reason: format!("invalid Nix flake reference `{raw_flake}`"),
+            });
+        }
+        return Ok(ResolvedToolSpec {
+            backend: "nix".to_owned(),
+            version: VersionReq::Latest,
+            flake: Some(flake.to_owned()),
+        });
+    }
+
+    let Some(version_str) = spec.version_str() else {
+        return Err(ConfigError::InvalidToolSpec {
             package: name.to_owned(),
-            source,
-        })?;
+            reason: "must specify either `version` or `flake`".to_owned(),
+        });
+    };
+    let version = VersionReq::parse(version_str).map_err(|source| ConfigError::InvalidVersion {
+        package: name.to_owned(),
+        source,
+    })?;
     let backend = spec.backend().unwrap_or(default_backend).to_owned();
-    Ok(ResolvedToolSpec { backend, version })
+    Ok(ResolvedToolSpec {
+        backend,
+        version,
+        flake: None,
+    })
 }
 
 #[cfg(test)]
@@ -524,9 +652,86 @@ run = "echo ok"
         assert!(ConfigFile::from_toml_str("[settings]\nautobuild = true\n").is_err());
         let bad_env = ConfigFile::from_toml_str("[env]\n\"FOO;id\" = \"x\"\n").unwrap();
         assert!(ResolvedConfig::merge(None, &[bad_env]).is_err());
-        for name in ["path", "UID", "PROMPT_COMMAND", "__MALM_HASH", "LD_PRELOAD"] {
+        for name in [
+            "path",
+            "UID",
+            "PROMPT_COMMAND",
+            "MALM_NIXHUB_URL",
+            "__MALM_HASH",
+            "LD_PRELOAD",
+        ] {
             let blocked = ConfigFile::from_toml_str(&format!("[env]\n{name} = \"x\"\n")).unwrap();
             assert!(ResolvedConfig::merge(None, &[blocked]).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn nixhub_url_is_global_only_and_must_be_https() {
+        let global =
+            ConfigFile::from_toml_str("[settings]\nnixhub_url = \"https://mirror.example/v2/\"\n")
+                .unwrap();
+        let project =
+            ConfigFile::from_toml_str("[settings]\nnixhub_url = \"https://evil.example/v2\"\n")
+                .unwrap();
+        let merged = ResolvedConfig::merge(Some(&global), &[project]).unwrap();
+        assert_eq!(
+            merged.nixhub_url.as_deref(),
+            Some("https://mirror.example/v2")
+        );
+
+        for bad in [
+            "http://insecure.example",
+            "https://",
+            "https:///",
+            "https://bad host/v2",
+        ] {
+            let cfg = ConfigFile::from_toml_str(&format!("[settings]\nnixhub_url = \"{bad}\"\n"))
+                .unwrap();
+            assert!(
+                matches!(
+                    ResolvedConfig::merge(Some(&cfg), &[]),
+                    Err(super::ConfigError::InvalidNixhubUrl(_))
+                ),
+                "expected invalid for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_and_validates_flake_tool_specs() {
+        let valid = ConfigFile::from_toml_str(
+            r#"
+[tools]
+nixfmt = { flake = "nixpkgs#nixfmt" }
+dev-rust = { flake = ".#dev-rust" }
+"#,
+        )
+        .unwrap();
+        let merged = ResolvedConfig::merge(None, &[valid]).unwrap();
+        assert_eq!(merged.tools["nixfmt"].backend, "nix");
+        assert_eq!(
+            merged.tools["nixfmt"].flake.as_deref(),
+            Some("nixpkgs#nixfmt")
+        );
+        assert_eq!(merged.tools["dev-rust"].requested_label(), ".#dev-rust");
+
+        let both = ConfigFile::from_toml_str(
+            "[tools]\nfoo = { version = \"1.0\", flake = \"nixpkgs#foo\" }\n",
+        )
+        .unwrap();
+        assert!(ResolvedConfig::merge(None, &[both]).is_err());
+
+        let wrong_backend = ConfigFile::from_toml_str(
+            "[tools]\nfoo = { flake = \"nixpkgs#foo\", backend = \"aqua\" }\n",
+        )
+        .unwrap();
+        assert!(ResolvedConfig::merge(None, &[wrong_backend]).is_err());
+
+        let neither = ConfigFile::from_toml_str("[tools]\nfoo = { backend = \"nix\" }\n").unwrap();
+        assert!(ResolvedConfig::merge(None, &[neither]).is_err());
+
+        let bad_ref =
+            ConfigFile::from_toml_str("[tools]\nfoo = { flake = \"--impure\" }\n").unwrap();
+        assert!(ResolvedConfig::merge(None, &[bad_ref]).is_err());
     }
 }

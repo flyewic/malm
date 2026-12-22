@@ -23,10 +23,10 @@ Use `--json` on any inspection or mutation command for structured machine-readab
   - Positional args or `name=value` pairs bind to `{{name}}` placeholders in task commands; trailing `-- ...` args forward as `$@`.
 - `malm tasks [--all]`: list tasks declared in `malm.toml` or `malm.luau` (`--all` includes `private = true` tasks; the selected default is marked `(default)`).
 - `malm check`: validate `malm.toml`, statically typecheck `malm.luau`, and verify the task dependency graph is acyclic.
-- `malm validate [--backend <name>]`: validate configs, Luau types, task DAG, backend compatibility (`[tools]` vs `[libraries]`), host readiness (e.g. `nix` availability), and `malm.lock` checksum integrity. Pass `--backend aqua|brew|nix` to test compatibility against a specific backend without editing configs.
+- `malm validate [--backend <name>]`: validate configs, Luau types, task DAG, backend compatibility (`[tools]` vs `[libraries]`), host readiness (e.g. `nix` availability), and `malm.lock` checksum integrity. Pass `--backend aqua|nix` to test compatibility against a specific backend without editing configs.
 - `malm types [--setup]`: print `@malm` Luau type definitions (with `---` hover docs), or with `--setup` write `.malm/malm.luau` and `.luaurc` so Zed/VS Code/Neovim (`luau-lsp`) resolve `require("@malm")` automatically.
 - `malm explain [topic]`: inspect authoritative API and schema docs generated directly from `@malm` Luau types and `docs/*.md`.
-  - Topics: `malm.luau` (`luau`), `malm.luau.task` (`task`), `malm.luau.ctx` (`ctx`), `malm.luau.ctx.fs` (`ctx.fs`, `fs`), `malm.luau.ctx.path` (`ctx.path`, `path`), `malm.luau.ctx.json` (`ctx.json`, `json`), `malm.luau.ctx.style` (`ctx.style`, `style`), `malm.luau.ctx.ui` (`ctx.ui`, `ui`), `malm.toml` (`toml`), `backends` (`nix`, `aqua`, `brew`), `env`, `gc`, `versions`, plus any Luau type name (`ExecResult`, `TaskSpec`, `MalmConfig`, `ToolSpec`, etc.).
+  - Topics: `malm.luau` (`luau`), `malm.luau.task` (`task`), `malm.luau.ctx` (`ctx`), `malm.luau.ctx.fs` (`ctx.fs`, `fs`), `malm.luau.ctx.path` (`ctx.path`, `path`), `malm.luau.ctx.json` (`ctx.json`, `json`), `malm.luau.ctx.style` (`ctx.style`, `style`), `malm.luau.ctx.ui` (`ctx.ui`, `ui`), `malm.toml` (`toml`), `backends` (`nix`, `aqua`), `env`, `gc`, `versions`, plus any Luau type name (`ExecResult`, `TaskSpec`, `MalmConfig`, `ToolSpec`, etc.).
   - Run `malm explain` (or `malm --json explain`) to list all topics and types with their source paths.
 - `malm help [subcommand]`: print top-level or subcommand usage help.
 - `malm shell <pkg[@ver]>...`: launch an ephemeral interactive subshell with those packages.
@@ -42,7 +42,7 @@ Use `--json` on any inspection or mutation command for structured machine-readab
 
 Hierarchical discovery: global `~/.config/malm/config.toml` -> parent `malm.toml`/`malm.luau` -> closest `malm.toml` -> closest `malm.luau`.
 When a directory contains both `malm.toml` and `malm.luau`, `malm.toml` applies first and `malm.luau` overlays on top.
-Security: `auto_build` and `[gc]` are honored ONLY in the global config, high-risk env vars (`LD_PRELOAD`, `PATH`, `PROMPT_COMMAND`, `NIX_CONFIG`, etc.) are blocked in `[env]`, and `malm.luau` runs inside a metered, sandboxed Luau VM with static typechecking before execution. `hook-env` hashes raw bytes and never executes `malm.luau` on cache hits.
+Security: `auto_build`, `nixhub_url`, `[cache]`, and `[gc]` are honored ONLY in the global config, high-risk env vars (`LD_PRELOAD`, `PATH`, `PROMPT_COMMAND`, `NIX_CONFIG`, `MALM_NIXHUB_URL`, etc.) are blocked in `[env]`, and `malm.luau` runs inside a metered, sandboxed Luau VM with static typechecking before execution. `hook-env` hashes raw bytes and never executes `malm.luau` on cache hits.
 
 ### Declarative `malm.toml`
 

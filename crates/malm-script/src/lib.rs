@@ -119,6 +119,16 @@ local _state = {
 }
 
 local function parse_pkg(name, version, opts)
+    if type(opts) == "table" and opts.flake ~= nil then
+        local spec = { flake = opts.flake }
+        if version ~= nil then
+            spec.version = version
+        end
+        if opts.backend ~= nil then
+            spec.backend = opts.backend
+        end
+        return name, spec
+    end
     local pkg_name = name
     local pkg_ver = version
     if pkg_ver == nil then
@@ -1118,5 +1128,26 @@ end)
 
         drop(std::fs::remove_dir_all(&dir));
         drop(std::fs::remove_dir_all(&outside));
+    }
+
+    #[test]
+    fn supports_flake_tool_specs_in_luau_and_preserves_version_conflict() {
+        let script = r#"
+--!strict
+local malm = require("@malm")
+malm.add_tool("nixfmt", nil, { flake = "nixpkgs#nixfmt" })
+malm.add_tools({ rust = { flake = ".#dev-rust" } })
+"#;
+        let cfg = eval_malm_luau(script, "malm.luau", &HostContext::default()).unwrap();
+        assert_eq!(cfg.tools["nixfmt"].flake_ref(), Some("nixpkgs#nixfmt"));
+        assert_eq!(cfg.tools["rust"].flake_ref(), Some(".#dev-rust"));
+
+        let conflict = r#"
+--!strict
+local malm = require("@malm")
+malm.add_tool("nixfmt", "1.0", { flake = "nixpkgs#nixfmt" })
+"#;
+        let conflict_cfg = eval_malm_luau(conflict, "malm.luau", &HostContext::default()).unwrap();
+        assert!(malm_core::config::ResolvedConfig::merge(None, &[conflict_cfg]).is_err());
     }
 }

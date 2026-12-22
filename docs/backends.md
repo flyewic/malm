@@ -1,15 +1,14 @@
-<!-- aliases: backend, nix, aqua, brew, homebrew -->
+<!-- aliases: backend, nix, aqua -->
 # backends
 
-Pluggable package backends supported by `malm` (`nix`, `aqua`, and `brew`).
+Pluggable package backends supported by `malm` (`nix` and `aqua`).
 
 ## Fields
 
 | Backend | Kinds | Description |
 | --- | --- | --- |
-| `nix` | `tools, libraries` | Default Nix backend via Nixhub v2 index and direct store-path realization (requires `nix` on PATH) |
-| `aqua` | `tools` | Zero-prerequisite prebuilt binaries from `aquaproj/aqua-registry` + GitHub Releases with HTTPS + SHA-256/SHA-512 checksum pinning |
-| `brew` | `tools, libraries` | Linux (`x86_64`/`aarch64`) Homebrew bottles from `formulae.brew.sh` + `ghcr.io` with mandatory SHA-256 verification, pinned transitive dependency pouring, closure-keyed content-addressed prefixes, and ELF RPATH/interpreter + pkg-config relocation (no `brew` CLI; `patchelf` required) |
+| `nix` | `tools, libraries` | Default Nix backend via Nixhub v2 index (with local `nixpkgs` flake fallback when offline/missing) and direct store-path realization; auto-falls back to `mkShellNoCC` when a library ships `nix-support/setup-hook` (requires `nix` on PATH). Override the index endpoint via `MALM_NIXHUB_URL` or global `[settings].nixhub_url` |
+| `aqua` | `tools` | Zero-prerequisite prebuilt binaries from `aquaproj/aqua-registry` + GitHub Releases with per-platform (`linux`/`darwin`, `amd64`/`arm64`) HTTPS + SHA-256/SHA-512 checksum pinning in `malm.lock` |
 
 ## Example
 
@@ -19,8 +18,10 @@ default_backend = "aqua"
 
 [tools]
 ripgrep = "14.1"
-jq = { version = "latest", backend = "brew" }
+jq = { version = "1.7", backend = "nix" }
+nixfmt = { flake = "nixpkgs#nixfmt" }
+dev-rust = { flake = ".#dev-rust" }
 
 [libraries]
-openssl = { version = "latest", backend = "brew" }
+openssl = { version = "3.6", backend = "nix" }
 ```

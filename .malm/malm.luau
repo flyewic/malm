@@ -9,18 +9,22 @@ export type SettingsSpec = {
     default_task: string?,
 }
 
---- Package version string (`15.2`, `latest`) or table with explicit backend override.
+--- Package version string (`15.2`, `latest`) or table with explicit backend or Nix flake ref.
 export type ToolSpec = string | {
-    --- Version prefix or `latest` (see `malm explain versions`).
-    version: string,
-    --- Explicit backend name override (e.g. `nix`).
+    --- Version prefix or `latest` (see `malm explain versions`). Mutually exclusive with `flake`.
+    version: string?,
+    --- Explicit backend name override (e.g. `nix`, `aqua`).
     backend: string?,
+    --- Explicit Nix flake reference (e.g. `nixpkgs#nixfmt`, `.#dev-rust`).
+    flake: string?,
 }
 
 --- Optional settings passed as the third argument to `malm.add_tool` / `malm.add_library`.
 export type ToolOpts = {
-    --- Explicit backend name override (e.g. `nix`).
+    --- Explicit backend name override (e.g. `nix`, `aqua`).
     backend: string?,
+    --- Explicit Nix flake reference (e.g. `nixpkgs#nixfmt`, `.#dev-rust`).
+    flake: string?,
 }
 
 --- Options passed to `t.arg(name, opts?)` inside `malm.task`.
@@ -29,6 +33,8 @@ export type TaskArgOpts = {
     default: string?,
     --- Short description of the argument.
     desc: string?,
+    --- Optional list of allowed values validated before running the task.
+    choices: { string }?,
 }
 
 --- Declarative task argument entry used inside `TaskSpec.args`.
@@ -39,6 +45,20 @@ export type TaskArgSpec = {
     default: string?,
     --- Short description of the argument.
     desc: string?,
+    --- Optional list of allowed values validated before running the task.
+    choices: { string }?,
+}
+
+--- Options table accepted by `ctx.exec`, `ctx.try_exec`, `ctx.capture`, and `ctx.try_capture`.
+export type ExecOpts = {
+    --- Shell command string or argv list.
+    cmd: string | { string },
+    --- Working directory override (relative paths resolve from `ctx.cwd`).
+    cwd: string?,
+    --- Extra environment variables merged into the task environment for this call.
+    env: { [string]: string }?,
+    --- Optional UTF-8 string piped to the subprocess standard input.
+    stdin: string?,
 }
 
 --- Process output returned by `ctx.capture(cmd)` and `ctx.try_capture(cmd)`.
@@ -65,8 +85,12 @@ export type FsApi = {
     write: (path: string, content: string) -> (),
     --- Create a directory and missing parents (`mkdir -p`).
     mkdir: (path: string) -> (),
+    --- List sorted entry names inside a directory.
+    read_dir: (path: string) -> { string },
     --- Remove a file if present (no-op if missing).
     remove: (path: string) -> (),
+    --- Recursively remove a directory if present (no-op if missing; refuses `/`).
+    remove_dir: (path: string) -> (),
     --- Atomic file copy via sibling temp file + rename (safe for live binaries).
     copy: (src: string, dst: string) -> (),
     --- Set Unix file permissions (e.g. `0x1ed` for 0755).
@@ -83,6 +107,66 @@ export type PathApi = {
     dirname: (path: string) -> string,
 }
 
+--- Options passed as the second argument to `ctx.prompt(prompt, opts?)`.
+export type PromptOpts = {
+    --- Default value returned when input is empty (or non-interactive).
+    default: string?,
+    --- Allow empty input when no default is set (default: `false`; re-prompts if empty).
+    allow_empty: boolean?,
+    --- Optional list of allowed values (re-prompts until input matches one of them).
+    choices: { string }?,
+}
+
+--- JSON helpers available on `ctx.json` inside `t.on_run(function(ctx) ... end)`.
+export type JsonApi = {
+    --- Parse a UTF-8 JSON string into a Luau value (`nil`, boolean, number, string, or table).
+    decode: (text: string) -> any,
+    --- Serialize a Luau value into a compact UTF-8 JSON string.
+    encode: (value: any) -> string,
+}
+
+--- Inline ANSI styling helpers available on `ctx.style` (automatically plain text when piped, under `NO_COLOR`, or `--json`).
+export type StyleApi = {
+    --- Bold text.
+    bold: (text: string) -> string,
+    --- Dimmed/muted text.
+    dim: (text: string) -> string,
+    --- Red text.
+    red: (text: string) -> string,
+    --- Green text.
+    green: (text: string) -> string,
+    --- Yellow text.
+    yellow: (text: string) -> string,
+    --- Blue text.
+    blue: (text: string) -> string,
+    --- Cyan text.
+    cyan: (text: string) -> string,
+}
+
+--- Single step entry passed to `ctx.ui.steps(title, items)`.
+export type StepItem = {
+    --- Step state: `"done"`, `"next"`, `"todo"`, `"warn"`, or `"fail"`.
+    status: "done" | "next" | "todo" | "warn" | "fail",
+    --- Short human-readable label for the step.
+    label: string,
+    --- Optional muted detail shown beside the label.
+    detail: string?,
+}
+
+--- Declarative terminal UI helpers available on `ctx.ui` inside `t.on_run(function(ctx) ... end)`.
+export type UiApi = {
+    --- Print a bold section heading with a subtle divider.
+    header: (title: string) -> (),
+    --- Print a status-badged checklist (`done`, `next`, `todo`, `warn`, `fail`).
+    steps: (title: string, items: { StepItem }) -> (),
+    --- Print an aligned key-value summary block (`title` optional; rows are `{ key, value }` pairs).
+    kv: (title: string?, rows: { { string } }) -> (),
+    --- Print an aligned multi-column table with headers and rows.
+    table: (headers: { string }, rows: { { string } }) -> (),
+    --- Print a bordered callout box around `lines` with an optional `title`.
+    panel: (title: string?, lines: { string }) -> (),
+}
+
 --- Runtime context (`ctx`) passed to `t.on_run(function(ctx) ... end)` during `malm run`.
 export type TaskContext = {
     --- Host OS (`linux`, `macos`, `windows`).
@@ -97,22 +181,52 @@ export type TaskContext = {
     passthrough: { string },
     --- Read an environment variable from the resolved task environment (`nil` if unset).
     env: (name: string) -> string?,
-    --- Run a command (shell string or argv list) with inherited stdio; fails task on non-zero exit.
-    exec: (cmd: string | { string }) -> number,
+    --- Locate an executable on the task's resolved `PATH` (`nil` if not found).
+    which: (program: string) -> string?,
+    --- Run a command (shell string, argv list, or `ExecOpts`) with inherited stdio; fails task on non-zero exit.
+    exec: (cmd: string | { string } | ExecOpts) -> number,
     --- Run a command with inherited stdio and return its exit code without failing.
-    try_exec: (cmd: string | { string }) -> number,
+    try_exec: (cmd: string | { string } | ExecOpts) -> number,
     --- Run a command and capture `{ code, stdout, stderr }`; fails task on non-zero exit.
-    capture: (cmd: string | { string }) -> ExecResult,
+    capture: (cmd: string | { string } | ExecOpts) -> ExecResult,
     --- Run a command and capture `{ code, stdout, stderr }` without failing on non-zero exit.
-    try_capture: (cmd: string | { string }) -> ExecResult,
+    try_capture: (cmd: string | { string } | ExecOpts) -> ExecResult,
     --- Filesystem helpers (see `malm explain ctx.fs`).
     fs: FsApi,
     --- Path manipulation helpers (see `malm explain ctx.path`).
     path: PathApi,
+    --- JSON encode/decode helpers (see `malm explain ctx.json`).
+    json: JsonApi,
+    --- Inline ANSI text styling helpers (see `malm explain ctx.style`).
+    style: StyleApi,
+    --- Declarative terminal UI helpers (see `malm explain ctx.ui`).
+    ui: UiApi,
+    --- True when `--yes` / `-y` was passed to `malm run`.
+    yes: boolean,
+    --- True when standard input is attached to an interactive terminal.
+    is_tty: () -> boolean,
+    --- True when the effective user ID is root (0 on Unix, always false on Windows).
+    is_root: () -> boolean,
+    --- Prompt `[y/N]` (or `[Y/n]` when `default` is true) on stderr; returns true immediately under `--yes`.
+    confirm: (prompt: string, default: boolean?) -> boolean,
+    --- Read a line of text from stdin (`opts` may be a default string or `PromptOpts` table with `default`, `allow_empty`, `choices`).
+    prompt: (prompt: string, opts: (string | PromptOpts)?) -> string,
+    --- Display a numbered menu on stderr and return the selected choice (`default` may be a choice string or 1-based index).
+    select: (prompt: string, choices: { string }, default: (string | number)?) -> string,
+    --- Display a numbered multi-select menu on stderr (comma-separated numbers/names, `all`, `none`) and return selected choices.
+    multi_select: (prompt: string, choices: { string }, defaults: { string }?) -> { string },
     --- Write a line to stdout (or stderr under `--json`).
     print: (msg: string) -> (),
     --- Write a line to stderr.
     eprint: (msg: string) -> (),
+    --- Print a styled info message (respects TTY, `NO_COLOR`, and `--json`).
+    info: (msg: string) -> (),
+    --- Print a styled success message (respects TTY, `NO_COLOR`, and `--json`).
+    ok: (msg: string) -> (),
+    --- Print a styled warning message to stderr (respects TTY and `NO_COLOR`).
+    warn: (msg: string) -> (),
+    --- Print a styled error message to stderr (respects TTY and `NO_COLOR`).
+    error: (msg: string) -> (),
 }
 
 --- Task builder passed to `malm.task(name, function(t) ... end)`.
