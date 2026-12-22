@@ -1413,7 +1413,19 @@ mod tests {
 
         std::fs::write(support.join("setup-hook"), "addEnvHooks ...").unwrap();
         assert_eq!(has_library_setup_hook(&items), Some(path.as_str()));
-        assert!(has_library_setup_hook(&[(path, PackageKind::Tool)]).is_none());
+        // Pure tool-only env does NOT trigger mkShellNoCC.
+        assert!(has_library_setup_hook(&[(path.clone(), PackageKind::Tool)]).is_none());
+
+        // Tool with setup-hook (e.g. gcc/pkg-config) alongside a plain library DOES trigger mkShellNoCC.
+        let plain_lib = tempfile::TempDir::new().unwrap();
+        let plain_lib_path = plain_lib.path().to_str().unwrap().to_owned();
+        assert_eq!(
+            has_library_setup_hook(&[
+                (path.clone(), PackageKind::Tool),
+                (plain_lib_path, PackageKind::Library),
+            ]),
+            Some(path.as_str())
+        );
     }
 
     struct FailingIndex;
@@ -1533,6 +1545,20 @@ mod tests {
         assert!(parse_flake_ref("foo#bar#baz", None).is_err());
         assert!(parse_flake_ref("--impure#foo", None).is_err());
 
+        // Non-existent relative path and `?` query on relative flake fail closed.
+        assert!(parse_flake_ref("./nonexistent#foo", Some(tmp.path())).is_err());
+        assert!(parse_flake_ref("./sub?foo=1#bar", Some(tmp.path())).is_err());
+        assert!(
+            parse_flake_ref(
+                "path:/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-src?bad\"quote#foo",
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn explicit_flake_merges_platforms_across_hosts() {
         let resolver = FakeFlakeResolver {
             pkg: ResolvedFlakePkg {
                 flake_url: "github:oxalica/rust-overlay/1111111111111111111111111111111111111111"
@@ -1548,9 +1574,9 @@ mod tests {
                 }],
             },
         };
-        let backend = NixBackend::new("x86_64-linux".to_owned(), Box::new(FailingIndex))
+        let linux_backend = NixBackend::new("x86_64-linux".to_owned(), Box::new(FailingIndex))
             .with_flake_resolver(Box::new(resolver));
-        let locked = backend
+        let locked = linux_backend
             .resolve(
                 "rust",
                 PackageKind::Tool,
@@ -1568,6 +1594,83 @@ mod tests {
             "github:oxalica/rust-overlay#rust-bin.stable.latest.default"
         );
         assert_eq!(locked.resolved_version, "1.100.0");
-        assert_eq!(backend.validate_locked(&locked), []);
+        assert_eq!(linux_backend.validate_locked(&locked), []);
+        assert!(linux_backend.has_host_platform(&locked));
+
+        let mut existing_lock = Lockfile::default();
+        existing_lock.insert(locked);
+        let darwin_resolver = FakeFlakeResolver {
+            pkg: ResolvedFlakePkg {
+                flake_url: "github:oxalica/rust-overlay/1111111111111111111111111111111111111111"
+                    .to_owned(),
+                attr: "rust-bin.stable.latest.default".to_owned(),
+                attr_root: "legacyPackages".to_owned(),
+                version: "1.100.0".to_owned(),
+                outputs: vec![OutputRecord {
+                    name: "out".to_owned(),
+                    path: "/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-rust-darwin-1.100.0"
+                        .to_owned(),
+                    default: true,
+                }],
+            },
+        };
+        let darwin_backend = NixBackend::new("aarch64-darwin".to_owned(), Box::new(FailingIndex))
+            .with_flake_resolver(Box::new(darwin_resolver));
+        assert!(
+            !darwin_backend
+                .has_host_platform(existing_lock.get(PackageKind::Tool, "rust").unwrap())
+        );
+        let merged = darwin_backend
+            .resolve(
+                "rust",
+                PackageKind::Tool,
+                &VersionReq::Latest,
+                &ResolveContext {
+                    existing_lock: Some(&existing_lock),
+                    refresh: false,
+                    flake_ref: Some("github:oxalica/rust-overlay#rust-bin.stable.latest.default"),
+                    config_dir: None,
+                },
+            )
+            .unwrap();
+        let plats = merged.backend_data["platforms"].as_table().unwrap();
+        assert!(plats.contains_key("x86_64-linux"));
+        assert!(plats.contains_key("aarch64-darwin"));
+    }
+
+    #[test]
+    fn validate_locked_catches_invalid_attr_and_outputs() {
+        let backend = NixBackend::new("x86_64-linux".to_owned(), Box::new(FailingIndex));
+        let bad_ref = crate::nix_expr::NixLockedRef {
+            name: "bad".to_owned(),
+            kind: PackageKind::Tool,
+            commit: COMMIT_1.to_owned(),
+            flake_url: None,
+            attr: "a..b".to_owned(),
+            attr_root: None,
+            explicit_flake: false,
+            platforms: std::collections::BTreeMap::from([(
+                "x86_64-linux".to_owned(),
+                crate::nix_expr::NixPlatformRef {
+                    commit: COMMIT_1.to_owned(),
+                    flake_url: None,
+                    attr: "a..b".to_owned(),
+                    attr_root: None,
+                    store_paths: Vec::new(),
+                    outputs: vec!["bad;out".to_owned()],
+                },
+            )]),
+        };
+        let pkg = malm_core::lockfile::LockedPackage {
+            name: "bad".to_owned(),
+            kind: PackageKind::Tool,
+            backend: "nix".to_owned(),
+            requested: "latest".to_owned(),
+            resolved_version: "1.0.0".to_owned(),
+            backend_data: bad_ref.to_backend_data(),
+        };
+        let diags = backend.validate_locked(&pkg);
+        assert_eq!(diags.len(), 2);
+        assert!(diags.iter().all(|d| d.code == "invalid_lock_entry"));
     }
 }

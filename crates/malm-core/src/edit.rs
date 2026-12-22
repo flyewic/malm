@@ -178,4 +178,27 @@ FOO = "bar"
         assert_eq!(none, Vec::<String>::new());
         assert_eq!(unchanged, SAMPLE);
     }
+
+    #[test]
+    fn switches_between_simple_and_flake_specs_and_deduplicates_removals() {
+        let updated = set_packages(
+            SAMPLE,
+            PackageKind::Tool,
+            &[("fd".to_owned(), ToolSpec::flake("nixpkgs#fd".to_owned()))],
+        )
+        .unwrap();
+        assert!(updated.contains("fd = { flake = \"nixpkgs#fd\" } # trailing note\n"));
+
+        let both_sections = "[tools]\nopenssl = \"3\"\n\n[libraries]\nopenssl = \"3\"\n";
+        let (after, removed) = remove_packages(
+            both_sections,
+            &["openssl".to_owned(), "openssl".to_owned()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(removed, vec!["openssl"]);
+        let parsed = ConfigFile::from_toml_str(&after).unwrap();
+        assert!(parsed.tools.is_empty());
+        assert!(parsed.libraries.is_empty());
+    }
 }

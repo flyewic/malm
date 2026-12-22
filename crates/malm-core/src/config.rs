@@ -733,5 +733,34 @@ dev-rust = { flake = ".#dev-rust" }
         let bad_ref =
             ConfigFile::from_toml_str("[tools]\nfoo = { flake = \"--impure\" }\n").unwrap();
         assert!(ResolvedConfig::merge(None, &[bad_ref]).is_err());
+
+        for unsafe_ref in [
+            "",
+            "   ",
+            "nixpkgs#foo bar",
+            "nixpkgs#foo`id`",
+            "nixpkgs#foo'bar",
+            "nixpkgs#foo\\bar",
+            "nixpkgs#foo\nbar",
+            "nixpkgs#${evil}",
+            "github:owner/repo#pkg\"quote",
+        ] {
+            let cfg = ConfigFile::from_toml_str(&format!(
+                "[tools]\nfoo = {{ flake = {} }}\n",
+                toml::Value::String(unsafe_ref.to_owned())
+            ))
+            .unwrap();
+            assert!(
+                ResolvedConfig::merge(None, &[cfg]).is_err(),
+                "expected rejection for flake ref {unsafe_ref:?}"
+            );
+        }
+
+        // Project-level [gc] must be ignored (global-only).
+        let project_gc =
+            ConfigFile::from_toml_str("[gc]\nenabled = true\nolder_than = \"1d\"\n").unwrap();
+        let merged_gc = ResolvedConfig::merge(None, &[project_gc]).unwrap();
+        assert!(!merged_gc.gc.enabled);
+        assert_eq!(merged_gc.gc.older_than, None);
     }
 }

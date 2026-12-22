@@ -2957,4 +2957,157 @@ target_dir = "per_parent"
         assert!(out.notice.is_none());
         assert_eq!(fx.env["RUSTC_WRAPPER"], "sccache");
     }
+
+    struct FlakeMockBackend {
+        host_present: AtomicBool,
+        resolve_calls: AtomicUsize,
+        last_refresh: AtomicBool,
+        last_pkg_dir: std::sync::Mutex<Option<PathBuf>>,
+    }
+
+    struct FlakeBackendWrap(Arc<FlakeMockBackend>);
+
+    impl Backend for FlakeBackendWrap {
+        fn name(&self) -> &'static str {
+            "nix"
+        }
+
+        fn resolve(
+            &self,
+            name: &str,
+            kind: PackageKind,
+            req: &VersionReq,
+            ctx: &ResolveContext<'_>,
+        ) -> Result<LockedPackage, BackendError> {
+            self.0.resolve_calls.fetch_add(1, Ordering::SeqCst);
+            self.0.last_refresh.store(ctx.refresh, Ordering::SeqCst);
+            let mut data = toml::Table::new();
+            if ctx.flake_ref.is_some() {
+                data.insert("explicit_flake".to_owned(), toml::Value::Boolean(true));
+            }
+            Ok(LockedPackage {
+                name: name.to_owned(),
+                kind,
+                backend: "nix".to_owned(),
+                requested: ctx.flake_ref.map_or_else(|| req.to_string(), str::to_owned),
+                resolved_version: "1.100.0".to_owned(),
+                backend_data: data,
+            })
+        }
+
+        fn list_versions(&self, _name: &str) -> Result<Vec<String>, BackendError> {
+            Ok(vec!["1.100.0".to_owned()])
+        }
+
+        fn search(&self, _query: &str) -> Result<Vec<SearchResult>, BackendError> {
+            Ok(Vec::new())
+        }
+
+        fn realize(&self, req: &RealizeRequest<'_>) -> Result<RealizedEnv, BackendError> {
+            if let Some(dir) = req
+                .package_dirs
+                .get(&(PackageKind::Tool, "rust".to_owned()))
+            {
+                *self.0.last_pkg_dir.lock().unwrap() = Some(dir.clone());
+            }
+            let root = req.cache_dir.join("gcroots").join(req.env_key);
+            fs::create_dir_all(&root)?;
+            Ok(RealizedEnv {
+                patch: EnvPatch::default(),
+                gc_roots: vec![root],
+            })
+        }
+
+        fn has_host_platform(&self, _pkg: &LockedPackage) -> bool {
+            self.0.host_present.load(Ordering::SeqCst)
+        }
+    }
+
+    struct AquaStubBackend;
+
+    impl Backend for AquaStubBackend {
+        fn name(&self) -> &'static str {
+            "aqua"
+        }
+        fn resolve(
+            &self,
+            _name: &str,
+            _kind: PackageKind,
+            _req: &VersionReq,
+            _ctx: &ResolveContext<'_>,
+        ) -> Result<LockedPackage, BackendError> {
+            Err(BackendError::Realize("unused".to_owned()))
+        }
+        fn list_versions(&self, _name: &str) -> Result<Vec<String>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn search(&self, _query: &str) -> Result<Vec<SearchResult>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn realize(&self, _req: &RealizeRequest<'_>) -> Result<RealizedEnv, BackendError> {
+            Ok(RealizedEnv::default())
+        }
+    }
+
+    #[test]
+    fn flake_specs_validate_list_and_re_resolve_on_missing_host_platform() {
+        let tmp = TempDir::new().unwrap();
+        let backend = Arc::new(FlakeMockBackend {
+            host_present: AtomicBool::new(true),
+            resolve_calls: AtomicUsize::new(0),
+            last_refresh: AtomicBool::new(true),
+            last_pkg_dir: std::sync::Mutex::new(None),
+        });
+
+        let mut reg = BackendRegistry::new();
+        reg.register(Box::new(FlakeBackendWrap(Arc::clone(&backend))));
+        reg.register(Box::new(AquaStubBackend));
+        let paths = MalmPaths {
+            config_dir: tmp.path().join("config"),
+            cache_dir: tmp.path().join("cache"),
+        };
+        let engine = Engine::new(paths, reg);
+
+        let parent = tmp.path().join("parent");
+        let child = parent.join("child");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(
+            parent.join("malm.toml"),
+            "[tools]\nrust = { flake = \".#dev-rust\" }\n",
+        )
+        .unwrap();
+        fs::write(child.join("malm.toml"), "[env]\nFOO = \"bar\"\n").unwrap();
+
+        engine.install(&child).unwrap();
+        assert_eq!(backend.resolve_calls.load(Ordering::SeqCst), 1);
+        // Inherited parent flake passes parent's dir in `package_dirs`, not child's dir.
+        assert_eq!(
+            backend.last_pkg_dir.lock().unwrap().as_deref(),
+            Some(parent.as_path())
+        );
+
+        // Clean validate on nix, unsupported_flake error on --backend aqua.
+        let ok_report = engine.validate_project(&child, None).unwrap();
+        assert!(ok_report.ok);
+        assert_eq!(ok_report.diagnostics, []);
+
+        let aqua_report = engine.validate_project(&child, Some("aqua")).unwrap();
+        assert!(!aqua_report.ok);
+        assert!(
+            aqua_report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "unsupported_flake")
+        );
+
+        // When `has_host_platform` returns false, `list_packages` reports unlocked and `install`
+        // re-resolves with `refresh = false`.
+        backend.host_present.store(false, Ordering::SeqCst);
+        let listed = engine.list_packages(&child).unwrap();
+        assert_eq!(listed[0].locked, None);
+
+        engine.install(&child).unwrap();
+        assert_eq!(backend.resolve_calls.load(Ordering::SeqCst), 2);
+        assert!(!backend.last_refresh.load(Ordering::SeqCst));
+    }
 }

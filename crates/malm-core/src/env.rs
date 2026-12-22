@@ -566,5 +566,55 @@ mod tests {
             prop_assert!(s2.is_none());
             prop_assert_eq!(env, original);
         }
+
+        #[test]
+        fn proptest_project_a_to_project_b_then_leave_is_identity(
+            orig_path in "[a-z/]{1,12}(:[a-z/]{1,12}){0,2}",
+            orig_foo in proptest::option::of("[a-z0-9]{1,8}"),
+            path_a in "[a-z/]{1,10}",
+            path_b in "[a-z/]{1,10}",
+            foo_a in "[a-z0-9]{1,8}",
+            foo_b in "[a-z0-9]{1,8}",
+            only_a in "[a-z0-9]{1,8}",
+            only_b in "[a-z0-9]{1,8}",
+        ) {
+            let mut original = BTreeMap::new();
+            original.insert("PATH".to_owned(), orig_path);
+            if let Some(foo) = orig_foo {
+                original.insert("FOO".to_owned(), foo);
+            }
+
+            let patch_a = EnvPatch {
+                path_prepend: vec![path_a],
+                env_set: BTreeMap::from([
+                    ("FOO".to_owned(), foo_a),
+                    ("ONLY_A".to_owned(), only_a),
+                ]),
+                env_prepend: BTreeMap::new(),
+                env_unset: Vec::new(),
+            };
+            let patch_b = EnvPatch {
+                path_prepend: vec![path_b],
+                env_set: BTreeMap::from([
+                    ("FOO".to_owned(), foo_b),
+                    ("ONLY_B".to_owned(), only_b),
+                ]),
+                env_prepend: BTreeMap::new(),
+                env_unset: Vec::new(),
+            };
+
+            let mut env = original.clone();
+            let (m1, s1) = compute_transition(&env, None, Some(&patch_a));
+            apply_mutations(&mut env, &m1);
+            let (m2, s2) = compute_transition(&env, s1.as_ref(), Some(&patch_b));
+            apply_mutations(&mut env, &m2);
+            prop_assert!(!env.contains_key("ONLY_A"));
+            prop_assert!(env.contains_key("ONLY_B"));
+            let (m3, s3) = compute_transition(&env, s2.as_ref(), None);
+            apply_mutations(&mut env, &m3);
+
+            prop_assert!(s3.is_none());
+            prop_assert_eq!(env, original);
+        }
     }
 }

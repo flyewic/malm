@@ -229,7 +229,11 @@ fn fish_quote(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Shell, is_valid_shell_ident, render_activate, render_mutations};
+    use proptest::prelude::*;
+
+    use super::{
+        Shell, fish_quote, is_valid_shell_ident, posix_quote, render_activate, render_mutations,
+    };
     use crate::env::EnvMutation;
 
     #[test]
@@ -290,5 +294,83 @@ mod tests {
         assert!(!is_valid_shell_ident("1FOO"));
         assert!(!is_valid_shell_ident("FOO-BAR"));
         assert!(!is_valid_shell_ident("FOO;id"));
+    }
+
+    /// Strict POSIX single-quote parser matching the output grammar of `posix_quote`:
+    /// concatenated `'...'` segments separated only by `\'`.
+    fn unquote_posix(quoted: &str) -> Result<String, String> {
+        let mut rest = quoted;
+        let mut out = String::new();
+        while !rest.is_empty() {
+            if let Some(after_open) = rest.strip_prefix('\'') {
+                let (segment, after_close) = after_open
+                    .split_once('\'')
+                    .ok_or_else(|| format!("unclosed POSIX single quote in {quoted:?}"))?;
+                out.push_str(segment);
+                rest = after_close;
+            } else if let Some(after_esc) = rest.strip_prefix("\\'") {
+                out.push('\'');
+                rest = after_esc;
+            } else {
+                return Err(format!("unexpected unquoted POSIX sequence: {rest:?}"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Strict Fish single-quote parser: `'...'` where only `\\` and `\'` are escape sequences.
+    fn unquote_fish(quoted: &str) -> Result<String, String> {
+        let inner = quoted
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .ok_or_else(|| format!("missing Fish outer quotes in {quoted:?}"))?;
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('\'') => out.push('\''),
+                    other => return Err(format!("unexpected Fish escape \\{other:?}")),
+                },
+                '\'' => return Err(format!("unescaped single quote in Fish string {quoted:?}")),
+                _ => out.push(ch),
+            }
+        }
+        Ok(out)
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_posix_and_fish_quoting_roundtrip_arbitrary_strings(
+            s in "\\PC{0,64}",
+        ) {
+            let pq = posix_quote(&s);
+            prop_assert_eq!(unquote_posix(&pq), Ok(s.clone()));
+
+            let fq = fish_quote(&s);
+            prop_assert_eq!(unquote_fish(&fq), Ok(s));
+        }
+
+        #[test]
+        fn proptest_render_mutations_drops_invalid_identifiers(
+            key in "\\PC{0,24}",
+            value in "[A-Za-z0-9_:/-]{0,16}",
+        ) {
+            let muts = vec![
+                EnvMutation::Set { key: key.clone(), value },
+                EnvMutation::Unset { key: key.clone() },
+            ];
+            for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+                let rendered = render_mutations(shell, &muts, None, None);
+                // Lines 1-2 are __MALM_HASH and __MALM_DIFF unsets.
+                let extra_lines = rendered.lines().count().saturating_sub(2);
+                if is_valid_shell_ident(&key) {
+                    prop_assert_eq!(extra_lines, 2);
+                } else {
+                    prop_assert_eq!(extra_lines, 0);
+                }
+            }
+        }
     }
 }

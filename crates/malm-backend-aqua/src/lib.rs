@@ -1483,5 +1483,59 @@ mod tests {
             "1.2.3"
         ));
         assert!(!super::is_safe_reuse_tag("v0.1.0", &dummy_pkg, "1.2.3"));
+        assert!(!super::is_safe_reuse_tag(
+            "v1.2.3?evil=1",
+            &dummy_pkg,
+            "1.2.3"
+        ));
+        assert!(!super::is_safe_reuse_tag("v1.2.3%2f", &dummy_pkg, "1.2.3"));
+    }
+
+    #[test]
+    fn rejects_malformed_platforms_and_non_table_entries() {
+        let (goos, goarch) = current_go_os_arch();
+        let host_sys = format!("{goos}-{goarch}");
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = AquaBackend::new(tmp.path().to_path_buf());
+
+        let mut bad_plats_data = toml::Table::new();
+        bad_plats_data.insert("platforms".to_owned(), toml::Value::Integer(7));
+        let bad_plats_pkg = LockedPackage {
+            name: "mytool".to_owned(),
+            kind: PackageKind::Tool,
+            backend: "aqua".to_owned(),
+            requested: "1.0".to_owned(),
+            resolved_version: "1.0.0".to_owned(),
+            backend_data: bad_plats_data,
+        };
+        assert!(!backend.has_host_platform(&bad_plats_pkg));
+        assert!(extract_platform_table(&bad_plats_pkg, &host_sys).is_err());
+        assert!(
+            backend
+                .validate_locked(&bad_plats_pkg)
+                .iter()
+                .any(|d| d.code == "invalid_platforms")
+        );
+
+        let mut bad_entry_plats = toml::Table::new();
+        bad_entry_plats.insert(host_sys.clone(), toml::Value::String("oops".to_owned()));
+        let mut bad_entry_data = toml::Table::new();
+        bad_entry_data.insert("platforms".to_owned(), toml::Value::Table(bad_entry_plats));
+        let bad_entry_pkg = LockedPackage {
+            name: "mytool".to_owned(),
+            kind: PackageKind::Tool,
+            backend: "aqua".to_owned(),
+            requested: "1.0".to_owned(),
+            resolved_version: "1.0.0".to_owned(),
+            backend_data: bad_entry_data,
+        };
+        assert!(!backend.has_host_platform(&bad_entry_pkg));
+        assert!(extract_platform_table(&bad_entry_pkg, &host_sys).is_err());
+        assert!(
+            backend
+                .validate_locked(&bad_entry_pkg)
+                .iter()
+                .any(|d| d.code == "invalid_platforms")
+        );
     }
 }

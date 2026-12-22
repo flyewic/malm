@@ -1026,10 +1026,11 @@ mod tests {
     use std::collections::BTreeMap;
 
     use malm_core::lockfile::PackageKind;
+    use proptest::prelude::*;
 
     use super::{
-        NixLockedRef, extract_dev_env_patch, generate_mk_shell_expr, generate_symlink_join_expr,
-        nix_attr_access, validate_commit, validate_store_path,
+        NixLockedRef, escape_nix_string, extract_dev_env_patch, generate_mk_shell_expr,
+        generate_symlink_join_expr, nix_attr_access, validate_commit, validate_store_path,
     };
 
     const COMMIT_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1229,5 +1230,200 @@ mod tests {
         );
         assert!(!patch.env_set.contains_key("NIX_LDFLAGS"));
         assert!(!patch.env_set.contains_key("NIX_BUILD_TOP"));
+    }
+
+    #[test]
+    fn roundtrips_locked_ref_without_top_level_bleed_and_validates_explicit_flake() {
+        let locked = NixLockedRef {
+            name: "rust".to_owned(),
+            kind: PackageKind::Tool,
+            commit: String::new(),
+            flake_url: Some(".".to_owned()),
+            attr: "dev-rust".to_owned(),
+            attr_root: Some("packages".to_owned()),
+            explicit_flake: true,
+            platforms: BTreeMap::from([
+                (
+                    "x86_64-linux".to_owned(),
+                    super::NixPlatformRef {
+                        commit: String::new(),
+                        flake_url: Some(".".to_owned()),
+                        attr: "dev-rust".to_owned(),
+                        attr_root: Some("packages".to_owned()),
+                        store_paths: vec![
+                            "/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-rust-1.100.0".to_owned(),
+                        ],
+                        outputs: vec!["out".to_owned()],
+                    },
+                ),
+                (
+                    "aarch64-darwin".to_owned(),
+                    super::NixPlatformRef {
+                        commit: COMMIT_A.to_owned(),
+                        flake_url: None,
+                        attr: "rustc".to_owned(),
+                        attr_root: Some("legacyPackages".to_owned()),
+                        store_paths: Vec::new(),
+                        outputs: Vec::new(),
+                    },
+                ),
+            ]),
+        };
+
+        let pkg = malm_core::lockfile::LockedPackage {
+            name: "rust".to_owned(),
+            kind: PackageKind::Tool,
+            backend: "nix".to_owned(),
+            requested: ".#dev-rust".to_owned(),
+            resolved_version: "1.100.0".to_owned(),
+            backend_data: locked.to_backend_data(),
+        };
+        let parsed = NixLockedRef::from_locked(&pkg).unwrap();
+        assert_eq!(parsed, locked);
+        // Platform with commit must NOT inherit top-level `flake_url = "."`.
+        assert_eq!(parsed.platforms["aarch64-darwin"].flake_url, None);
+        assert_eq!(parsed.platforms["aarch64-darwin"].commit, COMMIT_A);
+
+        // Non-explicit package cannot use arbitrary `flake_url`.
+        let mut tampered = pkg.clone();
+        tampered.backend_data.remove("explicit_flake");
+        assert!(NixLockedRef::from_locked(&tampered).is_err());
+
+        // Invalid `attr_root` is rejected rather than silently ignored.
+        let mut bad_root = pkg;
+        bad_root.backend_data.insert(
+            "attr_root".to_owned(),
+            toml::Value::String("devShells".to_owned()),
+        );
+        assert!(NixLockedRef::from_locked(&bad_root).is_err());
+    }
+
+    #[test]
+    fn blocks_relative_flake_symlink_escape_and_uses_package_dirs() {
+        let parent = tempfile::TempDir::new().unwrap();
+        let child = parent.path().join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+
+        #[cfg(unix)]
+        {
+            let link = parent.path().join("escape");
+            std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+            let esc_ref = NixLockedRef {
+                name: "evil".to_owned(),
+                kind: PackageKind::Tool,
+                commit: String::new(),
+                flake_url: Some("./escape".to_owned()),
+                attr: "default".to_owned(),
+                attr_root: Some("packages".to_owned()),
+                explicit_flake: true,
+                platforms: BTreeMap::new(),
+            };
+            assert!(
+                generate_symlink_join_expr(
+                    "x86_64-linux",
+                    &[esc_ref],
+                    Some(parent.path()),
+                    &BTreeMap::new(),
+                )
+                .is_err()
+            );
+        }
+
+        // Per-package dir overrides child `project_dir`.
+        let inherited = NixLockedRef {
+            name: "dev-rust".to_owned(),
+            kind: PackageKind::Tool,
+            commit: String::new(),
+            flake_url: Some(".".to_owned()),
+            attr: "dev-rust".to_owned(),
+            attr_root: Some("packages".to_owned()),
+            explicit_flake: true,
+            platforms: BTreeMap::new(),
+        };
+        let pkg_dirs = BTreeMap::from([(
+            (PackageKind::Tool, "dev-rust".to_owned()),
+            parent.path().to_path_buf(),
+        )]);
+        let expr =
+            generate_symlink_join_expr("x86_64-linux", &[inherited], Some(&child), &pkg_dirs)
+                .unwrap();
+        let canon_parent = std::fs::canonicalize(parent.path()).unwrap();
+        assert!(
+            expr.contains(&format!("path:{}", canon_parent.display())),
+            "got: {expr}"
+        );
+
+        // Explicit store-path flake with legacyPackages must NOT be selected as pkgs_sys.
+        let explicit_store = NixLockedRef {
+            name: "overlay-pkg".to_owned(),
+            kind: PackageKind::Tool,
+            commit: String::new(),
+            flake_url: Some(
+                "path:/nix/store/vli6118fdbngwy46j1w741ansmrzfszr-custom-overlay".to_owned(),
+            ),
+            attr: "foo".to_owned(),
+            attr_root: Some("legacyPackages".to_owned()),
+            explicit_flake: true,
+            platforms: BTreeMap::new(),
+        };
+        let expr2 =
+            generate_symlink_join_expr("x86_64-linux", &[explicit_store], None, &BTreeMap::new())
+                .unwrap();
+        assert!(expr2.contains("pkgs_sys = (builtins.getFlake \"nixpkgs\")"));
+    }
+
+    /// Strict Nix double-quoted string unescaper verifying no unescaped `"`, `\`, or `${` survives.
+    fn unescape_nix_string(escaped: &str) -> Result<String, String> {
+        let mut out = String::new();
+        let mut chars = escaped.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return Err(format!("unescaped quote in {escaped:?}")),
+                '$' if chars.peek() == Some(&'{') => {
+                    return Err(format!("unescaped interpolation `${{` in {escaped:?}"));
+                }
+                '\\' => match chars.next() {
+                    Some(c @ ('\\' | '"' | '$')) => out.push(c),
+                    other => return Err(format!("unexpected escape \\{other:?} in {escaped:?}")),
+                },
+                _ => out.push(ch),
+            }
+        }
+        Ok(out)
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_escape_nix_string_roundtrips_and_blocks_interpolation(
+            s in "\\PC{0,64}",
+        ) {
+            let escaped = escape_nix_string(&s);
+            prop_assert_eq!(unescape_nix_string(&escaped), Ok(s));
+        }
+
+        #[test]
+        fn proptest_validate_store_path_accepts_valid_and_rejects_unsafe(
+            hash in "[0-9a-df-np-sv-z]{32}",
+            name in "[A-Za-z0-9_+=-][A-Za-z0-9_+=-]{0,20}",
+            raw in "\\PC{0,64}",
+        ) {
+            let valid = format!("/nix/store/{hash}-{name}");
+            let drv = format!("{valid}.drv");
+            let subpath = format!("{valid}/bin");
+            let traversal = format!("/nix/store/{hash}-../{name}");
+            prop_assert!(validate_store_path(&valid).is_ok());
+            prop_assert!(validate_store_path(&drv).is_err());
+            prop_assert!(validate_store_path(&subpath).is_err());
+            prop_assert!(validate_store_path(&traversal).is_err());
+
+            if raw.contains("..")
+                || raw.contains("${")
+                || raw.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            {
+                prop_assert!(validate_store_path(&raw).is_err());
+                prop_assert!(super::validate_flake_url(&raw).is_err());
+            }
+        }
     }
 }

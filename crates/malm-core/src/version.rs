@@ -512,6 +512,33 @@ mod tests {
         );
     }
 
+    fn arb_version_str() -> impl Strategy<Value = String> {
+        let prefix = prop_oneof![Just(""), Just("v")];
+        let nums = prop::collection::vec(0_u64..20, 1..=4).prop_map(|ns| {
+            ns.into_iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(".")
+        });
+        let suffix = prop_oneof![
+            Just(String::new()),
+            Just("-rc1".to_owned()),
+            Just("-rc2".to_owned()),
+            Just("-rc10".to_owned()),
+            Just("-alpha.1".to_owned()),
+            Just("-beta".to_owned()),
+            Just("p1".to_owned()),
+            Just("p2".to_owned()),
+            Just("a".to_owned()),
+            Just("b".to_owned()),
+            Just("-final".to_owned()),
+            Just("+build1".to_owned()),
+            Just("+build10".to_owned()),
+            "[a-z0-9._+-]{0,12}",
+        ];
+        (prefix, nums, suffix).prop_map(|(p, n, s)| format!("{p}{n}{s}"))
+    }
+
     proptest! {
         #[test]
         fn parsed_version_ordering_is_transitive(
@@ -521,6 +548,87 @@ mod tests {
             let va = ParsedVersion::parse(&format!("{a1}.{a2}.{a3}"));
             let vb = ParsedVersion::parse(&format!("{b1}.{b2}.{b3}"));
             prop_assert_eq!(va.cmp(&vb), (a1, a2, a3).cmp(&(b1, b2, b3)));
+        }
+
+        #[test]
+        fn parsed_version_is_a_total_order(
+            sa in arb_version_str(),
+            sb in arb_version_str(),
+            sc in arb_version_str(),
+        ) {
+            let a = ParsedVersion::parse(&sa);
+            let b = ParsedVersion::parse(&sb);
+            let c = ParsedVersion::parse(&sc);
+
+            // Reflexivity
+            prop_assert_eq!(a.cmp(&a), std::cmp::Ordering::Equal);
+            // Antisymmetry
+            prop_assert_eq!(a.cmp(&b), b.cmp(&a).reverse());
+            // Eq / Ord consistency
+            if a == b {
+                prop_assert_eq!(a.cmp(&b), std::cmp::Ordering::Equal);
+            }
+            // Transitivity
+            if a <= b && b <= c {
+                prop_assert!(a <= c);
+            }
+            if b <= a && a <= c {
+                prop_assert!(b <= c);
+            }
+            if a <= c && c <= b {
+                prop_assert!(a <= b);
+            }
+        }
+
+        #[test]
+        fn select_best_always_matches_req_and_prefers_stable(
+            candidates in prop::collection::vec(arb_version_str(), 1..=12),
+            major in 0_u64..10,
+            minor in 0_u64..10,
+        ) {
+            for req in [
+                VersionReq::Latest,
+                VersionReq::Major { major },
+                VersionReq::Minor { major, minor },
+            ] {
+                let any_matching = candidates.iter().any(|c| req.matches(c));
+                let picked = req.select_best(&candidates);
+                prop_assert_eq!(picked.is_some(), any_matching);
+
+                if let Some(best) = picked {
+                    prop_assert!(req.matches(best));
+                    let has_stable = candidates
+                        .iter()
+                        .any(|c| req.matches(c) && !ParsedVersion::parse(c).is_prerelease());
+                    if has_stable {
+                        prop_assert!(!ParsedVersion::parse(best).is_prerelease());
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn package_spec_parse_never_panics_and_roundtrips_valid(
+            raw in "\\PC{0,48}",
+            backend in proptest::option::of("[a-z][a-z0-9_-]{0,8}"),
+            name in "[a-z][a-z0-9_-]{0,12}",
+            ver in prop_oneof![
+                Just("latest".to_owned()),
+                (0_u64..50).prop_map(|m| m.to_string()),
+                (0_u64..50, 0_u64..50).prop_map(|(m, n)| format!("{m}.{n}")),
+                (0_u64..50, 0_u64..50, 0_u64..50).prop_map(|(m, n, p)| format!("{m}.{n}.{p}")),
+            ],
+        ) {
+            drop(PackageSpec::parse(&raw));
+
+            let spec_str = match &backend {
+                Some(b) => format!("{b}:{name}@{ver}"),
+                None => format!("{name}@{ver}"),
+            };
+            let parsed = PackageSpec::parse(&spec_str).unwrap();
+            prop_assert_eq!(parsed.backend, backend);
+            prop_assert_eq!(parsed.name, name);
+            prop_assert_eq!(parsed.version.to_string(), ver);
         }
     }
 }

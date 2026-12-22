@@ -269,4 +269,26 @@ older_than = "1d"
         assert_eq!(resolved.rules.len(), 1);
         assert_eq!(resolved.rules[0].older_than, Some(Duration::from_hours(24)));
     }
+
+    #[test]
+    fn handles_duration_overflow_zero_and_malformed_inputs() {
+        assert_eq!(parse_duration("0s").unwrap(), Duration::from_secs(0));
+        assert_eq!(parse_duration("  30 m ").unwrap(), Duration::from_mins(30));
+        assert!(matches!(
+            parse_duration("18446744073709551615w"),
+            Err(super::DurationError::Overflow(_))
+        ));
+        assert!(matches!(
+            parse_duration("   "),
+            Err(super::DurationError::Empty)
+        ));
+        assert!(matches!(
+            parse_duration("-5m"),
+            Err(super::DurationError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_duration("5M"),
+            Err(super::DurationError::Invalid(_))
+        ));
+    }
 }

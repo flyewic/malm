@@ -410,4 +410,28 @@ home = true
             "/cache/shared/cargo-target/work-12345678"
         );
     }
+
+    #[test]
+    fn handles_byte_size_overflow_whitespace_and_rounding_edges() {
+        assert_eq!(parse_byte_size("  2 MiB ").unwrap(), 2 * 1024 * 1024);
+        assert!(matches!(
+            parse_byte_size("18446744073709551615K"),
+            Err(super::SizeError::Overflow(_))
+        ));
+        assert!(matches!(
+            parse_byte_size("99999999999999999999999999999B"),
+            Err(super::SizeError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_byte_size("   "),
+            Err(super::SizeError::Empty)
+        ));
+
+        assert_eq!(format_byte_size(0), "0 B");
+        assert_eq!(format_byte_size(1023), "1023 B");
+        assert_eq!(format_byte_size(1024), "1.0 KiB");
+        // 1024 * 1024 - 1 rounds to 1024.0 KiB without overflowing tenths into "1023.10".
+        assert_eq!(format_byte_size(1024 * 1024 - 1), "1024.0 KiB");
+        assert_ne!(format_byte_size(u64::MAX), "");
+    }
 }

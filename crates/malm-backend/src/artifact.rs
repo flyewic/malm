@@ -674,8 +674,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        ChecksumAlgo, ensure_https_url, extract_tar_gz, is_valid_hex_digest, parse_checksum_file,
-        safe_join, validate_symlink_target,
+        ChecksumAlgo, ensure_https_url, extract_tar_gz, extract_zip, is_valid_hex_digest,
+        parse_checksum_file, safe_join, validate_symlink_target,
     };
 
     #[test]
@@ -786,5 +786,58 @@ mod tests {
         fs::write(&escape_archive, escape_finished.finish().unwrap()).unwrap();
         let dest2 = tmp.path().join("dest2");
         assert!(extract_tar_gz(&escape_archive, &dest2).is_err());
+    }
+
+    #[test]
+    fn parses_reverse_commented_and_prefixed_checksums() {
+        let upper = "A".repeat(64);
+        let lower = "a".repeat(64);
+        let short = "a".repeat(63);
+        let content = format!(
+            "# comment line\n\n{short}  tool.tar.gz\ntool.tar.gz {upper}\n{lower}  ./dir/sub.zip\n"
+        );
+        assert_eq!(
+            parse_checksum_file(&content, "tool.tar.gz", ChecksumAlgo::Sha256),
+            Some(lower.clone())
+        );
+        assert_eq!(
+            parse_checksum_file(&content, "sub.zip", ChecksumAlgo::Sha256),
+            Some(lower)
+        );
+        assert_eq!(
+            parse_checksum_file(&content, "missing.tar.gz", ChecksumAlgo::Sha256),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_zip_slip_and_zip_symlink_escape() {
+        use std::io::Write as _;
+
+        let tmp = TempDir::new().unwrap();
+        let slip_zip = tmp.path().join("slip.zip");
+        {
+            let file = fs::File::create(&slip_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("../escape.txt", opts).unwrap();
+            zip.write_all(b"evil").unwrap();
+            zip.finish().unwrap();
+        }
+        let dest = tmp.path().join("dest");
+        assert!(extract_zip(&slip_zip, &dest).is_err());
+        assert!(!tmp.path().join("escape.txt").exists());
+
+        let symlink_zip = tmp.path().join("symlink.zip");
+        {
+            let file = fs::File::create(&symlink_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.add_symlink("escape_link", "../../etc/passwd", opts)
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        let dest2 = tmp.path().join("dest2");
+        assert!(extract_zip(&symlink_zip, &dest2).is_err());
     }
 }

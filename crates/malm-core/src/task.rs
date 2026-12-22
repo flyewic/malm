@@ -520,6 +520,8 @@ fn dfs_resolve<'a>(
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     fn make_task(deps: &[&str], cmd: &str) -> TaskSpec {
@@ -655,5 +657,95 @@ mod tests {
             bad_choice.bind_args("sb", &["nope".into()]),
             Err(TaskError::InvalidArgChoice { .. })
         ));
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_random_dag_resolves_topologically_without_duplicates(
+            node_count in 1_usize..=10,
+            edges in prop::collection::vec((0_usize..10, 0_usize..10), 0..=25),
+        ) {
+            let names: Vec<String> = (0..node_count).map(|i| format!("t{i}")).collect();
+            let mut dep_lists: Vec<Vec<String>> = vec![Vec::new(); node_count];
+            for (from, to) in edges {
+                let u = from % node_count;
+                let v = to % node_count;
+                // Only add edges u -> v where v < u so the graph is guaranteed acyclic.
+                if v < u {
+                    dep_lists[u].push(names[v].clone());
+                }
+            }
+
+            let mut tasks = BTreeMap::new();
+            for (idx, name) in names.iter().enumerate() {
+                let deps: Vec<&str> = dep_lists[idx].iter().map(String::as_str).collect();
+                tasks.insert(name.clone(), make_task(&deps, "echo ok"));
+            }
+
+            prop_assert!(validate_task_graph(&tasks).is_ok());
+
+            for target in &names {
+                let order = resolve_execution_order(&tasks, target).unwrap();
+                prop_assert_eq!(order.last().copied(), Some(target.as_str()));
+
+                let mut seen = BTreeSet::new();
+                for &node in &order {
+                    prop_assert!(seen.insert(node), "duplicate task {node} in order");
+                    for dep in &tasks[node].depends {
+                        prop_assert!(
+                            seen.contains(dep.as_str()),
+                            "dep {dep} did not run before {node}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn proptest_cyclic_graph_always_reports_closed_cycle(
+            node_count in 2_usize..=8,
+            cycle_len in 2_usize..=8,
+        ) {
+            let len = cycle_len.min(node_count);
+            let mut tasks = BTreeMap::new();
+            for i in 0..node_count {
+                let dep = if i < len {
+                    vec![format!("t{}", (i + 1) % len)]
+                } else {
+                    vec!["t0".to_owned()]
+                };
+                let dep_refs: Vec<&str> = dep.iter().map(String::as_str).collect();
+                tasks.insert(format!("t{i}"), make_task(&dep_refs, "echo ok"));
+            }
+
+            let err = resolve_execution_order(&tasks, "t0").unwrap_err();
+            let TaskError::Cycle { cycle } = err else {
+                prop_assert!(false, "expected Cycle, got {err:?}");
+                unreachable!();
+            };
+            prop_assert!(cycle.len() >= 2);
+            prop_assert_eq!(cycle.first(), cycle.last());
+        }
+
+        #[test]
+        fn proptest_render_command_never_recursively_expands_values(
+            val_a in "\\PC{0,32}",
+            val_b in "\\PC{0,32}",
+        ) {
+            // Even if val_a contains `{{b}}` or shell metacharacters, rendering must substitute
+            // each placeholder once and POSIX-quote the value literally.
+            let injected_a = format!("{val_a}{{{{b}}}}");
+            let bound = BTreeMap::from([
+                ("a".to_owned(), injected_a.clone()),
+                ("b".to_owned(), val_b.clone()),
+            ]);
+            let rendered = render_command("t", "cmd {{a}} {{b}}", &bound).unwrap();
+            let expected = format!(
+                "cmd {} {}",
+                posix_quote(&injected_a),
+                posix_quote(&val_b)
+            );
+            prop_assert_eq!(rendered, expected);
+        }
     }
 }
