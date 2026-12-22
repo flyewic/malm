@@ -248,6 +248,7 @@ fn dispatch(command: Commands, engine: &Engine, mode: OutputMode) -> Result<Exit
         }
         Commands::Activate { shell } => commands::cmd_activate(shell),
         Commands::Completions { shell } => commands::cmd_completions(shell),
+        Commands::Complete(kind) => commands::cmd_complete(engine, &kind),
         Commands::HookEnv { shell } => commands::cmd_hook_env(engine, shell),
         Commands::Doctor => commands::cmd_doctor(engine, mode),
         Commands::Clean(args) => commands::cmd_clean_args(engine, &args, mode),

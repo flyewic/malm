@@ -1,7 +1,7 @@
 //! Subcommand handlers for `malm`.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -17,6 +17,7 @@ use malm_core::env::{EnvLookup, EnvMutation, EnvPatch, compute_transition};
 use malm_core::gc::parse_duration;
 use malm_core::lockfile::PackageKind;
 use malm_core::shell::{Shell, render_activate};
+use malm_core::task::TaskArgSpec;
 use malm_core::version::PackageSpec;
 use malm_engine::cache::{CleanOptions, expand_tilde};
 use malm_engine::discovery::find_nearest_config;
@@ -30,7 +31,7 @@ use malm_script::{
 };
 use serde::Serialize;
 
-use crate::cli::{CleanArgs, RunArgs, render_completions};
+use crate::cli::{CleanArgs, CompleteKind, RunArgs, render_completions};
 use crate::output::{
     AppError, OutputMode, Result, cyan, dim, engine_err_to_report, green_bold, print_json,
     print_out, red_bold, sanitize_terminal, with_spinner, write_raw_out, write_styled_out, yellow,
@@ -971,6 +972,140 @@ pub(crate) fn cmd_completions(shell: Shell) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+pub(crate) fn cmd_complete(engine: &Engine, kind: &CompleteKind) -> Result<ExitCode> {
+    let Ok(cwd) = current_dir() else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    let mut out = String::new();
+    match kind {
+        CompleteKind::Tasks => {
+            if let Ok(tasks) = engine.list_tasks(&cwd, TaskVisibility::PublicOnly) {
+                for task in tasks {
+                    let desc = task
+                        .desc
+                        .as_deref()
+                        .or(task.default.then_some("default task"));
+                    write_completion_line(&mut out, &task.name, desc);
+                }
+            }
+        }
+        CompleteKind::TaskArgs { task, cur, prior } => {
+            if let Ok(tasks) = engine.list_tasks(&cwd, TaskVisibility::IncludePrivate)
+                && let Some(found) = tasks.into_iter().find(|t| t.name == *task)
+            {
+                for (value, desc) in complete_task_args(&found.args, cur, prior) {
+                    write_completion_line(&mut out, &value, desc.as_deref());
+                }
+            }
+        }
+        CompleteKind::Packages { tool, lib } => {
+            if let Ok(packages) = engine.list_packages(&cwd) {
+                let mut entries: BTreeMap<String, String> = BTreeMap::new();
+                for pkg in packages {
+                    if *tool && !*lib && pkg.kind != PackageKind::Tool {
+                        continue;
+                    }
+                    if *lib && !*tool && pkg.kind != PackageKind::Library {
+                        continue;
+                    }
+                    let kind_label = match pkg.kind {
+                        PackageKind::Tool => "tool",
+                        PackageKind::Library => "library",
+                    };
+                    entries
+                        .entry(pkg.name)
+                        .or_insert_with(|| format!("{kind_label} ({})", pkg.requested));
+                }
+                for (name, desc) in entries {
+                    write_completion_line(&mut out, &name, Some(&desc));
+                }
+            }
+        }
+    }
+    write_raw_out(out.as_bytes())?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn complete_task_args(
+    args: &[TaskArgSpec],
+    cur: &str,
+    prior: &[String],
+) -> Vec<(String, Option<String>)> {
+    if let Some((key, _)) = cur.split_once('=') {
+        let Some(spec) = args.iter().find(|a| a.name == key) else {
+            return Vec::new();
+        };
+        return spec
+            .choices
+            .iter()
+            .map(|choice| (format!("{key}={choice}"), spec.desc.clone()))
+            .collect();
+    }
+
+    let mut bound: BTreeSet<&str> = BTreeSet::new();
+    let mut positional_idx = 0usize;
+    for raw in prior {
+        if let Some((key, _)) = raw.split_once('=')
+            && args.iter().any(|a| a.name == key)
+        {
+            bound.insert(key);
+            continue;
+        }
+        while args
+            .get(positional_idx)
+            .is_some_and(|spec| bound.contains(spec.name.as_str()))
+        {
+            positional_idx += 1;
+        }
+        if let Some(spec) = args.get(positional_idx) {
+            bound.insert(spec.name.as_str());
+            positional_idx += 1;
+        }
+    }
+    while args
+        .get(positional_idx)
+        .is_some_and(|spec| bound.contains(spec.name.as_str()))
+    {
+        positional_idx += 1;
+    }
+
+    let Some(spec) = args.get(positional_idx) else {
+        return Vec::new();
+    };
+    let desc = spec.desc.clone().or_else(|| Some(spec.name.clone()));
+    spec.choices
+        .iter()
+        .map(|choice| (choice.clone(), desc.clone()))
+        .collect()
+}
+
+fn write_completion_line(out: &mut String, value: &str, desc: Option<&str>) {
+    let clean_val = sanitize_completion_field(value);
+    if clean_val.is_empty() {
+        return;
+    }
+    out.push_str(&clean_val);
+    if let Some(raw_desc) = desc {
+        let clean_desc = sanitize_completion_field(raw_desc);
+        if !clean_desc.is_empty() {
+            out.push('\t');
+            out.push_str(&clean_desc);
+        }
+    }
+    out.push('\n');
+}
+
+fn sanitize_completion_field(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\t' | '\n' | '\r' => ' ',
+            _ => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 pub(crate) fn cmd_hook_env(engine: &Engine, shell: Shell) -> Result<ExitCode> {
     validate_path_utf8()?;
     // In a deleted directory no project applies, so let the hook revert whatever is active.
@@ -1337,4 +1472,71 @@ fn is_executable_file(path: &Path) -> bool {
 
 fn short_key(key: &str) -> &str {
     key.get(..12).unwrap_or(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use malm_core::task::TaskArgSpec;
+
+    use super::complete_task_args;
+
+    fn sample_args() -> Vec<TaskArgSpec> {
+        vec![
+            TaskArgSpec {
+                name: "env".to_owned(),
+                default: None,
+                desc: Some("Target environment".to_owned()),
+                choices: vec!["staging".to_owned(), "prod".to_owned()],
+            },
+            TaskArgSpec {
+                name: "region".to_owned(),
+                default: Some("us".to_owned()),
+                desc: None,
+                choices: vec!["us".to_owned(), "eu".to_owned()],
+            },
+        ]
+    }
+
+    #[test]
+    fn complete_task_args_positional_and_named() {
+        let args = sample_args();
+        let first = complete_task_args(&args, "", &[]);
+        assert_eq!(
+            first,
+            vec![
+                ("staging".to_owned(), Some("Target environment".to_owned())),
+                ("prod".to_owned(), Some("Target environment".to_owned())),
+            ]
+        );
+
+        let second = complete_task_args(&args, "", &["prod".to_owned()]);
+        assert_eq!(
+            second,
+            vec![
+                ("us".to_owned(), Some("region".to_owned())),
+                ("eu".to_owned(), Some("region".to_owned())),
+            ]
+        );
+
+        let named = complete_task_args(&args, "env=s", &[]);
+        assert_eq!(
+            named,
+            vec![
+                (
+                    "env=staging".to_owned(),
+                    Some("Target environment".to_owned())
+                ),
+                ("env=prod".to_owned(), Some("Target environment".to_owned())),
+            ]
+        );
+
+        let after_named = complete_task_args(&args, "", &["env=prod".to_owned()]);
+        assert_eq!(
+            after_named,
+            vec![
+                ("us".to_owned(), Some("region".to_owned())),
+                ("eu".to_owned(), Some("region".to_owned())),
+            ]
+        );
+    }
 }

@@ -121,6 +121,7 @@ pub(crate) enum Commands {
     Completions {
         shell: Shell,
     },
+    Complete(CompleteKind),
     HookEnv {
         shell: Shell,
     },
@@ -158,6 +159,20 @@ pub(crate) struct CleanArgs {
 #[derive(Debug)]
 pub(crate) enum CacheAction {
     Gc,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CompleteKind {
+    Tasks,
+    TaskArgs {
+        task: String,
+        cur: String,
+        prior: Vec<String>,
+    },
+    Packages {
+        tool: bool,
+        lib: bool,
+    },
 }
 
 /// Cursor over raw CLI arguments (after `argv[0]`).
@@ -304,6 +319,7 @@ fn parse_subcommand<I: Iterator<Item = OsString>>(
         "completions" => {
             parse_shell_pos(it, "completions", |shell| Commands::Completions { shell })
         }
+        "__complete" => parse_complete(it),
         "hook-env" => parse_hook_env(it),
         "clean" => parse_clean(it),
         "cache" => parse_cache(it),
@@ -932,7 +948,77 @@ fn parse_cache<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubO
     Ok(SubOutcome::Cmd(Commands::Cache { action }))
 }
 
-/// Static tab-completion scripts for bash, zsh, and fish (replaces `clap_complete`).
+fn parse_complete<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let Some(kind) = it.next_str()? else {
+        return Err(AppError::msg(
+            "`malm __complete` requires a target (`tasks`, `task-args`, or `packages`)",
+        ));
+    };
+    match kind.as_str() {
+        "-h" | "--help" => Ok(SubOutcome::Help(
+            "Usage: malm __complete <tasks|task-args|packages> [ARGS...]\n\nInternal helper for dynamic shell tab completions.\n"
+                .to_owned(),
+        )),
+        "tasks" => {
+            if let Some(arg) = it.next_str()? {
+                return Err(AppError::msg(format!(
+                    "unexpected argument `{arg}` for `__complete tasks`"
+                )));
+            }
+            Ok(SubOutcome::Cmd(Commands::Complete(CompleteKind::Tasks)))
+        }
+        "task-args" => {
+            let task = it.next_str()?.ok_or_else(|| {
+                AppError::msg("`malm __complete task-args` requires a task name")
+            })?;
+            let mut cur = String::new();
+            let mut prior = Vec::new();
+            let mut positional_only = false;
+            while let Some(arg) = it.next_str()? {
+                if positional_only {
+                    prior.push(arg);
+                    continue;
+                }
+                match arg.as_str() {
+                    "--" => positional_only = true,
+                    "--cur" => cur = it.next_value("--cur")?,
+                    s if s.starts_with("--cur=") => {
+                        if let Some(val) = s.strip_prefix("--cur=") {
+                            val.clone_into(&mut cur);
+                        }
+                    }
+                    _ => prior.push(arg),
+                }
+            }
+            Ok(SubOutcome::Cmd(Commands::Complete(
+                CompleteKind::TaskArgs { task, cur, prior },
+            )))
+        }
+        "packages" => {
+            let mut tool = false;
+            let mut lib = false;
+            while let Some(arg) = it.next_str()? {
+                match arg.as_str() {
+                    "--tool" => tool = true,
+                    "--lib" => lib = true,
+                    other => {
+                        return Err(AppError::msg(format!(
+                            "unexpected argument `{other}` for `__complete packages`"
+                        )));
+                    }
+                }
+            }
+            Ok(SubOutcome::Cmd(Commands::Complete(
+                CompleteKind::Packages { tool, lib },
+            )))
+        }
+        other => Err(AppError::msg(format!(
+            "unknown `__complete` target `{other}` (expected `tasks`, `task-args`, or `packages`)"
+        ))),
+    }
+}
+
+/// Shell tab-completion scripts for bash, zsh, and fish (replaces `clap_complete`).
 pub(crate) fn render_completions(shell: Shell) -> &'static str {
     match shell {
         Shell::Bash => BASH_COMPLETIONS,
@@ -955,10 +1041,43 @@ const BASH_COMPLETIONS: &str = r#"_malm() {
             COMPREPLY=( $(compgen -W "--luau --json" -- "${cur}") )
             ;;
         run)
-            COMPREPLY=( $(compgen -W "--dry-run -y --yes --no-deps --json" -- "${cur}") )
+            local task="" seen_dd=0 i w
+            local -a prior=()
+            for ((i = 2; i < COMP_CWORD; i++)); do
+                w="${COMP_WORDS[i]}"
+                if [[ "$w" == "--" ]]; then
+                    seen_dd=1
+                    break
+                elif [[ -z "$task" ]]; then
+                    case "$w" in
+                        --dry-run|-y|--yes|--no-deps|--json|-*) ;;
+                        *) task="$w" ;;
+                    esac
+                else
+                    prior+=("$w")
+                fi
+            done
+            if [[ $seen_dd -eq 1 ]]; then
+                return 0
+            elif [[ -z "$task" ]]; then
+                if [[ "$cur" == -* ]]; then
+                    COMPREPLY=( $(compgen -W "--dry-run -y --yes --no-deps --json" -- "${cur}") )
+                else
+                    local tasks
+                    tasks="$(malm __complete tasks 2>/dev/null | cut -f1)"
+                    COMPREPLY=( $(compgen -W "${tasks}" -- "${cur}") )
+                fi
+            else
+                local targs
+                targs="$(malm __complete task-args "${task}" --cur "${cur}" -- "${prior[@]}" 2>/dev/null | cut -f1)"
+                COMPREPLY=( $(compgen -W "${targs}" -- "${cur}") )
+            fi
             ;;
         tasks)
             COMPREPLY=( $(compgen -W "-a --all --json" -- "${cur}") )
+            ;;
+        types)
+            COMPREPLY=( $(compgen -W "--setup --json" -- "${cur}") )
             ;;
         explain)
             COMPREPLY=( $(compgen -W "malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.luau.ctx.json malm.luau.ctx.style malm.luau.ctx.ui malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path ctx.json ctx.style ctx.ui fs path json style ui toml --json" -- "${cur}") )
@@ -979,7 +1098,31 @@ const BASH_COMPLETIONS: &str = r#"_malm() {
             COMPREPLY=( $(compgen -W "--lib --backend --global -g --json" -- "${cur}") )
             ;;
         remove)
-            COMPREPLY=( $(compgen -W "--tool --lib --global -g --json" -- "${cur}") )
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--tool --lib --global -g --json" -- "${cur}") )
+            else
+                local -a pkg_flags=()
+                local i w
+                for ((i = 2; i < COMP_CWORD; i++)); do
+                    w="${COMP_WORDS[i]}"
+                    case "$w" in
+                        --tool) pkg_flags=(--tool) ;;
+                        --lib) pkg_flags=(--lib) ;;
+                    esac
+                done
+                local pkgs
+                pkgs="$(malm __complete packages "${pkg_flags[@]}" 2>/dev/null | cut -f1)"
+                COMPREPLY=( $(compgen -W "${pkgs}" -- "${cur}") )
+            fi
+            ;;
+        update)
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--json" -- "${cur}") )
+            else
+                local pkgs
+                pkgs="$(malm __complete packages 2>/dev/null | cut -f1)"
+                COMPREPLY=( $(compgen -W "${pkgs}" -- "${cur}") )
+            fi
             ;;
         shell|x)
             COMPREPLY=( $(compgen -W "--lib --backend --json" -- "${cur}") )
@@ -997,7 +1140,35 @@ complete -F _malm -o bashdefault -o default malm
 
 const ZSH_COMPLETIONS: &str = r#"#compdef malm
 
+_malm_complete() {
+    local tag="$1" title="$2"
+    shift 2
+    local -a items
+    local val desc
+    while IFS=$'\t' read -r val desc; do
+        [[ -z "$val" ]] && continue
+        if [[ -n "$desc" ]]; then
+            items+=("${val//:/\\:}:${desc}")
+        else
+            items+=("${val//:/\\:}")
+        fi
+    done < <(malm __complete "$@" 2>/dev/null)
+    (( ${#items} )) && _describe -t "$tag" "$title" items
+}
+
+_malm_packages() {
+    local -a pkg_flags=()
+    if (( $words[(Ie)--tool] )); then
+        pkg_flags+=(--tool)
+    elif (( $words[(Ie)--lib] )); then
+        pkg_flags+=(--lib)
+    fi
+    _malm_complete packages 'configured package' packages "${pkg_flags[@]}"
+}
+
 _malm() {
+    local context state state_descr line
+    local -A opt_args
     local -a commands
     commands=(
         'init:Create a starter malm.toml or malm.luau'
@@ -1042,13 +1213,56 @@ _malm() {
                     _arguments '--luau[Create starter malm.luau]'
                     ;;
                 run)
-                    _arguments \
-                        '--dry-run[Preview steps without executing]' \
-                        '(-y --yes)'{-y,--yes}'[Skip confirmation prompts]' \
-                        '--no-deps[Skip task dependencies]'
+                    local task="" seen_dd=0 i w
+                    local -a prior=()
+                    for ((i = 2; i < CURRENT; i++)); do
+                        w="$words[i]"
+                        if [[ "$w" == "--" ]]; then
+                            seen_dd=1
+                            break
+                        elif [[ -z "$task" ]]; then
+                            case "$w" in
+                                --dry-run|-y|--yes|--no-deps|--json|-*) ;;
+                                *) task="$w" ;;
+                            esac
+                        else
+                            prior+=("$w")
+                        fi
+                    done
+                    if (( seen_dd )); then
+                        _files
+                    elif [[ -z "$task" ]]; then
+                        if [[ "$words[CURRENT]" == -* ]]; then
+                            _arguments \
+                                '--dry-run[Preview steps without executing]' \
+                                '(-y --yes)'{-y,--yes}'[Skip confirmation prompts]' \
+                                '--no-deps[Skip task dependencies]' \
+                                '--json[Emit machine-readable JSON]'
+                        else
+                            _malm_complete tasks 'malm task' tasks
+                        fi
+                    else
+                        _malm_complete task-args 'task argument' task-args "$task" --cur "$words[CURRENT]" -- "${prior[@]}"
+                    fi
                     ;;
                 tasks)
                     _arguments '(-a --all)'{-a,--all}'[Include private tasks]'
+                    ;;
+                types)
+                    _arguments '--setup[Write .malm/malm.luau and configure .luaurc]'
+                    ;;
+                remove)
+                    _arguments \
+                        '--tool[Only remove from tools]' \
+                        '--lib[Only remove from libraries]' \
+                        '(-g --global)'{-g,--global}'[Edit global config]' \
+                        '--json[Emit machine-readable JSON]' \
+                        '*:package:_malm_packages'
+                    ;;
+                update)
+                    _arguments \
+                        '--json[Emit machine-readable JSON]' \
+                        '*:package:_malm_packages'
                     ;;
                 explain)
                     _values 'topic' malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.luau.ctx.json malm.luau.ctx.style malm.luau.ctx.ui malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path ctx.json ctx.style ctx.ui fs path json style ui toml
@@ -1085,7 +1299,52 @@ _malm() {
 compdef _malm malm
 "#;
 
-const FISH_COMPLETIONS: &str = r"complete -c malm -f
+const FISH_COMPLETIONS: &str = r#"function __fish_malm_run_complete
+    set -l tokens (commandline -opc)
+    set -l cur (commandline -ct)
+    set -l seen_run 0
+    set -l task ''
+    set -l prior
+    for tok in $tokens[2..]
+        if test $seen_run -eq 0
+            if test "$tok" = run
+                set seen_run 1
+            end
+            continue
+        end
+        if test "$tok" = --
+            return
+        end
+        if test -z "$task"
+            switch $tok
+                case '-*'
+                    continue
+                case '*'
+                    set task $tok
+            end
+        else
+            set -a prior $tok
+        end
+    end
+    if test -z "$task"
+        malm __complete tasks 2>/dev/null
+    else
+        malm __complete task-args $task --cur $cur -- $prior 2>/dev/null
+    end
+end
+
+function __fish_malm_packages
+    set -l tokens (commandline -opc)
+    set -l flags
+    if contains -- --tool $tokens
+        set -a flags --tool
+    else if contains -- --lib $tokens
+        set -a flags --lib
+    end
+    malm __complete packages $flags 2>/dev/null
+end
+
+complete -c malm -f
 complete -c malm -n '__fish_use_subcommand' -a 'init' -d 'Create a starter malm.toml or malm.luau'
 complete -c malm -n '__fish_use_subcommand' -a 'use' -d 'Add or update tools or libraries'
 complete -c malm -n '__fish_use_subcommand' -a 'remove' -d 'Remove tools or libraries'
@@ -1112,7 +1371,9 @@ complete -c malm -n '__fish_seen_subcommand_from init' -l luau -d 'Create starte
 complete -c malm -n '__fish_seen_subcommand_from run' -l dry-run -d 'Preview steps without executing'
 complete -c malm -n '__fish_seen_subcommand_from run' -s y -l yes -d 'Skip confirmation prompts'
 complete -c malm -n '__fish_seen_subcommand_from run' -l no-deps -d 'Skip task dependencies'
+complete -c malm -n '__fish_seen_subcommand_from run' -a '(__fish_malm_run_complete)'
 complete -c malm -n '__fish_seen_subcommand_from tasks' -s a -l all -d 'Include private tasks'
+complete -c malm -n '__fish_seen_subcommand_from types' -l setup -d 'Write .malm/malm.luau and configure .luaurc'
 complete -c malm -n '__fish_seen_subcommand_from explain' -a 'malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.luau.ctx.json malm.luau.ctx.style malm.luau.ctx.ui malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path ctx.json ctx.style ctx.ui fs path json style ui toml'
 complete -c malm -n '__fish_seen_subcommand_from validate' -l backend -x -a 'nix aqua' -d 'Test compatibility against backend'
 complete -c malm -n '__fish_seen_subcommand_from help' -a 'init use remove install update list run tasks check validate types explain shell x search versions activate completions doctor clean cache help'
@@ -1122,13 +1383,15 @@ complete -c malm -n '__fish_seen_subcommand_from use shell x' -l lib -d 'Treat s
 complete -c malm -n '__fish_seen_subcommand_from use remove' -s g -l global -d 'Edit global config'
 complete -c malm -n '__fish_seen_subcommand_from remove' -l tool -d 'Only remove from tools'
 complete -c malm -n '__fish_seen_subcommand_from remove' -l lib -d 'Only remove from libraries'
+complete -c malm -n '__fish_seen_subcommand_from remove' -a '(__fish_malm_packages)'
+complete -c malm -n '__fish_seen_subcommand_from update' -a '(malm __complete packages 2>/dev/null)'
 complete -c malm -n '__fish_seen_subcommand_from clean' -l dry-run -d 'Preview without deleting'
 complete -c malm -n '__fish_seen_subcommand_from clean' -l all -d 'Clean all caches'
 complete -c malm -n '__fish_seen_subcommand_from clean' -l stale -d 'Clean stale project caches'
 complete -c malm -n '__fish_seen_subcommand_from clean' -l ephemeral -d 'Clean ephemeral caches'
 complete -c malm -n '__fish_seen_subcommand_from clean' -l index -d 'Clean index files'
 complete -c malm -n '__fish_seen_subcommand_from clean' -l nix-gc -d 'Run nix-collect-garbage'
-";
+"#;
 
 #[cfg(test)]
 mod tests {
@@ -1299,6 +1562,42 @@ mod tests {
         assert!(matches!(
             parse_args(["malm", "help", "run"].into_iter().map(OsString::from)).unwrap(),
             ParseOutcome::Print(text) if text.starts_with("Usage: malm run")
+        ));
+    }
+
+    #[test]
+    fn parses_internal_complete_subcommand() {
+        assert!(matches!(
+            parse(&["malm", "__complete", "tasks"]).unwrap().command,
+            Some(super::Commands::Complete(super::CompleteKind::Tasks))
+        ));
+        assert!(matches!(
+            parse(&["malm", "__complete", "packages", "--tool"])
+                .unwrap()
+                .command,
+            Some(super::Commands::Complete(super::CompleteKind::Packages {
+                tool: true,
+                lib: false,
+            }))
+        ));
+        assert!(matches!(
+            parse(&[
+                "malm",
+                "__complete",
+                "task-args",
+                "deploy",
+                "--cur",
+                "env=",
+                "--",
+                "region=us",
+            ])
+            .unwrap()
+            .command,
+            Some(super::Commands::Complete(super::CompleteKind::TaskArgs {
+                task,
+                cur,
+                prior,
+            })) if task == "deploy" && cur == "env=" && prior == ["region=us"]
         ));
     }
 }
