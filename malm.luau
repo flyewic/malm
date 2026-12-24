@@ -62,27 +62,27 @@ end
 
 malm.task("check", function(t)
     t.desc("Run fmt, crate layering, clippy (-D warnings), and workspace tests")
-    t.run("cargo run -p xtask -- check")
+    t.run("forge run -p xtask -- check")
 end)
 
 malm.task("deps", function(t)
     t.desc("Verify unidirectional crate layering")
-    t.run("cargo run -p xtask -- deps")
+    t.run("forge run -p xtask -- deps")
 end)
 
 malm.task("fmt", function(t)
     t.desc("Format all workspace crates")
-    t.run("cargo fmt --all")
+    t.run("forge fmt --all")
 end)
 
 malm.task("test", function(t)
     t.desc("Run workspace test suite")
-    t.run("cargo test --workspace")
+    t.run("forge test --workspace")
 end)
 
 malm.task("build", function(t)
     t.desc("Build release malm binary")
-    t.run("cargo build --release -p malm")
+    t.run("forge build --release -p malm")
 end)
 
 malm.task("install", function(t)
@@ -90,7 +90,7 @@ malm.task("install", function(t)
     t.depends("build")
     t.on_run(function(ctx)
         local bindir = resolve_bindir(ctx)
-        local meta = ctx.capture({ "cargo", "metadata", "--format-version", "1", "--no-deps" })
+        local meta = ctx.capture({ "forge", "metadata", "--format-version", "1", "--no-deps" })
         local target_dir = string.match(meta.stdout, '"target_directory":"([^"]+)"')
             or ctx.env("CARGO_TARGET_DIR")
             or "target"
