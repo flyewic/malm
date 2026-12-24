@@ -41,6 +41,9 @@ pub(super) fn cmd_doctor(ctx: &CommandContext<'_>) -> Result<ExitCode> {
         report.backends.join(", ")
     )?;
     writeln!(out, "{d}auto_build:{d:#} {}", report.auto_build)?;
+    if let Some(ref dev_shell) = report.flake_dev_shell {
+        writeln!(out, "{d}flake:{d:#}      {c}{dev_shell}{c:#}")?;
+    }
     if report.cached {
         writeln!(out, "{d}cached:{d:#}     {g}true{g:#}")?;
     } else {

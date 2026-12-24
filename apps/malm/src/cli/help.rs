@@ -49,7 +49,7 @@ pub(super) const DOCTOR_HELP: &str = "Usage: malm doctor [--json]\n\nInspect dis
 pub(super) const HELP_HELP: &str =
     "Usage: malm help [COMMAND]\n\nPrint this message or the help of the given subcommand.\n";
 
-pub(super) const INIT_HELP: &str = "Usage: malm init [--luau]\n\nCreate a starter `malm.toml` (or `malm.luau` with `--luau`) in the current directory.\n";
+pub(super) const INIT_HELP: &str = "Usage: malm init [--luau] [--flake[=<REF>]]\n\nCreate a starter `malm.toml` (or `malm.luau` with `--luau`) in the current directory.\n\nOptions:\n      --luau           Generate `malm.luau` instead of `malm.toml`\n      --flake[=<REF>]  Configure `[flake]` devShell (defaults to `.#default`)\n";
 
 pub(super) const TYPES_HELP: &str = "Usage: malm types [--setup]\n\nPrint `@malm` Luau type definitions, or with `--setup` write `.malm/malm.luau` and configure `.luaurc` for Zed/VS Code/Neovim.\n";
 
@@ -63,9 +63,9 @@ pub(super) const REMOVE_HELP: &str = "Usage: malm remove [OPTIONS] <NAMES>...\n\
 
 pub(super) const UPDATE_HELP: &str = "Usage: malm update [PACKAGES]...\n\nRe-resolve version prefixes against backend indexes and rebuild.\n";
 
-pub(super) const SHELL_HELP: &str = "Usage: malm shell [OPTIONS] <SPECS>...\n\nOptions:\n      --lib              Treat specs as `[libraries]`\n      --backend <NAME>   Explicit backend override\n";
+pub(super) const SHELL_HELP: &str = "Usage: malm shell [OPTIONS] [SPECS]...\n\nOptions:\n      --flake <REF>      Enter a Nix flake `devShell` (e.g. `.#default`)\n      --shell-hook       Evaluate `shellHook` once at build time and capture its env diff\n      --lib              Treat specs as `[libraries]`\n      --backend <NAME>   Explicit backend override\n";
 
-pub(super) const X_HELP: &str = "Usage: malm x [OPTIONS] <SPECS>... -- <CMD>...\n\nOptions:\n      --lib              Treat specs as `[libraries]`\n      --backend <NAME>   Explicit backend override\n";
+pub(super) const X_HELP: &str = "Usage: malm x [OPTIONS] [SPECS]... -- <CMD>...\n\nOptions:\n      --flake <REF>      Run inside a Nix flake `devShell` (e.g. `.#default`)\n      --shell-hook       Evaluate `shellHook` once at build time and capture its env diff\n      --lib              Treat specs as `[libraries]`\n      --backend <NAME>   Explicit backend override\n";
 
 pub(super) const SEARCH_HELP: &str = "Usage: malm search [OPTIONS] <QUERY>\n\nOptions:\n      --backend <NAME>   Explicit backend override\n";
 

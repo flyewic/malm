@@ -232,6 +232,19 @@ function M.set_default_task(name)
     _state.settings.default_task = name
 end
 
+function M.use_flake(dev_shell, opts)
+    local spec = { dev_shell = dev_shell }
+    if type(opts) == "table" then
+        if type(opts.watch) == "table" then
+            spec.watch = opts.watch
+        end
+        if opts.shell_hook ~= nil then
+            spec.shell_hook = opts.shell_hook
+        end
+    end
+    _state.flake = spec
+end
+
 function M.add_tool(name, version, opts)
     local pkg_name, pkg_spec = parse_pkg(name, version, opts)
     _state.tools[pkg_name] = pkg_spec
@@ -278,6 +291,9 @@ function M.config(cfg)
         for k, v in pairs(cfg.settings) do
             _state.settings[k] = v
         end
+    end
+    if type(cfg.flake) == "table" then
+        _state.flake = cfg.flake
     end
     if type(cfg.tools) == "table" then
         add_pkg_batch(_state.tools, cfg.tools)
@@ -1149,5 +1165,34 @@ malm.add_tool("nixfmt", "1.0", { flake = "nixpkgs#nixfmt" })
 "#;
         let conflict_cfg = eval_malm_luau(conflict, "malm.luau", &HostContext::default()).unwrap();
         assert!(malm_core::config::ResolvedConfig::merge(None, &[conflict_cfg]).is_err());
+    }
+
+    #[test]
+    fn supports_use_flake_and_config_flake_in_luau() {
+        let script = r#"
+--!strict
+local malm = require("@malm")
+malm.use_flake(".#default", {
+    watch = { "rust-toolchain.toml" },
+    shell_hook = true,
+})
+"#;
+        let cfg = eval_malm_luau(script, "malm.luau", &HostContext::default()).unwrap();
+        assert_eq!(cfg.flake.dev_shell.as_deref(), Some(".#default"));
+        assert_eq!(cfg.flake.watch, ["rust-toolchain.toml"]);
+        assert!(cfg.flake.shell_hook);
+
+        let decl = r#"
+--!strict
+local malm = require("@malm")
+return malm.config({
+    flake = {
+        dev_shell = ".#dev",
+    },
+})
+"#;
+        let decl_cfg = eval_malm_luau(decl, "malm.luau", &HostContext::default()).unwrap();
+        assert_eq!(decl_cfg.flake.dev_shell.as_deref(), Some(".#dev"));
+        assert!(!decl_cfg.flake.shell_hook);
     }
 }

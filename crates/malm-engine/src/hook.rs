@@ -13,7 +13,7 @@ use crate::Engine;
 use crate::cache::CachedEnv;
 use crate::discovery::{RawDiscovered, discover_raw};
 use crate::error::EngineError;
-use crate::sync::{ConfigWrite, SyncMode};
+use crate::sync::{BuildOrigin, ConfigWrite, SyncMode};
 use crate::types::{EMPTY_HASH_PREFIX, FAILED_HASH_PREFIX, HookOutput, MISS_HASH_PREFIX};
 
 impl Engine {
@@ -52,13 +52,14 @@ impl Engine {
         }
 
         let marker = raw.env_key.clone();
-        if session.active == Some(marker.as_str()) && session.is_still_applied() {
-            if self.cache.is_valid(&marker) {
+        if let Some(valid_marker) = self.cache.valid_marker(&marker) {
+            if session.active == Some(valid_marker.as_str()) && session.is_still_applied() {
                 return Ok(HookOutput::default());
             }
-        } else if let Some(env) = self.cache.read_valid(&marker) {
-            debug!("hook-env cache hit: env_key={marker}");
-            return session.activate(&env.patch, &marker);
+            if let Some(env) = self.cache.read_valid(&marker) {
+                debug!("hook-env cache hit: env_key={marker}");
+                return session.activate(&env.patch, env.active_marker());
+            }
         }
 
         // Already handled for exactly these files: stay quiet until they or the cache change.
@@ -68,6 +69,14 @@ impl Engine {
                 .any(|prefix| active.strip_prefix(prefix) == Some(marker.as_str()))
         {
             return Ok(HookOutput::default());
+        }
+
+        // Security: bare `flake.nix` dirs detected via global `auto_flake = true` require a
+        // one-time explicit `malm install` before `hook-env` activates them on `cd`.
+        if raw.layers.iter().any(|layer| layer.is_auto_flake) {
+            let miss_marker = format!("{MISS_HASH_PREFIX}{marker}");
+            let notice = "malm: flake env not built, run 'malm install'".to_owned();
+            return Ok(session.deactivate(&miss_marker, notice));
         }
 
         // Security: never evaluate project `malm.luau` scripts on `cd` unless `auto_build = true`
@@ -105,7 +114,7 @@ impl Engine {
 
         progress("malm: building environment...");
         match self.auto_build(cwd) {
-            Ok(env) => session.activate(&env.patch, &env.env_key),
+            Ok(env) => session.activate(&env.patch, env.active_marker()),
             Err(err) => {
                 let failed_marker = format!("{FAILED_HASH_PREFIX}{marker}");
                 let notice = format!(
@@ -125,8 +134,13 @@ impl Engine {
         if let Some(cached) = self.cache.read_valid(&raw.env_key) {
             return Ok(cached);
         }
-        let (cached, _) =
-            self.commit(raw.parse()?, SyncMode::LockMissing, &[], ConfigWrite::Keep)?;
+        let (cached, _) = self.commit(
+            raw.parse()?,
+            SyncMode::LockMissing,
+            &[],
+            ConfigWrite::Keep,
+            BuildOrigin::AutoBuild,
+        )?;
         Ok(cached)
     }
 }

@@ -194,8 +194,20 @@ pub struct DoctorReport {
     pub cached: bool,
     /// Whether `auto_build` is enabled in the global config.
     pub auto_build: bool,
+    /// Active Nix flake `devShell` reference, if configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flake_dev_shell: Option<String>,
     /// Registered backend names.
     pub backends: Vec<String>,
+}
+
+/// Whether build-time `shellHook` env capture should run for a flake `devShell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellHookMode {
+    /// Do not execute `shellHook`.
+    Skip,
+    /// Run `shellHook` once at build time and capture its exported env diff.
+    Capture,
 }
 
 /// Target scope for `malm use` and `malm remove`.

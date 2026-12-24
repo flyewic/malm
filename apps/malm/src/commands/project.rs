@@ -31,10 +31,50 @@ pub(super) enum TypesAction {
     Setup,
 }
 
-pub(super) fn cmd_init(format: InitFormat, ctx: &CommandContext<'_>) -> Result<ExitCode> {
-    let (filename, template) = match format {
-        InitFormat::Luau => (SCRIPT_FILENAME, STARTER_LUAU),
-        InitFormat::Toml => (
+pub(super) fn cmd_init(
+    format: InitFormat,
+    flake: Option<&str>,
+    ctx: &CommandContext<'_>,
+) -> Result<ExitCode> {
+    if let Some(raw_ref) = flake
+        && !malm_core::config::is_safe_flake_ref(raw_ref.trim())
+    {
+        return Err(AppError::msg(format!(
+            "invalid Nix flake reference `{raw_ref}`"
+        )));
+    }
+    let (filename, template): (&str, String) = match (format, flake) {
+        (InitFormat::Luau, Some(dev_shell)) => {
+            let dev_shell = dev_shell.trim();
+            (
+                SCRIPT_FILENAME,
+                format!(
+                    "--!strict\nlocal malm = require(\"@malm\")\n\nmalm.use_flake(\"{dev_shell}\")\n\n-- malm.add_tool(\"ripgrep\", \"15.2\")\n-- malm.set_env(\"RUST_LOG\", \"info\")\n"
+                ),
+            )
+        }
+        (InitFormat::Luau, None) => (SCRIPT_FILENAME, STARTER_LUAU.to_owned()),
+        (InitFormat::Toml, Some(dev_shell)) => {
+            let dev_shell = dev_shell.trim();
+            (
+                CONFIG_FILENAME,
+                format!(
+                    "\
+[flake]
+dev_shell = \"{dev_shell}\"
+# watch = [\"rust-toolchain.toml\"]
+# shell_hook = false
+
+# [tools]
+# ripgrep = \"15.2\"
+
+# [env]
+# RUST_LOG = \"info\"
+"
+                ),
+            )
+        }
+        (InitFormat::Toml, None) => (
             CONFIG_FILENAME,
             "\
 # [settings]
@@ -56,7 +96,8 @@ pub(super) fn cmd_init(format: InitFormat, ctx: &CommandContext<'_>) -> Result<E
 # [tasks.hello]
 # desc = \"Example task\"
 # run = \"echo hello\"
-",
+"
+            .to_owned(),
         ),
     };
     let cwd = current_dir()?;

@@ -8,7 +8,8 @@ use std::sync::OnceLock;
 
 use log::warn;
 use malm_core::config::{
-    CONFIG_FILENAME, ConfigFile, LOCKFILE_FILENAME, ResolvedConfig, SCRIPT_FILENAME,
+    CONFIG_FILENAME, ConfigFile, FLAKE_FILENAME, FLAKE_LOCK_FILENAME, LOCKFILE_FILENAME,
+    ResolvedConfig, SCRIPT_FILENAME,
 };
 use malm_core::lockfile::{Lockfile, PackageKind};
 use malm_script::{HostContext, eval_malm_luau};
@@ -22,16 +23,20 @@ const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 /// Raw unparsed config + lockfile bytes collected during fast-path discovery.
 #[derive(Debug, Clone)]
 pub struct RawLayer {
-    /// Path to `malm.toml` (or global `config.toml`).
+    /// Path to `malm.toml`, `malm.luau`, global `config.toml`, or auto-detected `flake.nix`.
     pub config_path: PathBuf,
-    /// Raw bytes of the config file.
+    /// Raw bytes of the config file (or synthetic TOML for auto-detected `flake.nix`).
     pub config_bytes: Vec<u8>,
     /// Expected path to the paired `malm.lock`.
     pub lock_path: PathBuf,
     /// Raw bytes of `malm.lock` if it exists.
     pub lock_bytes: Option<Vec<u8>>,
+    /// Sibling files (e.g. `flake.nix`, `flake.lock`) hashed into `env_key` for cache invalidation.
+    pub extra_files: Vec<(PathBuf, Vec<u8>)>,
     /// Whether this is the user's global config.
     pub is_global: bool,
+    /// Whether this layer was synthesized from a bare `flake.nix` via global `auto_flake = true`.
+    pub is_auto_flake: bool,
 }
 
 /// Fast-path discovery result that hashes raw bytes without parsing TOML.
@@ -46,11 +51,15 @@ pub struct RawDiscovered {
 impl RawDiscovered {
     /// Wraps `layers` and computes their key.
     pub fn new(layers: Vec<RawLayer>) -> Self {
-        let env_key = hash_layers(
-            layers
-                .iter()
-                .map(|l| (&l.config_path, &l.config_bytes, &l.lock_path, &l.lock_bytes)),
-        );
+        let env_key = hash_layers(layers.iter().map(|l| {
+            (
+                &l.config_path,
+                &l.config_bytes,
+                &l.lock_path,
+                &l.lock_bytes,
+                &l.extra_files,
+            )
+        }));
         Self { layers, env_key }
     }
 
@@ -123,7 +132,9 @@ impl RawDiscovered {
                 lock_path: raw.lock_path,
                 lock_bytes: raw.lock_bytes,
                 lockfile,
+                extra_files: raw.extra_files,
                 is_global: raw.is_global,
+                is_auto_flake: raw.is_auto_flake,
             });
         }
 
@@ -165,8 +176,12 @@ pub struct DiscoveredLayer {
     pub lock_bytes: Option<Vec<u8>>,
     /// Parsed lockfile if it exists.
     pub lockfile: Option<Lockfile>,
+    /// Sibling files (e.g. `flake.nix`, `flake.lock`) hashed into `env_key`.
+    pub extra_files: Vec<(PathBuf, Vec<u8>)>,
     /// Whether this is the user's global config.
     pub is_global: bool,
+    /// Whether this layer was synthesized from a bare `flake.nix` via global `auto_flake = true`.
+    pub is_auto_flake: bool,
 }
 
 impl DiscoveredLayer {
@@ -198,11 +213,15 @@ impl DiscoveredEnv {
 
     /// Recomputes `env_key` from the current layer bytes (e.g. after updating a lockfile).
     pub fn recompute_key(&mut self) {
-        self.env_key = hash_layers(
-            self.layers
-                .iter()
-                .map(|l| (&l.config_path, &l.config_bytes, &l.lock_path, &l.lock_bytes)),
-        );
+        self.env_key = hash_layers(self.layers.iter().map(|l| {
+            (
+                &l.config_path,
+                &l.config_bytes,
+                &l.lock_path,
+                &l.lock_bytes,
+                &l.extra_files,
+            )
+        }));
     }
 }
 
@@ -252,10 +271,64 @@ pub fn discover_raw(paths: &MalmPaths, cwd: &Path) -> Result<RawDiscovered, Engi
     discover_raw_with_global(global, cwd)
 }
 
+/// Synthetic TOML used when global `auto_flake = true` discovers a bare `flake.nix` directory.
+const AUTO_FLAKE_CONFIG_TOML: &[u8] = b"[flake]\ndev_shell = \".#default\"\n";
+
+/// Finds the nearest trusted project config (`malm.luau` > `malm.toml`) or bare `flake.nix`
+/// (preferring project configs in the same directory or closer to `cwd`).
+///
+/// Mirrors the precedence of [`discover_raw_with_global`] when `auto_flake = true`.
+pub fn find_nearest_project_or_flake(cwd: &Path) -> Option<PathBuf> {
+    let mut cursor = Some(cwd);
+    while let Some(dir) = cursor {
+        if is_trusted_dir(dir) {
+            let script = dir.join(SCRIPT_FILENAME);
+            if is_trusted_file(&script) {
+                return Some(script);
+            }
+            let toml = dir.join(CONFIG_FILENAME);
+            if is_trusted_file(&toml) {
+                return Some(toml);
+            }
+            let flake = dir.join(FLAKE_FILENAME);
+            if is_trusted_file(&flake) {
+                return Some(flake);
+            }
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
+fn global_auto_flake_enabled(global: Option<&RawLayer>) -> bool {
+    let Some(layer) = global else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&layer.config_bytes) else {
+        return false;
+    };
+    let Ok(cfg) = ConfigFile::from_toml_str(text) else {
+        return false;
+    };
+    cfg.settings.auto_flake.unwrap_or(false)
+}
+
+fn read_sibling_flake_files(dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, EngineError> {
+    let mut files = Vec::new();
+    for name in [FLAKE_FILENAME, FLAKE_LOCK_FILENAME] {
+        let path = dir.join(name);
+        if let Some(bytes) = read_trusted_in_dir(&path, dir)? {
+            files.push((path, bytes));
+        }
+    }
+    Ok(files)
+}
+
 pub(crate) fn discover_raw_with_global(
     global: Option<RawLayer>,
     cwd: &Path,
 ) -> Result<RawDiscovered, EngineError> {
+    let auto_flake = global_auto_flake_enabled(global.as_ref());
     let mut layers = Vec::new();
     if let Some(layer) = global {
         layers.push(layer);
@@ -265,6 +338,8 @@ pub(crate) fn discover_raw_with_global(
     // Within a single directory, push `malm.luau` before `malm.toml` so after reversing,
     // `malm.toml` applies first and `malm.luau` overlays on top.
     let mut ancestors = Vec::new();
+    let mut found_project_config = false;
+    let mut found_auto_flake = false;
     let mut cursor = Some(cwd);
     while let Some(dir) = cursor {
         let lock_path = dir.join(LOCKFILE_FILENAME);
@@ -274,14 +349,18 @@ pub(crate) fn discover_raw_with_global(
         let toml_bytes = read_trusted_in_dir(&toml_path, dir)?;
 
         if script_bytes.is_some() || toml_bytes.is_some() {
+            found_project_config = true;
             let lock_bytes = read_trusted_file(&lock_path)?;
+            let extra_files = read_sibling_flake_files(dir)?;
             if let Some(config_bytes) = script_bytes {
                 ancestors.push(RawLayer {
                     config_path: script_path,
                     config_bytes,
                     lock_path: lock_path.clone(),
                     lock_bytes: lock_bytes.clone(),
+                    extra_files: extra_files.clone(),
                     is_global: false,
+                    is_auto_flake: false,
                 });
             }
             if let Some(config_bytes) = toml_bytes {
@@ -290,7 +369,28 @@ pub(crate) fn discover_raw_with_global(
                     config_bytes,
                     lock_path,
                     lock_bytes,
+                    extra_files,
                     is_global: false,
+                    is_auto_flake: false,
+                });
+            }
+        } else if auto_flake && !found_project_config && !found_auto_flake {
+            let flake_path = dir.join(FLAKE_FILENAME);
+            if let Some(flake_bytes) = read_trusted_in_dir(&flake_path, dir)? {
+                found_auto_flake = true;
+                let mut extra_files = vec![(flake_path.clone(), flake_bytes)];
+                let flake_lock_path = dir.join(FLAKE_LOCK_FILENAME);
+                if let Some(lock_bytes) = read_trusted_in_dir(&flake_lock_path, dir)? {
+                    extra_files.push((flake_lock_path, lock_bytes));
+                }
+                ancestors.push(RawLayer {
+                    config_path: flake_path,
+                    config_bytes: AUTO_FLAKE_CONFIG_TOML.to_vec(),
+                    lock_path,
+                    lock_bytes: None,
+                    extra_files,
+                    is_global: false,
+                    is_auto_flake: true,
                 });
             }
         }
@@ -330,7 +430,9 @@ fn read_layer(config_path: PathBuf, lock_path: PathBuf) -> Result<Option<RawLaye
         config_bytes,
         lock_path,
         lock_bytes,
+        extra_files: Vec::new(),
         is_global: false,
+        is_auto_flake: false,
     }))
 }
 
@@ -557,15 +659,24 @@ fn read_open_limited(
     }
 }
 
-type LayerBytes<'a> = (&'a PathBuf, &'a Vec<u8>, &'a PathBuf, &'a Option<Vec<u8>>);
+type LayerBytes<'a> = (
+    &'a PathBuf,
+    &'a Vec<u8>,
+    &'a PathBuf,
+    &'a Option<Vec<u8>>,
+    &'a Vec<(PathBuf, Vec<u8>)>,
+);
 
 fn hash_layers<'a>(layers: impl Iterator<Item = LayerBytes<'a>>) -> String {
     let mut hasher = blake3::Hasher::new();
     feed_host_header(&mut hasher);
-    for (config_path, config_bytes, lock_path, lock_bytes) in layers {
+    for (config_path, config_bytes, lock_path, lock_bytes, extra_files) in layers {
         feed_file(&mut hasher, config_path, config_bytes);
         if let Some(bytes) = lock_bytes {
             feed_file(&mut hasher, lock_path, bytes);
+        }
+        for (extra_path, extra_bytes) in extra_files {
+            feed_file(&mut hasher, extra_path, extra_bytes);
         }
     }
     hasher.finalize().to_hex().to_string()

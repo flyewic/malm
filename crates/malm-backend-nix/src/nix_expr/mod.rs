@@ -11,9 +11,12 @@ use std::path::{Path, PathBuf};
 use malm_backend::BackendError;
 use malm_core::lockfile::PackageKind;
 
-pub use dev_env::extract_dev_env_patch;
+pub use dev_env::{
+    extract_dev_env_patch, extract_flake_dev_shell_patch, is_devshell_prepend_var,
+    is_ignored_devshell_var, is_store_only_prepend_var,
+};
 pub use locked_ref::{NixLockedRef, NixPlatformRef};
-pub(crate) use validate::{escape_nix_string, is_relative_flake_url};
+pub(crate) use validate::{escape_nix_string, is_relative_flake_url, is_safe_store_subpath};
 pub use validate::{validate_commit, validate_flake_url, validate_store_path, validate_system};
 
 /// Generates a Nix expression that combines all packages with `symlinkJoin`.

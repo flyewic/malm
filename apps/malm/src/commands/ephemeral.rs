@@ -10,28 +10,62 @@ use std::process::{Command as ProcessCommand, ExitCode};
 
 use malm_core::env::{EnvLookup, EnvMutation, EnvPatch, compute_transition};
 use malm_core::lockfile::PackageKind;
+use malm_engine::ShellHookMode;
 
-use super::{CommandContext, parse_specs};
+use super::{Command, CommandContext, current_dir, parse_specs};
+use crate::cli::EphemeralArgs;
 use crate::output::{AppError, Result, engine_err_to_report, with_spinner};
 
-pub(super) fn cmd_ephemeral(
+impl Command for EphemeralArgs {
+    fn execute(&self, ctx: &CommandContext<'_>) -> Result<ExitCode> {
+        run_ephemeral(ctx, self, None)
+    }
+}
+
+pub(super) fn run_ephemeral(
     ctx: &CommandContext<'_>,
-    specs: &[String],
-    pkg_kind: PackageKind,
-    backend: Option<&str>,
+    args: &EphemeralArgs,
     cmd: Option<&[OsString]>,
 ) -> Result<ExitCode> {
-    let parsed = parse_specs(specs)?;
+    let parsed = if args.specs.is_empty() {
+        Vec::new()
+    } else {
+        parse_specs(&args.specs)?
+    };
+    let pkg_kind = if args.lib {
+        PackageKind::Library
+    } else {
+        PackageKind::Tool
+    };
+    let shell_hook = if args.shell_hook {
+        ShellHookMode::Capture
+    } else {
+        ShellHookMode::Skip
+    };
+    let cwd = current_dir()?;
     let patch = with_spinner(ctx.mode, "preparing ephemeral environment...", || {
-        ctx.engine.ephemeral_env(&parsed, pkg_kind, backend)
+        let mut merged = EnvPatch::default();
+        if let Some(dev_shell) = args.flake.as_deref() {
+            let flake_patch = ctx
+                .engine
+                .ephemeral_flake_env(&cwd, dev_shell, shell_hook)?;
+            merged.merge(flake_patch);
+        }
+        if !parsed.is_empty() {
+            let pkg_patch = ctx
+                .engine
+                .ephemeral_env(&parsed, pkg_kind, args.backend.as_deref())?;
+            merged.merge(pkg_patch);
+        }
+        Ok(merged)
     })
     .map_err(engine_err_to_report)?;
 
     if let Some(command_line) = cmd {
-        let (program, args) = command_line
+        let (program, cmd_args) = command_line
             .split_first()
             .ok_or_else(|| AppError::msg("missing command after `--`"))?;
-        run_with_patch(program, args, &patch)
+        run_with_patch(program, cmd_args, &patch)
     } else {
         let shell_bin = env::var_os("SHELL")
             .filter(|s| !s.is_empty())

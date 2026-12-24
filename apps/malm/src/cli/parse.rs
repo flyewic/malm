@@ -3,12 +3,12 @@
 use std::ffi::OsString;
 
 use super::help::{
-    CHECK_HELP, DOCTOR_HELP, HELP_HELP, INIT_HELP, INSTALL_HELP, LIST_HELP, MAIN_HELP, SEARCH_HELP,
-    SHELL_HELP, TASKS_HELP, TYPES_HELP, USE_HELP, VERSION, VERSIONS_HELP,
+    CHECK_HELP, DOCTOR_HELP, HELP_HELP, INSTALL_HELP, LIST_HELP, MAIN_HELP, SEARCH_HELP,
+    TASKS_HELP, TYPES_HELP, USE_HELP, VERSION, VERSIONS_HELP,
 };
 use super::subcommands::{
-    parse_cache, parse_clean, parse_complete, parse_explain, parse_hook_env, parse_remove,
-    parse_run, parse_shell_pos, parse_update, parse_validate, parse_x,
+    parse_cache, parse_clean, parse_complete, parse_explain, parse_hook_env, parse_init,
+    parse_remove, parse_run, parse_shell, parse_shell_pos, parse_update, parse_validate, parse_x,
 };
 use super::types::{Cli, Commands, ParseOutcome};
 use crate::output::{AppError, Result};
@@ -130,7 +130,7 @@ fn parse_subcommand<I: Iterator<Item = OsString>>(
     it: &mut ArgIter<I>,
 ) -> Result<SubOutcome> {
     match name {
-        "init" => parse_flag_cmd(it, INIT_HELP, &["--luau"], |luau| Commands::Init { luau }),
+        "init" => parse_init(it),
         "install" => parse_no_args(it, INSTALL_HELP, Commands::Install),
         "list" | "ls" => parse_no_args(it, LIST_HELP, Commands::List),
         "help" => parse_help(it),
@@ -155,13 +155,7 @@ fn parse_subcommand<I: Iterator<Item = OsString>>(
         }),
         "remove" => parse_remove(it),
         "update" => parse_update(it),
-        "shell" => parse_specs_cmd(it, "shell", SHELL_HELP, false, |specs, lib, backend, _| {
-            Commands::Shell {
-                specs,
-                lib,
-                backend,
-            }
-        }),
+        "shell" => parse_shell(it),
         "x" => parse_x(it),
         "search" => parse_backend_arg(
             it,

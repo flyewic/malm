@@ -23,6 +23,12 @@ pub const SCRIPT_FILENAME: &str = "malm.luau";
 /// Project lockfile filename paired with `malm.toml` / `malm.luau`.
 pub const LOCKFILE_FILENAME: &str = "malm.lock";
 
+/// Nix flake filename discovered for `[flake]` cache invalidation and optional `auto_flake`.
+pub const FLAKE_FILENAME: &str = "flake.nix";
+
+/// Nix flake lockfile filename hashed alongside `flake.nix` for cache invalidation.
+pub const FLAKE_LOCK_FILENAME: &str = "flake.lock";
+
 /// Errors returned when parsing or validating a config file.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -79,6 +85,9 @@ pub enum ConfigError {
         /// Why the entry is invalid.
         reason: String,
     },
+    /// Invalid `[flake]` configuration block.
+    #[error("invalid [flake] config: {0}")]
+    InvalidFlake(String),
 }
 
 /// Environment variables that cannot be set via `[env]` in `malm.toml` to prevent
@@ -150,6 +159,53 @@ pub struct Settings {
     /// Optional custom Nixhub v2 base URL (global `config.toml` only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nixhub_url: Option<String>,
+    /// Detect bare `flake.nix` directories without `malm.toml`/`malm.luau` (global `config.toml` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_flake: Option<bool>,
+    /// Allow `[flake].shell_hook = true` during `auto_build` on `cd` (global `config.toml` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_shell_hook: Option<bool>,
+}
+
+/// Optional `[flake]` section importing a Nix flake `devShell` as the base environment.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FlakeConfig {
+    /// Nix flake devShell reference (e.g. `".#default"`, `"."`, `"github:org/repo#dev"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev_shell: Option<String>,
+    /// Extra project-relative files hashed into `env_key` for cache invalidation.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub watch: Vec<String>,
+    /// Evaluate `shellHook` once at build time and capture its exported env diff (default: `false`).
+    #[serde(skip_serializing_if = "is_false")]
+    pub shell_hook: bool,
+}
+
+impl FlakeConfig {
+    /// Returns `true` if no `[flake]` fields are configured.
+    pub fn is_empty(&self) -> bool {
+        self.dev_shell.is_none() && self.watch.is_empty() && !self.shell_hook
+    }
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Validated `[flake]` configuration after merging config layers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedFlakeConfig {
+    /// Validated Nix flake devShell reference (e.g. `".#default"`).
+    pub dev_shell: String,
+    /// Validated project-relative extra watch paths.
+    pub watch: Vec<String>,
+    /// Whether build-time `shellHook` env capture was requested.
+    pub shell_hook: bool,
 }
 
 /// A tool or library entry in `malm.toml`.
@@ -241,6 +297,9 @@ pub struct ConfigFile {
     /// Global or project settings.
     #[serde(skip_serializing_if = "is_default_settings")]
     pub settings: Settings,
+    /// Optional Nix flake `devShell` base environment.
+    #[serde(skip_serializing_if = "FlakeConfig::is_empty")]
+    pub flake: FlakeConfig,
     /// CLI binaries and toolchains exposed on `PATH`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, ToolSpec>,
@@ -266,6 +325,8 @@ fn is_default_settings(settings: &Settings) -> bool {
         && settings.auto_build.is_none()
         && settings.default_task.is_none()
         && settings.nixhub_url.is_none()
+        && settings.auto_flake.is_none()
+        && settings.allow_shell_hook.is_none()
 }
 
 impl ConfigFile {
@@ -328,6 +389,12 @@ pub struct ResolvedConfig {
     pub default_task: Option<String>,
     /// Optional custom Nixhub v2 base URL (from global config only).
     pub nixhub_url: Option<String>,
+    /// Detect bare `flake.nix` directories without `malm.toml`/`malm.luau` (from global config only).
+    pub auto_flake: bool,
+    /// Allow `[flake].shell_hook = true` during `auto_build` on `cd` (from global config only).
+    pub allow_shell_hook: bool,
+    /// Optional Nix flake `devShell` base environment.
+    pub flake: Option<ResolvedFlakeConfig>,
     /// Resolved automatic cleanup policy (from global config only).
     pub gc: ResolvedGcConfig,
     /// Resolved shared build-cache configuration (from global config only).
@@ -345,6 +412,9 @@ impl Default for ResolvedConfig {
             tasks: BTreeMap::new(),
             default_task: None,
             nixhub_url: None,
+            auto_flake: false,
+            allow_shell_hook: false,
+            flake: None,
             gc: ResolvedGcConfig::default(),
             cache: ResolvedCacheConfig::default(),
         }
@@ -352,8 +422,8 @@ impl Default for ResolvedConfig {
 }
 
 impl ResolvedConfig {
-    /// Applies the user's global config layer on top of `self` (honoring `auto_build`, `[gc]`, and
-    /// `[cache]`).
+    /// Applies the user's global config layer on top of `self` (honoring `auto_build`,
+    /// `auto_flake`, `allow_shell_hook`, `[gc]`, and `[cache]`).
     ///
     /// # Errors
     ///
@@ -362,6 +432,12 @@ impl ResolvedConfig {
     pub fn apply_global_layer(&mut self, layer: &ConfigFile) -> Result<(), ConfigError> {
         if let Some(auto_build) = layer.settings.auto_build {
             self.auto_build = auto_build;
+        }
+        if let Some(auto_flake) = layer.settings.auto_flake {
+            self.auto_flake = auto_flake;
+        }
+        if let Some(allow_shell_hook) = layer.settings.allow_shell_hook {
+            self.allow_shell_hook = allow_shell_hook;
         }
         if let Some(ref raw_url) = layer.settings.nixhub_url {
             let Some(normalized) = normalize_https_url(raw_url) else {
@@ -376,8 +452,9 @@ impl ResolvedConfig {
 
     /// Applies a project config layer on top of `self`.
     ///
-    /// Security: `auto_build`, `[gc]`, and `[cache]` are ignored so an untrusted project
-    /// `malm.toml` cannot force automatic builds, GC, or compiler wrapper redirects on `cd`.
+    /// Security: `auto_build`, `auto_flake`, `allow_shell_hook`, `[gc]`, and `[cache]` are ignored
+    /// so an untrusted project `malm.toml` cannot force automatic builds, GC, or compiler wrapper
+    /// redirects on `cd`.
     ///
     /// # Errors
     ///
@@ -385,6 +462,9 @@ impl ResolvedConfig {
     pub fn apply_project_layer(&mut self, layer: &ConfigFile) -> Result<(), ConfigError> {
         if let Some(ref backend) = layer.settings.default_backend {
             self.default_backend.clone_from(backend);
+        }
+        if !layer.flake.is_empty() {
+            self.flake = Some(resolve_flake(&layer.flake)?);
         }
         for (name, spec) in &layer.tools {
             self.tools.insert(
@@ -458,10 +538,11 @@ impl ResolvedConfig {
         Ok(resolved)
     }
 
-    /// Returns `true` if the resolved config declares no tools, libraries, env vars, or shared
-    /// caches.
+    /// Returns `true` if the resolved config declares no flake devShell, tools, libraries, env
+    /// vars, or shared caches.
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
+        self.flake.is_none()
+            && self.tools.is_empty()
             && self.libraries.is_empty()
             && self.env.is_empty()
             && !self.cache.is_enabled()
@@ -484,7 +565,9 @@ pub fn normalize_https_url(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-fn is_safe_flake_ref(raw: &str) -> bool {
+/// Returns `true` if `raw` is a syntactically safe Nix flake reference (no leading `-`,
+/// whitespace, quotes, shell/Nix interpolation, or control characters).
+pub fn is_safe_flake_ref(raw: &str) -> bool {
     !raw.is_empty()
         && !raw.starts_with('-')
         && !raw.contains("${")
@@ -493,6 +576,46 @@ fn is_safe_flake_ref(raw: &str) -> bool {
                 && !b.is_ascii_whitespace()
                 && !matches!(b, b'"' | b'\\' | b'\'' | b'`')
         })
+}
+
+fn is_safe_watch_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        return false;
+    }
+    trimmed.split(['/', '\\']).all(|comp| comp != "..")
+}
+
+fn resolve_flake(flake: &FlakeConfig) -> Result<ResolvedFlakeConfig, ConfigError> {
+    let Some(raw_ref) = flake.dev_shell.as_deref() else {
+        return Err(ConfigError::InvalidFlake(
+            "`[flake]` requires `dev_shell` (e.g. `dev_shell = \".#default\"`)".to_owned(),
+        ));
+    };
+    let dev_shell = raw_ref.trim();
+    if !is_safe_flake_ref(dev_shell) {
+        return Err(ConfigError::InvalidFlake(format!(
+            "invalid Nix flake reference `{raw_ref}`"
+        )));
+    }
+    let mut watch = Vec::with_capacity(flake.watch.len());
+    for entry in &flake.watch {
+        if !is_safe_watch_path(entry) {
+            return Err(ConfigError::InvalidFlake(format!(
+                "invalid watch path `{entry}` (must be a project-relative path without `..`)"
+            )));
+        }
+        watch.push(entry.trim().to_owned());
+    }
+    Ok(ResolvedFlakeConfig {
+        dev_shell: dev_shell.to_owned(),
+        watch,
+        shell_hook: flake.shell_hook,
+    })
 }
 
 fn resolve_one(
@@ -762,5 +885,61 @@ dev-rust = { flake = ".#dev-rust" }
         let merged_gc = ResolvedConfig::merge(None, &[project_gc]).unwrap();
         assert!(!merged_gc.gc.enabled);
         assert_eq!(merged_gc.gc.older_than, None);
+    }
+
+    #[test]
+    fn resolves_flake_devshell_and_enforces_global_only_settings() {
+        let global = ConfigFile::from_toml_str(
+            "\
+[settings]
+auto_flake = true
+allow_shell_hook = true
+",
+        )
+        .unwrap();
+        let project = ConfigFile::from_toml_str(
+            r#"
+[settings]
+auto_flake = false
+allow_shell_hook = false
+
+[flake]
+dev_shell = ".#default"
+watch = ["rust-toolchain.toml", "nix/package.nix"]
+shell_hook = true
+"#,
+        )
+        .unwrap();
+
+        let merged = ResolvedConfig::merge(Some(&global), &[project]).unwrap();
+        assert!(merged.auto_flake);
+        assert!(merged.allow_shell_hook);
+        assert!(!merged.is_empty());
+        let flake = merged.flake.unwrap();
+        assert_eq!(flake.dev_shell, ".#default");
+        assert_eq!(flake.watch, ["rust-toolchain.toml", "nix/package.nix"]);
+        assert!(flake.shell_hook);
+
+        // Project layer cannot enable global-only auto_flake or allow_shell_hook.
+        let untrusted =
+            ConfigFile::from_toml_str("[settings]\nauto_flake = true\nallow_shell_hook = true\n")
+                .unwrap();
+        let merged_untrusted = ResolvedConfig::merge(None, &[untrusted]).unwrap();
+        assert!(!merged_untrusted.auto_flake);
+        assert!(!merged_untrusted.allow_shell_hook);
+
+        // Reject missing dev_shell, unsafe flake ref, and traversal/absolute watch paths.
+        for bad in [
+            "[flake]\nwatch = [\"rust-toolchain.toml\"]\n",
+            "[flake]\ndev_shell = \"--impure\"\n",
+            "[flake]\ndev_shell = \".#default\"\nwatch = [\"../secret\"]\n",
+            "[flake]\ndev_shell = \".#default\"\nwatch = [\"/etc/passwd\"]\n",
+        ] {
+            let cfg = ConfigFile::from_toml_str(bad).unwrap();
+            assert!(
+                ResolvedConfig::merge(None, &[cfg]).is_err(),
+                "expected rejection for:\n{bad}"
+            );
+        }
     }
 }

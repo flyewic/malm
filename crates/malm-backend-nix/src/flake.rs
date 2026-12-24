@@ -10,7 +10,37 @@ use crate::nix_expr::{
     escape_nix_string, is_relative_flake_url, nix_attr_access, validate_flake_url, validate_system,
 };
 use crate::nixhub::OutputRecord;
-use crate::realize::resolve_executable;
+use crate::realize::{resolve_executable, run_nix_print_dev_env_installable};
+
+/// Pluggable runner for `nix print-dev-env --json --profile <link> <installable>`.
+pub trait FlakeDevShellRunner: Send + Sync {
+    /// Captures the `nix print-dev-env --json` payload for `installable` and pins `profile_link`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if `nix print-dev-env` fails.
+    fn print_dev_env(
+        &self,
+        installable: &str,
+        profile_link: &Path,
+        cwd: Option<&Path>,
+    ) -> Result<Vec<u8>, BackendError>;
+}
+
+/// Default [`FlakeDevShellRunner`] backed by the local `nix` binary.
+#[derive(Debug, Default)]
+pub struct LocalFlakeDevShellRunner;
+
+impl FlakeDevShellRunner for LocalFlakeDevShellRunner {
+    fn print_dev_env(
+        &self,
+        installable: &str,
+        profile_link: &Path,
+        cwd: Option<&Path>,
+    ) -> Result<Vec<u8>, BackendError> {
+        run_nix_print_dev_env_installable(installable, profile_link, cwd)
+    }
+}
 
 /// Resolved output of a Nix flake reference (`nixpkgs#nixfmt`, `.#dev-rust`, etc.).
 #[derive(Debug, Clone, PartialEq, Eq)]

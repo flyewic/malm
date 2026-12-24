@@ -52,7 +52,11 @@ struct CachedEnvHeader {
     version: u32,
     env_key: String,
     #[serde(default)]
+    patch_hash: String,
+    #[serde(default)]
     gc_roots: Vec<PathBuf>,
+    #[serde(default)]
+    watch_digests: Vec<(PathBuf, String)>,
 }
 
 /// A cached realized environment stored under `<cache_dir>/envs/<env_key>.json`.
@@ -63,6 +67,10 @@ pub struct CachedEnv {
     pub version: u32,
     /// Deterministic `blake3` environment key.
     pub env_key: String,
+    /// Deterministic `blake3` digest of `patch` (used as `__MALM_HASH` so in-place rebuilds
+    /// under the same `env_key` trigger re-activation on the next prompt).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub patch_hash: String,
     /// Origin metadata for granular cleanup (repo paths or ephemeral package list).
     #[serde(default)]
     pub source: EnvSource,
@@ -71,6 +79,71 @@ pub struct CachedEnv {
     /// GC root symlinks or paths that must still resolve for this cache entry to be valid.
     #[serde(default)]
     pub gc_roots: Vec<PathBuf>,
+    /// Extra watched files (`[flake].watch`) and their `blake3` hex digests at build time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watch_digests: Vec<(PathBuf, String)>,
+}
+
+impl CachedEnv {
+    /// Computes the 64-hex-char `blake3` digest of `patch`.
+    pub fn compute_patch_hash(env_key: &str, patch: &EnvPatch) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(env_key.as_bytes());
+        hasher.update(b"\0");
+        if let Ok(bytes) = serde_json::to_vec(patch) {
+            hasher.update(&bytes);
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
+    /// Returns the active shell marker (`__MALM_HASH`) for this cached environment.
+    pub fn active_marker(&self) -> &str {
+        if self.patch_hash.is_empty() {
+            &self.env_key
+        } else {
+            &self.patch_hash
+        }
+    }
+}
+
+/// Maximum bytes hashed for a `[flake].watch` file (prevents OOM/hang on huge files or devices).
+const MAX_WATCH_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Computes the digest token for a watched regular file (`"missing"` if absent, non-regular,
+/// symlink, unreadable, or exceeding [`MAX_WATCH_FILE_BYTES`]).
+///
+/// Checks `symlink_metadata` before opening and `file.metadata` after opening so FIFOs, devices,
+/// and symlinks cannot hang or escape the project root.
+pub fn watch_file_digest(path: &Path) -> String {
+    let Ok(link_meta) = fs::symlink_metadata(path) else {
+        return "missing".to_owned();
+    };
+    if !link_meta.is_file() || link_meta.len() > MAX_WATCH_FILE_BYTES {
+        return "invalid".to_owned();
+    }
+    let Ok(file) = File::open(path) else {
+        return "missing".to_owned();
+    };
+    let Ok(open_meta) = file.metadata() else {
+        return "invalid".to_owned();
+    };
+    if !open_meta.is_file() || open_meta.len() > MAX_WATCH_FILE_BYTES {
+        return "invalid".to_owned();
+    }
+    let mut limited = file.take(MAX_WATCH_FILE_BYTES.saturating_add(1));
+    let mut buf = Vec::new();
+    match limited.read_to_end(&mut buf) {
+        Ok(_) if u64::try_from(buf.len()).is_ok_and(|n| n <= MAX_WATCH_FILE_BYTES) => {
+            blake3::hash(&buf).to_hex().to_string()
+        }
+        _ => "invalid".to_owned(),
+    }
+}
+
+fn watch_digests_match(digests: &[(PathBuf, String)]) -> bool {
+    digests
+        .iter()
+        .all(|(path, expected)| watch_file_digest(path) == *expected)
 }
 
 /// Per-path retention override with `~` expanded to an absolute path.
@@ -209,41 +282,49 @@ impl EnvCache {
         self.envs_dir.join(format!("{env_key}.json"))
     }
 
-    /// Fast check for no-op prompts: verifies schema, key, and GC roots without deserializing
-    /// `EnvPatch` or `EnvSource`.
+    /// Fast check for no-op prompts: verifies schema, key, GC roots, and watched files without
+    /// deserializing `EnvPatch` or `EnvSource`, returning the active marker (`patch_hash` or
+    /// `env_key`) when valid.
     #[expect(
         clippy::verbose_file_reads,
         reason = "reuse open file descriptor to check mtime without an extra stat"
     )]
-    pub fn is_valid(&self, env_key: &str) -> bool {
+    pub fn valid_marker(&self, env_key: &str) -> Option<String> {
         let path = self.entry_path(env_key);
-        let Ok(mut file) = File::open(&path) else {
-            return false;
-        };
+        let mut file = File::open(&path).ok()?;
         let meta = file.metadata().ok();
         let cap = meta
             .as_ref()
             .and_then(|m| usize::try_from(m.len()).ok())
             .unwrap_or(0);
         let mut bytes = Vec::with_capacity(cap);
-        if file.read_to_end(&mut bytes).is_err() {
-            return false;
-        }
-        let Ok(header) = serde_json::from_slice::<CachedEnvHeader>(&bytes) else {
-            return false;
-        };
+        file.read_to_end(&mut bytes).ok()?;
+        let header = serde_json::from_slice::<CachedEnvHeader>(&bytes).ok()?;
         if header.version != CACHE_SCHEMA_VERSION || header.env_key != env_key {
-            return false;
+            return None;
         }
         if header
             .gc_roots
             .iter()
             .any(|root| fs::metadata(root).is_err())
         {
-            return false;
+            return None;
+        }
+        if !watch_digests_match(&header.watch_digests) {
+            return None;
         }
         maybe_touch_mtime(&path, meta.as_ref());
-        true
+        if header.patch_hash.is_empty() {
+            Some(header.env_key)
+        } else {
+            Some(header.patch_hash)
+        }
+    }
+
+    /// Fast check for no-op prompts: verifies schema, key, GC roots, and watched files without
+    /// deserializing `EnvPatch` or `EnvSource`.
+    pub fn is_valid(&self, env_key: &str) -> bool {
+        self.valid_marker(env_key).is_some()
     }
 
     /// Loads a cached environment if it exists, matches the current schema, and all GC roots resolve.
@@ -272,6 +353,9 @@ impl EnvCache {
             if fs::metadata(root).is_err() {
                 return None;
             }
+        }
+        if !watch_digests_match(&cached.watch_digests) {
+            return None;
         }
         maybe_touch_mtime(&path, meta.as_ref());
         Some(cached)
@@ -523,6 +607,7 @@ fn evaluate_env_entry(
             path,
             &cached.env_key,
             config_paths,
+            &cached.watch_digests,
             label,
             stale_cache,
             opts,
@@ -578,6 +663,7 @@ fn evaluate_project_entry(
     path: &Path,
     env_key: &str,
     config_paths: &[PathBuf],
+    watch_digests: &[(PathBuf, String)],
     label: String,
     stale_cache: &mut StaleDiscoveryCache<'_>,
     opts: &CleanOptions,
@@ -610,7 +696,10 @@ fn evaluate_project_entry(
             reason: "matched --repo".to_owned(),
         };
     }
-    if opts.stale && is_project_stale(stale_cache, config_paths, env_key) {
+    if opts.stale
+        && (!watch_digests_match(watch_digests)
+            || is_project_stale(stale_cache, config_paths, env_key))
+    {
         return EntryDecision::Remove {
             label,
             reason: "stale (project removed or config changed)".to_owned(),

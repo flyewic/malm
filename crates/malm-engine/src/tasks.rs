@@ -10,7 +10,7 @@ use crate::Engine;
 use crate::discovery::discover_raw;
 use crate::error::EngineError;
 use crate::fs::config_parent_dir;
-use crate::sync::{ConfigWrite, SyncMode};
+use crate::sync::{BuildOrigin, ConfigWrite, SyncMode};
 use crate::types::{PreparedTaskStep, TaskDepsMode, TaskInfo, TaskPlan, TaskVisibility};
 
 impl Engine {
@@ -184,7 +184,13 @@ impl Engine {
         let target = self.nearest_config(cwd)?;
         let guard = self.lock_config(&target)?;
         let fresh = discover_raw(&self.paths, cwd)?.parse()?;
-        let (cached, _) = self.commit(fresh, SyncMode::LockMissing, &[], ConfigWrite::Keep)?;
+        let (cached, _) = self.commit(
+            fresh,
+            SyncMode::LockMissing,
+            &[],
+            ConfigWrite::Keep,
+            BuildOrigin::Explicit,
+        )?;
         drop(guard);
         Ok(cached.patch)
     }

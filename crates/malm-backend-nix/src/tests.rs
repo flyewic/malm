@@ -424,3 +424,79 @@ fn validate_locked_catches_invalid_attr_and_outputs() {
     assert_eq!(diags.len(), 2);
     assert!(diags.iter().all(|d| d.code == "invalid_lock_entry"));
 }
+
+struct FakeDevShellRunner {
+    json: Vec<u8>,
+}
+
+impl crate::FlakeDevShellRunner for FakeDevShellRunner {
+    fn print_dev_env(
+        &self,
+        _installable: &str,
+        profile_link: &std::path::Path,
+        _cwd: Option<&std::path::Path>,
+    ) -> Result<Vec<u8>, BackendError> {
+        std::fs::write(profile_link, "pinned").unwrap();
+        Ok(self.json.clone())
+    }
+}
+
+#[test]
+fn realize_flake_dev_shell_captures_env_gc_root_and_optional_shell_hook() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+
+    let json = br#"{
+        "variables": {
+            "PATH": {"type": "exported", "value": "/nix/store/aaa-rust-1.85/bin:/nix/store/bbb-bash-5.2/bin"},
+            "RUST_BACKTRACE": {"type": "exported", "value": "1"},
+            "shellHook": {"type": "var", "value": "export FROM_HOOK=enabled"}
+        }
+    }"#;
+    let backend = NixBackend::new("x86_64-linux".to_owned(), Box::new(FailingIndex))
+        .with_dev_shell_runner(Box::new(FakeDevShellRunner {
+            json: json.to_vec(),
+        }));
+
+    let req_no_hook = malm_backend::FlakeDevShellRequest {
+        env_key: "key-no-hook",
+        dev_shell: ".#default",
+        cache_dir: tmp.path(),
+        project_dir: Some(&proj),
+        run_shell_hook: false,
+    };
+    let realized = backend.realize_flake_dev_shell(&req_no_hook).unwrap();
+    assert_eq!(
+        realized.patch.path_prepend,
+        vec!["/nix/store/aaa-rust-1.85/bin"]
+    );
+    assert_eq!(
+        realized
+            .patch
+            .env_set
+            .get("RUST_BACKTRACE")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(!realized.patch.env_set.contains_key("FROM_HOOK"));
+    assert_eq!(realized.gc_roots.len(), 1);
+    assert!(realized.gc_roots[0].exists());
+
+    let req_with_hook = malm_backend::FlakeDevShellRequest {
+        env_key: "key-with-hook",
+        dev_shell: ".#default",
+        cache_dir: tmp.path(),
+        project_dir: Some(&proj),
+        run_shell_hook: true,
+    };
+    let realized_hook = backend.realize_flake_dev_shell(&req_with_hook).unwrap();
+    assert_eq!(
+        realized_hook
+            .patch
+            .env_set
+            .get("FROM_HOOK")
+            .map(String::as_str),
+        Some("enabled")
+    );
+}

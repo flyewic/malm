@@ -28,6 +28,24 @@ export type ToolOpts = {
     flake: string?,
 }
 
+--- Optional settings passed as the second argument to `malm.use_flake`.
+export type FlakeOpts = {
+    --- Extra project-relative files hashed into the cache key (e.g. `{ "rust-toolchain.toml" }`).
+    watch: { string }?,
+    --- Evaluate `shellHook` once at build time and capture its exported env diff (default: `false`).
+    shell_hook: boolean?,
+}
+
+--- Declarative `[flake]` table used inside `malm.config({ flake = ... })`.
+export type FlakeSpec = {
+    --- Nix flake devShell reference (e.g. `".#default"`, `"."`).
+    dev_shell: string,
+    --- Extra project-relative files hashed into the cache key.
+    watch: { string }?,
+    --- Evaluate `shellHook` once at build time and capture its exported env diff (default: `false`).
+    shell_hook: boolean?,
+}
+
 --- Options passed to `t.arg(name, opts?)` inside `malm.task`.
 export type TaskArgOpts = {
     --- Default value when the argument is omitted on the CLI.
@@ -276,6 +294,8 @@ export type TaskSpec = {
 export type MalmConfig = {
     --- Project settings (e.g. `default_backend`).
     settings: SettingsSpec?,
+    --- Optional Nix flake `devShell` base environment.
+    flake: FlakeSpec?,
     --- CLI tools to install into `PATH`.
     tools: { [string]: ToolSpec }?,
     --- Native libraries to expose via `PKG_CONFIG_PATH` / compiler flags.
@@ -302,6 +322,8 @@ export type MalmApi = {
     set_backend: (name: string) -> (),
     --- Select the task run by bare `malm run` (equivalent to `settings.default_task`).
     set_default_task: (name: string) -> (),
+    --- Use a Nix flake `devShell` as the base environment (e.g. `use_flake(".#default")`).
+    use_flake: (dev_shell: string, opts: FlakeOpts?) -> (),
     --- Declare a single tool (`add_tool("ripgrep", "15.2")` or `add_tool("ripgrep@15.2")`).
     add_tool: (name: string, version: string?, opts: ToolOpts?) -> (),
     --- Declare multiple tools via list (`{ "rg@15.2" }`) or map (`{ rg = "15.2" }`).

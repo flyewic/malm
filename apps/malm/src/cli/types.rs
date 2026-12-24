@@ -25,6 +25,7 @@ pub(crate) struct Cli {
 pub(crate) enum Commands {
     Init {
         luau: bool,
+        flake: Option<String>,
     },
     Use {
         specs: Vec<String>,
@@ -57,15 +58,9 @@ pub(crate) enum Commands {
     Explain {
         topic: Option<String>,
     },
-    Shell {
-        specs: Vec<String>,
-        lib: bool,
-        backend: Option<String>,
-    },
+    Shell(EphemeralArgs),
     X {
-        specs: Vec<String>,
-        lib: bool,
-        backend: Option<String>,
+        env: EphemeralArgs,
         cmd: Vec<OsString>,
     },
     Search {
@@ -91,6 +86,15 @@ pub(crate) enum Commands {
     Cache {
         action: CacheAction,
     },
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct EphemeralArgs {
+    pub(crate) specs: Vec<String>,
+    pub(crate) lib: bool,
+    pub(crate) backend: Option<String>,
+    pub(crate) flake: Option<String>,
+    pub(crate) shell_hook: bool,
 }
 
 #[derive(Debug, Default)]

@@ -30,7 +30,7 @@ use malm_core::config::ConfigFile;
 use malm_core::gc::ResolvedGcConfig;
 
 use crate::cache::{CleanOptions, CleanReport, EnvCache};
-use crate::discovery::find_nearest_project_config;
+use crate::discovery::{find_nearest_project_config, find_nearest_project_or_flake};
 use crate::fs::ignore_unsupported;
 use crate::paths::MalmPaths;
 
@@ -38,8 +38,8 @@ pub use error::EngineError;
 pub(crate) use fs::write_atomic;
 pub use types::{
     CheckReport, ConfigTarget, DoctorReport, EMPTY_HASH_PREFIX, FAILED_HASH_PREFIX, HookOutput,
-    InstallSummary, MISS_HASH_PREFIX, PackageInfo, PreparedTaskStep, RemoveSummary, TaskDepsMode,
-    TaskInfo, TaskPlan, TaskVisibility, ValidateReport,
+    InstallSummary, MISS_HASH_PREFIX, PackageInfo, PreparedTaskStep, RemoveSummary, ShellHookMode,
+    TaskDepsMode, TaskInfo, TaskPlan, TaskVisibility, ValidateReport,
 };
 
 type RegistryFactory = Box<dyn Fn(&Path) -> BackendRegistry + Send + Sync>;
@@ -112,11 +112,29 @@ impl Engine {
         })
     }
 
-    /// Returns the nearest project config (`malm.luau` or `malm.toml`), or the global one outside any project.
+    /// Returns the nearest project config (`malm.luau` or `malm.toml`), a bare `flake.nix` when
+    /// global `auto_flake = true` and no project config is closer, or the global config outside
+    /// any project.
     pub(crate) fn nearest_config(&self, cwd: &Path) -> Result<PathBuf, EngineError> {
-        find_nearest_project_config(cwd)
+        let project = if self.global_auto_flake_enabled() {
+            find_nearest_project_or_flake(cwd)
+        } else {
+            find_nearest_project_config(cwd)
+        };
+        project
             .or_else(|| Some(self.paths.global_config_file()).filter(|path| path.is_file()))
             .ok_or_else(|| EngineError::NoConfigFound(cwd.to_path_buf()))
+    }
+
+    fn global_auto_flake_enabled(&self) -> bool {
+        let path = self.paths.global_config_file();
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        ConfigFile::from_toml_str(&text)
+            .ok()
+            .and_then(|cfg| cfg.settings.auto_flake)
+            .unwrap_or(false)
     }
 
     /// Runs granular cleanup of cached environments, GC roots, and index files, waiting for running

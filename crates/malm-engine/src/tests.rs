@@ -878,3 +878,195 @@ fn flake_specs_validate_list_and_re_resolve_on_missing_host_platform() {
     assert_eq!(backend.resolve_calls.load(Ordering::SeqCst), 2);
     assert!(!backend.last_refresh.load(Ordering::SeqCst));
 }
+
+struct DevShellMockBackend {
+    calls: AtomicUsize,
+    last_shell_hook: AtomicBool,
+}
+
+struct DevShellBackendWrap(Arc<DevShellMockBackend>);
+
+impl Backend for DevShellBackendWrap {
+    fn name(&self) -> &'static str {
+        "nix"
+    }
+
+    fn resolve(
+        &self,
+        name: &str,
+        kind: PackageKind,
+        req: &VersionReq,
+        _ctx: &ResolveContext<'_>,
+    ) -> Result<LockedPackage, BackendError> {
+        Ok(LockedPackage {
+            name: name.to_owned(),
+            kind,
+            backend: "nix".to_owned(),
+            requested: req.to_string(),
+            resolved_version: "1.0.0".to_owned(),
+            backend_data: toml::Table::new(),
+        })
+    }
+
+    fn list_versions(&self, _name: &str) -> Result<Vec<String>, BackendError> {
+        Ok(vec!["1.0.0".to_owned()])
+    }
+
+    fn search(&self, _query: &str) -> Result<Vec<SearchResult>, BackendError> {
+        Ok(Vec::new())
+    }
+
+    fn realize(&self, req: &RealizeRequest<'_>) -> Result<RealizedEnv, BackendError> {
+        let mut patch = EnvPatch::default();
+        for pkg in req.packages {
+            patch
+                .path_prepend
+                .push(format!("/nix/store/tool-{}/bin", pkg.name));
+        }
+        Ok(RealizedEnv {
+            patch,
+            gc_roots: Vec::new(),
+        })
+    }
+
+    fn realize_flake_dev_shell(
+        &self,
+        req: &malm_backend::FlakeDevShellRequest<'_>,
+    ) -> Result<RealizedEnv, BackendError> {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        self.0
+            .last_shell_hook
+            .store(req.run_shell_hook, Ordering::SeqCst);
+        let mut patch = EnvPatch::default();
+        patch
+            .path_prepend
+            .push("/nix/store/flake-rust/bin".to_owned());
+        patch
+            .env_set
+            .insert("FLAKE_VAR".to_owned(), "from-flake".to_owned());
+        patch
+            .env_set
+            .insert("SHARED_VAR".to_owned(), "from-flake".to_owned());
+        if req.run_shell_hook {
+            patch.env_set.insert("HOOK_RAN".to_owned(), "1".to_owned());
+        }
+        Ok(RealizedEnv {
+            patch,
+            gc_roots: Vec::new(),
+        })
+    }
+}
+
+#[test]
+fn flake_devshell_layers_watches_auto_flake_and_ephemeral() {
+    let tmp = TempDir::new().unwrap();
+    let mock = Arc::new(DevShellMockBackend {
+        calls: AtomicUsize::new(0),
+        last_shell_hook: AtomicBool::new(false),
+    });
+    let mut reg = BackendRegistry::new();
+    reg.register(Box::new(DevShellBackendWrap(Arc::clone(&mock))));
+    let paths = MalmPaths {
+        config_dir: tmp.path().join("config"),
+        cache_dir: tmp.path().join("cache"),
+    };
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    fs::write(
+        paths.global_config_file(),
+        "[settings]\nauto_build = true\nauto_flake = true\n",
+    )
+    .unwrap();
+    let engine = Engine::new(paths, reg);
+
+    // 1. Explicit [flake] + [tools] + [env] + watch invalidation + shell_hook gating.
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("flake.nix"), "{ outputs = _: {}; }").unwrap();
+    fs::write(proj.join("rust-toolchain.toml"), "channel = \"1.85\"").unwrap();
+    fs::write(
+        proj.join("malm.toml"),
+        r#"
+[flake]
+dev_shell = ".#default"
+watch = ["rust-toolchain.toml"]
+shell_hook = true
+
+[tools]
+ripgrep = "latest"
+
+[env]
+SHARED_VAR = "from-malm"
+"#,
+    )
+    .unwrap();
+
+    // Auto-build on `cd` must NOT execute shell_hook when global `allow_shell_hook` is false.
+    let empty_env = BTreeMap::new();
+    let hook_out = engine
+        .hook_env(&proj, Shell::Bash, &empty_env, &|_| {})
+        .unwrap();
+    assert_ne!(hook_out.script, "");
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+    assert!(!mock.last_shell_hook.load(Ordering::SeqCst));
+    assert!(hook_out.script.contains("FLAKE_VAR"));
+    assert!(hook_out.script.contains("from-malm"));
+    let tool_pos = hook_out.script.find("/nix/store/tool-ripgrep/bin").unwrap();
+    let flake_pos = hook_out.script.find("/nix/store/flake-rust/bin").unwrap();
+    assert!(tool_pos < flake_pos);
+
+    // Explicit `malm install` honors shell_hook = true.
+    engine.install(&proj).unwrap();
+    assert!(mock.last_shell_hook.load(Ordering::SeqCst));
+    let doctor = engine.doctor(&proj, &empty_env);
+    assert_eq!(doctor.flake_dev_shell.as_deref(), Some(".#default"));
+    assert!(doctor.cached);
+
+    // Changing a watched file invalidates cache and `clean --stale` removes it.
+    fs::write(proj.join("rust-toolchain.toml"), "channel = \"1.86\"").unwrap();
+    assert!(!engine.doctor(&proj, &empty_env).cached);
+    let stale_report = engine
+        .clean(&CleanOptions {
+            stale: true,
+            ..CleanOptions::default()
+        })
+        .unwrap();
+    assert_eq!(stale_report.removed_envs.len(), 1);
+
+    // 2. Bare flake.nix repo with global auto_flake = true requires one-time `malm install`.
+    let bare = tmp.path().join("bare-flake");
+    fs::create_dir_all(&bare).unwrap();
+    fs::write(bare.join("flake.nix"), "{ outputs = _: {}; }").unwrap();
+
+    let bare_hook = engine
+        .hook_env(&bare, Shell::Bash, &empty_env, &|_| {})
+        .unwrap();
+    assert!(
+        bare_hook
+            .notice
+            .unwrap_or_default()
+            .contains("malm install")
+    );
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
+
+    engine.install(&bare).unwrap();
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
+    let bare_hit = engine
+        .hook_env(&bare, Shell::Bash, &empty_env, &|_| {})
+        .unwrap();
+    assert!(bare_hit.notice.is_none());
+    assert!(bare_hit.script.contains("FLAKE_VAR"));
+
+    // 3. Ephemeral flake devShell caches and reuses entry.
+    let eph1 = engine
+        .ephemeral_flake_env(&bare, ".#default", crate::ShellHookMode::Skip)
+        .unwrap();
+    assert_eq!(
+        eph1.env_set.get("FLAKE_VAR").map(String::as_str),
+        Some("from-flake")
+    );
+    let calls_after_eph1 = mock.calls.load(Ordering::SeqCst);
+    let _eph2 = engine
+        .ephemeral_flake_env(&bare, ".#default", crate::ShellHookMode::Skip)
+        .unwrap();
+    assert_eq!(mock.calls.load(Ordering::SeqCst), calls_after_eph1);
+}

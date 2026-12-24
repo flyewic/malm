@@ -3,11 +3,14 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use log::warn;
-use malm_backend::{ResolveContext, SearchResult};
-use malm_core::config::{ConfigFile, LOCKFILE_FILENAME, ToolSpec};
+use malm_backend::{FlakeDevShellRequest, ResolveContext, SearchResult};
+use malm_core::config::{
+    ConfigError, ConfigFile, FLAKE_FILENAME, FLAKE_LOCK_FILENAME, LOCKFILE_FILENAME, ToolSpec,
+    is_safe_flake_ref,
+};
 use malm_core::edit;
 use malm_core::env::EnvPatch;
 use malm_core::hash::compute_env_key;
@@ -15,14 +18,15 @@ use malm_core::lockfile::{LockedPackage, PackageKind};
 use malm_core::version::PackageSpec;
 
 use crate::Engine;
-use crate::cache::{CACHE_SCHEMA_VERSION, CachedEnv, EnvSource};
+use crate::cache::{CACHE_SCHEMA_VERSION, CachedEnv, EnvSource, watch_file_digest};
 use crate::discovery::{RawDiscovered, RawLayer, discover_global, discover_raw};
 use crate::error::EngineError;
 use crate::fs::config_parent_dir;
 use crate::sync::{
-    ConfigWrite, SyncMode, edit_layer_at, is_locked_reusable, set_layer_lock, write_layer,
+    BuildOrigin, ConfigWrite, SyncMode, edit_layer_at, is_locked_reusable, set_layer_lock,
+    write_layer,
 };
-use crate::types::{ConfigTarget, InstallSummary, PackageInfo, RemoveSummary};
+use crate::types::{ConfigTarget, InstallSummary, PackageInfo, RemoveSummary, ShellHookMode};
 
 impl Engine {
     /// Resolves unlocked packages, realizes all backends, and updates `malm.lock` and the cache.
@@ -35,8 +39,13 @@ impl Engine {
         let guard = self.lock_config(&target)?;
         let discovered = discover_raw(&self.paths, cwd)?.parse()?;
         let gc = discovered.resolved.gc.clone();
-        let (_, summary) =
-            self.commit(discovered, SyncMode::LockMissing, &[], ConfigWrite::Keep)?;
+        let (_, summary) = self.commit(
+            discovered,
+            SyncMode::LockMissing,
+            &[],
+            ConfigWrite::Keep,
+            BuildOrigin::Explicit,
+        )?;
         drop(guard);
         self.maybe_auto_gc(Some(&gc));
         Ok(summary)
@@ -75,6 +84,7 @@ impl Engine {
             SyncMode::ForceUpdate,
             packages,
             ConfigWrite::Keep,
+            BuildOrigin::Explicit,
         )?;
         drop(guard);
         self.maybe_auto_gc(Some(&gc));
@@ -141,6 +151,7 @@ impl Engine {
             SyncMode::LockMissing,
             &[],
             ConfigWrite::Replace(target_config),
+            BuildOrigin::Explicit,
         )?;
         drop(guard);
         self.rebuild_project(inheriting);
@@ -207,6 +218,7 @@ impl Engine {
             SyncMode::LockMissing,
             &[],
             ConfigWrite::Replace(target_config),
+            BuildOrigin::Explicit,
         ) {
             Ok(_) => None,
             Err(err) => {
@@ -333,15 +345,20 @@ impl Engine {
 
         let (patch, gc_roots) = self.realize_locked(
             &env_key,
+            None,
+            None,
+            ShellHookMode::Skip,
             &locked,
             &BTreeMap::new(),
             &BTreeMap::new(),
             None,
             &BTreeMap::new(),
         )?;
+        let patch_hash = CachedEnv::compute_patch_hash(&env_key, &patch);
         let cached = CachedEnv {
             version: CACHE_SCHEMA_VERSION,
             env_key,
+            patch_hash,
             source: EnvSource::Ephemeral {
                 packages: locked
                     .iter()
@@ -350,11 +367,82 @@ impl Engine {
             },
             patch: patch.clone(),
             gc_roots,
+            watch_digests: Vec::new(),
         };
         self.cache.write(&cached)?;
         drop(gc_lock);
         self.maybe_auto_gc(None);
         Ok(patch)
+    }
+
+    /// Realizes an ephemeral Nix flake `devShell` (for `malm shell --flake` / `malm x --flake`)
+    /// without creating or modifying any `malm.toml` or `malm.lock`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the flake reference is invalid or Nix realization fails.
+    pub fn ephemeral_flake_env(
+        &self,
+        cwd: &Path,
+        dev_shell: &str,
+        shell_hook: ShellHookMode,
+    ) -> Result<EnvPatch, EngineError> {
+        let trimmed = dev_shell.trim();
+        if !is_safe_flake_ref(trimmed) {
+            return Err(EngineError::Config(ConfigError::InvalidFlake(format!(
+                "invalid Nix flake reference `{dev_shell}`"
+            ))));
+        }
+
+        let gc_lock = self.lock_gc_shared()?;
+        let run_shell_hook = shell_hook == ShellHookMode::Capture;
+
+        let mut key_parts: Vec<(&str, Vec<u8>)> = vec![
+            ("ephemeral-flake", trimmed.as_bytes().to_vec()),
+            ("shell_hook", vec![u8::from(run_shell_hook)]),
+        ];
+        let uri = trimmed.split('#').next().unwrap_or("");
+        if let Some(target_dir) = resolve_local_flake_dir(cwd, uri)? {
+            key_parts.push(("dir", target_dir.as_os_str().as_encoded_bytes().to_vec()));
+            for name in [FLAKE_FILENAME, FLAKE_LOCK_FILENAME] {
+                let digest = watch_file_digest(&target_dir.join(name));
+                key_parts.push((name, digest.into_bytes()));
+            }
+        }
+        let borrowed: Vec<(&str, &[u8])> =
+            key_parts.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        let env_key = compute_env_key(&borrowed);
+
+        if let Some(cached) = self.cache.read_valid(&env_key) {
+            return Ok(cached.patch);
+        }
+
+        let realized =
+            self.registry()
+                .get("nix")?
+                .realize_flake_dev_shell(&FlakeDevShellRequest {
+                    env_key: &env_key,
+                    dev_shell: trimmed,
+                    cache_dir: &self.paths.cache_dir,
+                    project_dir: Some(cwd),
+                    run_shell_hook,
+                })?;
+        let patch_hash = CachedEnv::compute_patch_hash(&env_key, &realized.patch);
+        let cached = CachedEnv {
+            version: CACHE_SCHEMA_VERSION,
+            env_key,
+            patch_hash,
+            source: EnvSource::Ephemeral {
+                packages: vec![format!("flake:{trimmed}")],
+            },
+            patch: realized.patch.clone(),
+            gc_roots: realized.gc_roots,
+            watch_digests: Vec::new(),
+        };
+        self.cache.write(&cached)?;
+        drop(gc_lock);
+        self.maybe_auto_gc(None);
+        Ok(realized.patch)
     }
 
     /// Searches a backend's package index.
@@ -393,7 +481,7 @@ impl Engine {
     pub fn list_packages(&self, cwd: &Path) -> Result<Vec<PackageInfo>, EngineError> {
         let discovered = discover_raw(&self.paths, cwd)?.parse()?;
 
-        let mut sources: BTreeMap<(PackageKind, String), std::path::PathBuf> = BTreeMap::new();
+        let mut sources: BTreeMap<(PackageKind, String), PathBuf> = BTreeMap::new();
         let mut locked: BTreeMap<(PackageKind, String), LockedPackage> = BTreeMap::new();
         for layer in &discovered.layers {
             for name in layer.config.tools.keys() {
@@ -480,7 +568,51 @@ impl Engine {
             config_bytes: Vec::new(),
             lock_path,
             lock_bytes: None,
+            extra_files: Vec::new(),
             is_global,
+            is_auto_flake: false,
         }
     }
+}
+
+/// Resolves a local flake URI (`.`, `./...`, `/...`, or `path:...`) to its canonical directory
+/// for cache-key hashing, rejecting `..` traversal and symlink escapes for relative URIs.
+fn resolve_local_flake_dir(cwd: &Path, uri: &str) -> Result<Option<PathBuf>, EngineError> {
+    if uri == ".." || uri.starts_with("../") || uri.split('/').any(|seg| seg == "..") {
+        return Err(EngineError::Config(ConfigError::InvalidFlake(format!(
+            "flake URI `{uri}` cannot contain `..` traversal"
+        ))));
+    }
+    let (raw_path, check_containment) = if let Some(rest) = uri.strip_prefix("path:") {
+        let p = Path::new(rest);
+        if p.is_absolute() {
+            (p.to_path_buf(), false)
+        } else {
+            (cwd.join(p), true)
+        }
+    } else if uri == "." {
+        (cwd.to_path_buf(), true)
+    } else if uri.starts_with("./") {
+        (cwd.join(uri), true)
+    } else if uri.starts_with('/') {
+        (PathBuf::from(uri), false)
+    } else {
+        return Ok(None);
+    };
+
+    let Ok(canon_target) = fs::canonicalize(&raw_path) else {
+        return Ok(Some(raw_path));
+    };
+    if check_containment {
+        let canon_cwd = fs::canonicalize(cwd).map_err(|source| EngineError::IoPath {
+            path: cwd.to_path_buf(),
+            source,
+        })?;
+        if !canon_target.starts_with(&canon_cwd) {
+            return Err(EngineError::Config(ConfigError::InvalidFlake(format!(
+                "relative flake URI `{uri}` escapes working directory"
+            ))));
+        }
+    }
+    Ok(Some(canon_target))
 }

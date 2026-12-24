@@ -38,6 +38,7 @@ impl Engine {
                     active_hash,
                     cached: false,
                     auto_build: false,
+                    flake_dev_shell: None,
                     backends,
                 };
             }
@@ -56,6 +57,11 @@ impl Engine {
                     active_hash,
                     cached,
                     auto_build: discovered.resolved.auto_build,
+                    flake_dev_shell: discovered
+                        .resolved
+                        .flake
+                        .as_ref()
+                        .map(|f| f.dev_shell.clone()),
                     backends,
                 }
             }
@@ -66,6 +72,7 @@ impl Engine {
                 active_hash,
                 cached: false,
                 auto_build: false,
+                flake_dev_shell: None,
                 backends,
             },
         }
@@ -216,6 +223,20 @@ impl Engine {
                         format!("`{name}` is not pinned in malm.lock (run `malm install`)"),
                     ));
                 }
+            }
+        }
+
+        if let Some(ref flake) = discovered.resolved.flake {
+            let target_backend = backend_override.unwrap_or("nix");
+            used_backends.insert(target_backend.to_owned());
+            if target_backend != "nix" {
+                diagnostics.push(BackendDiagnostic::error(
+                    "unsupported_flake",
+                    format!(
+                        "`[flake]` (`{}`) requires backend `nix`, not `{target_backend}`",
+                        flake.dev_shell
+                    ),
+                ));
             }
         }
 

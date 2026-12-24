@@ -5,23 +5,30 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use malm_backend::{BackendRegistry, RealizeRequest, ResolveContext};
+use malm_backend::{BackendRegistry, FlakeDevShellRequest, RealizeRequest, ResolveContext};
 use malm_core::cache::{CargoTargetMode, ResolvedCacheConfig};
-use malm_core::config::{ConfigError, ResolvedToolSpec};
+use malm_core::config::{ConfigError, ResolvedFlakeConfig, ResolvedToolSpec};
 use malm_core::env::EnvPatch;
 use malm_core::lockfile::{LockedPackage, Lockfile, PackageKind};
 
 use crate::Engine;
-use crate::cache::{self, CACHE_SCHEMA_VERSION, CachedEnv, EnvSource};
+use crate::cache::{self, CACHE_SCHEMA_VERSION, CachedEnv, EnvSource, watch_file_digest};
 use crate::discovery::{DiscoveredEnv, DiscoveredLayer, RawDiscovered};
 use crate::error::EngineError;
 use crate::fs::{parent_bucket_name, write_file};
-use crate::types::InstallSummary;
+use crate::types::{InstallSummary, ShellHookMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SyncMode {
     LockMissing,
     ForceUpdate,
+}
+
+/// Distinguishes explicit CLI invocations (`malm install`, etc.) from automatic `cd` builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildOrigin {
+    Explicit,
+    AutoBuild,
 }
 
 /// Whether [`Engine::commit`] also rewrites the config file.
@@ -35,12 +42,17 @@ impl Engine {
     /// Resolves, builds, and caches `discovered`, then writes the files that changed.
     ///
     /// Nothing in the project changes unless the build succeeds.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coordinates lockfile sync, flake devShell base, backend realization, and atomic writes"
+    )]
     pub(crate) fn commit(
         &self,
         mut discovered: DiscoveredEnv,
         mode: SyncMode,
         update_filter: &[String],
         config_write: ConfigWrite<'_>,
+        build_origin: BuildOrigin,
     ) -> Result<(CachedEnv, InstallSummary), EngineError> {
         // Each layer pins only what it declares itself, and the closest one wins.
         let mut merged_lock = Lockfile::default();
@@ -102,9 +114,28 @@ impl Engine {
                 package_dirs.insert((pkg.kind, pkg.name.clone()), dir.to_path_buf());
             }
         }
+        let flake_dir = discovered
+            .layers
+            .iter()
+            .rev()
+            .find(|layer| !layer.config.flake.is_empty())
+            .and_then(|layer| layer.config_path.parent())
+            .or(project_dir);
+        let shell_hook = if discovered.resolved.flake.as_ref().is_some_and(|flake| {
+            flake.shell_hook
+                && (build_origin == BuildOrigin::Explicit || discovered.resolved.allow_shell_hook)
+        }) {
+            ShellHookMode::Capture
+        } else {
+            ShellHookMode::Skip
+        };
+        let watch_digests = collect_watch_digests(discovered.resolved.flake.as_ref(), flake_dir);
         let cache_env = self.resolve_cache_env(&discovered.resolved.cache, project_dir);
         let (patch, gc_roots) = self.realize_locked(
             &discovered.env_key,
+            discovered.resolved.flake.as_ref(),
+            flake_dir,
+            shell_hook,
             &active_packages,
             &cache_env,
             &discovered.resolved.env,
@@ -112,9 +143,11 @@ impl Engine {
             &package_dirs,
         )?;
 
+        let patch_hash = CachedEnv::compute_patch_hash(&discovered.env_key, &patch);
         let cached = CachedEnv {
             version: CACHE_SCHEMA_VERSION,
             env_key: discovered.env_key.clone(),
+            patch_hash,
             source: EnvSource::Project {
                 config_paths: discovered
                     .layers
@@ -124,6 +157,7 @@ impl Engine {
             },
             patch,
             gc_roots,
+            watch_digests,
         };
         if !discovered.resolved.is_empty() {
             self.cache.write(&cached)?;
@@ -200,9 +234,16 @@ impl Engine {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "combines optional flake devShell base with backend packages, cache env, and project env"
+    )]
     pub(crate) fn realize_locked(
         &self,
         env_key: &str,
+        flake: Option<&ResolvedFlakeConfig>,
+        flake_dir: Option<&Path>,
+        shell_hook: ShellHookMode,
         packages: &[LockedPackage],
         cache_env: &BTreeMap<String, String>,
         config_env: &BTreeMap<String, String>,
@@ -220,6 +261,21 @@ impl Engine {
         let mut merged_patch = EnvPatch::default();
         let mut all_gc_roots = Vec::new();
 
+        if let Some(flake_cfg) = flake {
+            let realized =
+                self.registry()
+                    .get("nix")?
+                    .realize_flake_dev_shell(&FlakeDevShellRequest {
+                        env_key,
+                        dev_shell: &flake_cfg.dev_shell,
+                        cache_dir: &self.paths.cache_dir,
+                        project_dir: flake_dir,
+                        run_shell_hook: shell_hook == ShellHookMode::Capture,
+                    })?;
+            merged_patch.merge(realized.patch);
+            all_gc_roots.extend(realized.gc_roots);
+        }
+
         for (backend_name, pkgs) in grouped {
             let backend = self.registry().get(backend_name)?;
             let req = RealizeRequest {
@@ -230,7 +286,7 @@ impl Engine {
                 package_dirs: package_dirs.clone(),
             };
             let realized = backend.realize(&req)?;
-            merged_patch.merge(realized.patch);
+            merge_backend_patch(&mut merged_patch, realized.patch);
             all_gc_roots.extend(realized.gc_roots);
         }
 
@@ -244,6 +300,47 @@ impl Engine {
 
         Ok((merged_patch, all_gc_roots))
     }
+}
+
+/// Merges a backend's realized patch onto `base`, combining space-separated Nix compiler/linker
+/// flag variables (`NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`) additively instead of clobbering a
+/// flake `devShell`'s flags.
+fn merge_backend_patch(base: &mut EnvPatch, mut other: EnvPatch) {
+    for key in ["NIX_CFLAGS_COMPILE", "NIX_LDFLAGS"] {
+        if let (Some(base_val), Some(other_val)) = (base.env_set.get(key), other.env_set.get(key)) {
+            let combined = format!("{base_val} {other_val}");
+            other.env_set.insert(key.to_owned(), combined);
+        }
+    }
+    base.merge(other);
+}
+
+fn collect_watch_digests(
+    flake: Option<&ResolvedFlakeConfig>,
+    flake_dir: Option<&Path>,
+) -> Vec<(PathBuf, String)> {
+    let (Some(flake_cfg), Some(dir)) = (flake, flake_dir) else {
+        return Vec::new();
+    };
+    let canon_dir = fs::canonicalize(dir).ok();
+    flake_cfg
+        .watch
+        .iter()
+        .map(|rel| {
+            let full = dir.join(rel);
+            let contained = match (&canon_dir, fs::canonicalize(&full)) {
+                (Some(base), Ok(target)) => target.starts_with(base),
+                (_, Err(_)) => true,
+                (None, Ok(_)) => false,
+            };
+            let digest = if contained {
+                watch_file_digest(&full)
+            } else {
+                "invalid".to_owned()
+            };
+            (full, digest)
+        })
+        .collect()
 }
 
 pub(crate) fn is_locked_reusable(locked: &LockedPackage, spec: &ResolvedToolSpec) -> bool {

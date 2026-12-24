@@ -19,24 +19,29 @@ use std::process::Command;
 
 use log::{debug, warn};
 use malm_backend::{
-    Backend, BackendDiagnostic, BackendError, RealizeRequest, RealizedEnv, ResolveContext,
-    SearchResult,
+    Backend, BackendDiagnostic, BackendError, FlakeDevShellRequest, RealizeRequest, RealizedEnv,
+    ResolveContext, SearchResult,
 };
 use malm_core::env::EnvPatch;
 use malm_core::lockfile::{LockedPackage, PackageKind};
 use malm_core::version::VersionReq;
 
 pub use fallback::{LocalNixpkgsFallback, NixpkgsFallback};
-pub use flake::{FlakeResolver, LocalFlakeResolver, ResolvedFlakePkg};
+pub use flake::{
+    FlakeDevShellRunner, FlakeResolver, LocalFlakeDevShellRunner, LocalFlakeResolver,
+    ResolvedFlakePkg,
+};
 
+use crate::flake::parse_flake_ref;
 use crate::nix_expr::{
-    NixLockedRef, NixPlatformRef, extract_dev_env_patch, generate_mk_shell_expr,
-    generate_symlink_join_expr, nix_attr_access, output_ref, validate_store_path,
+    NixLockedRef, NixPlatformRef, extract_dev_env_patch, extract_flake_dev_shell_patch,
+    generate_mk_shell_expr, generate_symlink_join_expr, is_relative_flake_url, nix_attr_access,
+    output_ref, validate_store_path,
 };
 use crate::nixhub::{Freshness, NixhubClient, PackageRecord, PlatformRecord, VersionIndex};
 use crate::realize::{
-    DirectRealize, collect_platform_refs, realize_store_paths, retain_existing_dirs,
-    run_nix_build_expr, run_nix_print_dev_env, select_outputs,
+    DirectRealize, capture_shell_hook_diff, collect_platform_refs, realize_store_paths,
+    retain_existing_dirs, run_nix_build_expr, run_nix_print_dev_env, select_outputs,
 };
 
 /// Nix backend backed by a [`VersionIndex`] (default: Nixhub v2 + local cache) with an optional
@@ -46,6 +51,7 @@ pub struct NixBackend {
     index: Box<dyn VersionIndex>,
     fallback: Option<Box<dyn NixpkgsFallback>>,
     flake_resolver: Option<Box<dyn FlakeResolver>>,
+    dev_shell_runner: Option<Box<dyn FlakeDevShellRunner>>,
 }
 
 impl fmt::Debug for NixBackend {
@@ -79,6 +85,7 @@ impl NixBackend {
             index: Box::new(NixhubClient::with_base_url(cache_dir, base_url)),
             fallback: Some(Box::new(LocalNixpkgsFallback)),
             flake_resolver: Some(Box::new(LocalFlakeResolver)),
+            dev_shell_runner: Some(Box::new(LocalFlakeDevShellRunner)),
         })
     }
 
@@ -89,6 +96,7 @@ impl NixBackend {
             index,
             fallback: None,
             flake_resolver: None,
+            dev_shell_runner: None,
         }
     }
 
@@ -103,6 +111,13 @@ impl NixBackend {
     #[must_use]
     pub fn with_flake_resolver(mut self, resolver: Box<dyn FlakeResolver>) -> Self {
         self.flake_resolver = Some(resolver);
+        self
+    }
+
+    /// Attaches a custom [`FlakeDevShellRunner`] (for testing).
+    #[must_use]
+    pub fn with_dev_shell_runner(mut self, runner: Box<dyn FlakeDevShellRunner>) -> Self {
+        self.dev_shell_runner = Some(runner);
         self
     }
 
@@ -457,6 +472,57 @@ impl Backend for NixBackend {
             patch,
             gc_roots: vec![profile_link],
         })
+    }
+
+    fn realize_flake_dev_shell(
+        &self,
+        req: &FlakeDevShellRequest<'_>,
+    ) -> Result<RealizedEnv, BackendError> {
+        let runner = self.dev_shell_runner.as_deref().ok_or_else(|| {
+            BackendError::Realize(format!(
+                "flake devShell runner unavailable for `{}`",
+                req.dev_shell
+            ))
+        })?;
+        let parsed = parse_flake_ref(req.dev_shell, req.project_dir)?;
+        let raw_trimmed = req.dev_shell.trim();
+        let has_fragment = raw_trimmed.contains('#');
+        let (installable, runner_cwd) =
+            if parsed.is_local && is_relative_flake_url(&parsed.lock_uri) {
+                let inst = if has_fragment {
+                    format!("{}#{}", parsed.lock_uri, parsed.attr)
+                } else {
+                    parsed.lock_uri
+                };
+                (inst, req.project_dir)
+            } else if has_fragment {
+                (format!("{}#{}", parsed.eval_uri, parsed.attr), None)
+            } else {
+                (parsed.eval_uri, None)
+            };
+
+        let gcroot_dir = req.cache_dir.join("gcroots").join(req.env_key);
+        fs::create_dir_all(&gcroot_dir)?;
+        let profile_link = gcroot_dir.join("dev-shell");
+
+        let json_bytes = runner.print_dev_env(&installable, &profile_link, runner_cwd)?;
+        let (mut patch, shell_hook) = extract_flake_dev_shell_patch(&json_bytes)?;
+        if self.system.ends_with("-darwin") {
+            patch.env_prepend.remove("LD_RUN_PATH");
+        }
+
+        if req.run_shell_hook
+            && let Some(hook) = shell_hook
+        {
+            capture_shell_hook_diff(&hook, &mut patch, req.project_dir)?;
+        }
+
+        let gc_roots = if fs::symlink_metadata(&profile_link).is_ok() {
+            vec![profile_link]
+        } else {
+            Vec::new()
+        };
+        Ok(RealizedEnv { patch, gc_roots })
     }
 
     fn check_host(&self) -> Vec<BackendDiagnostic> {

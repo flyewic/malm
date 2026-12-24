@@ -5,12 +5,81 @@ use std::ffi::OsString;
 use malm_core::shell::Shell;
 
 use super::help::{
-    CACHE_HELP, CLEAN_HELP, COMPLETE_HELP, EXPLAIN_HELP, HOOK_ENV_HELP, REMOVE_HELP, RUN_HELP,
-    UPDATE_HELP, VALIDATE_HELP, X_HELP,
+    CACHE_HELP, CLEAN_HELP, COMPLETE_HELP, EXPLAIN_HELP, HOOK_ENV_HELP, INIT_HELP, REMOVE_HELP,
+    RUN_HELP, SHELL_HELP, UPDATE_HELP, VALIDATE_HELP, X_HELP,
 };
 use super::parse::{ArgIter, SubOutcome};
-use super::types::{CacheAction, CleanArgs, Commands, CompleteKind, RunArgs};
+use super::types::{CacheAction, CleanArgs, Commands, CompleteKind, EphemeralArgs, RunArgs};
 use crate::output::{AppError, Result};
+
+pub(super) fn parse_init<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut luau = false;
+    let mut flake: Option<String> = None;
+    let mut flake_takes_opt_arg = false;
+    while let Some(arg) = it.next_str()? {
+        let allow_flake_arg = std::mem::take(&mut flake_takes_opt_arg);
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(SubOutcome::Help(INIT_HELP.to_owned())),
+            "--json" => it.json = true,
+            "--luau" => luau = true,
+            "--flake" => {
+                flake = Some(".#default".to_owned());
+                flake_takes_opt_arg = true;
+            }
+            s if s.starts_with("--flake=") => {
+                let val = s.strip_prefix("--flake=").unwrap_or("");
+                if val.is_empty() {
+                    return Err(AppError::msg("`--flake=` requires a non-empty flake ref"));
+                }
+                flake = Some(val.to_owned());
+            }
+            other if allow_flake_arg && !other.starts_with('-') => {
+                flake = Some(other.to_owned());
+            }
+            other => return Err(AppError::msg(format!("unexpected argument `{other}`"))),
+        }
+    }
+    Ok(SubOutcome::Cmd(Commands::Init { luau, flake }))
+}
+
+pub(super) fn parse_shell<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
+    let mut env = EphemeralArgs::default();
+    let mut positional_only = false;
+
+    while let Some(arg) = it.next_str()? {
+        if positional_only {
+            env.specs.push(arg);
+            continue;
+        }
+        if let Some(val) = it.take_flag_value(&arg, "--backend")? {
+            env.backend = Some(val);
+            continue;
+        }
+        if let Some(val) = it.take_flag_value(&arg, "--flake")? {
+            env.flake = Some(val);
+            continue;
+        }
+        match arg.as_str() {
+            "--" => positional_only = true,
+            "-h" | "--help" => return Ok(SubOutcome::Help(SHELL_HELP.to_owned())),
+            "--json" => it.json = true,
+            "--lib" => env.lib = true,
+            "--shell-hook" => env.shell_hook = true,
+            s if s.starts_with('-') => {
+                return Err(AppError::msg(format!(
+                    "unexpected option `{s}` for `shell`"
+                )));
+            }
+            _ => env.specs.push(arg),
+        }
+    }
+    if env.specs.is_empty() && env.flake.is_none() {
+        return Err(AppError::msg(
+            "`malm shell` requires at least one package spec or `--flake <REF>`",
+        ));
+    }
+    Ok(SubOutcome::Cmd(Commands::Shell(env)))
+}
 
 pub(super) fn parse_run<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
     let mut out = RunArgs::default();
@@ -115,9 +184,7 @@ pub(super) fn parse_update<I: Iterator<Item = OsString>>(
 }
 
 pub(super) fn parse_x<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Result<SubOutcome> {
-    let mut specs = Vec::new();
-    let mut lib = false;
-    let mut backend = None;
+    let mut env = EphemeralArgs::default();
     let mut cmd = Vec::new();
 
     while let Some(raw) = it.next_os() {
@@ -129,31 +196,33 @@ pub(super) fn parse_x<I: Iterator<Item = OsString>>(it: &mut ArgIter<I>) -> Resu
             .into_string()
             .map_err(|bad| AppError::msg(format!("invalid UTF-8 argument: `{}`", bad.display())))?;
         if let Some(val) = it.take_flag_value(&arg, "--backend")? {
-            backend = Some(val);
+            env.backend = Some(val);
+            continue;
+        }
+        if let Some(val) = it.take_flag_value(&arg, "--flake")? {
+            env.flake = Some(val);
             continue;
         }
         match arg.as_str() {
             "-h" | "--help" => return Ok(SubOutcome::Help(X_HELP.to_owned())),
             "--json" => it.json = true,
-            "--lib" => lib = true,
+            "--lib" => env.lib = true,
+            "--shell-hook" => env.shell_hook = true,
             s if s.starts_with('-') => {
                 return Err(AppError::msg(format!("unexpected option `{s}` for `x`")));
             }
-            _ => specs.push(arg),
+            _ => env.specs.push(arg),
         }
     }
-    if specs.is_empty() {
-        return Err(AppError::msg("`malm x` requires at least one package spec"));
+    if env.specs.is_empty() && env.flake.is_none() {
+        return Err(AppError::msg(
+            "`malm x` requires at least one package spec or `--flake <REF>`",
+        ));
     }
     if cmd.is_empty() {
         return Err(AppError::msg("`malm x` requires `-- <command> [args...]`"));
     }
-    Ok(SubOutcome::Cmd(Commands::X {
-        specs,
-        lib,
-        backend,
-        cmd,
-    }))
+    Ok(SubOutcome::Cmd(Commands::X { env, cmd }))
 }
 
 pub(super) fn parse_explain<I: Iterator<Item = OsString>>(

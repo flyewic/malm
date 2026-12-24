@@ -22,7 +22,7 @@ const BASH_COMPLETIONS: &str = r#"_malm() {
     fi
     case "${COMP_WORDS[1]}" in
         init)
-            COMPREPLY=( $(compgen -W "--luau --json" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--luau --flake --json" -- "${cur}") )
             ;;
         run)
             local task="" seen_dd=0 i w
@@ -64,7 +64,7 @@ const BASH_COMPLETIONS: &str = r#"_malm() {
             COMPREPLY=( $(compgen -W "--setup --json" -- "${cur}") )
             ;;
         explain)
-            COMPREPLY=( $(compgen -W "malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.luau.ctx.json malm.luau.ctx.style malm.luau.ctx.ui malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path ctx.json ctx.style ctx.ui fs path json style ui toml --json" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.luau.ctx.json malm.luau.ctx.style malm.luau.ctx.ui malm.toml backends cache env flake gc versions luau task ctx ctx.fs ctx.path ctx.json ctx.style ctx.ui fs path json style ui toml devshell --json" -- "${cur}") )
             ;;
         validate)
             COMPREPLY=( $(compgen -W "--backend --json" -- "${cur}") )
@@ -109,7 +109,7 @@ const BASH_COMPLETIONS: &str = r#"_malm() {
             fi
             ;;
         shell|x)
-            COMPREPLY=( $(compgen -W "--lib --backend --json" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--flake --shell-hook --lib --backend --json" -- "${cur}") )
             ;;
         search|versions)
             COMPREPLY=( $(compgen -W "--backend --json" -- "${cur}") )
@@ -194,7 +194,10 @@ _malm() {
         args)
             case "$words[1]" in
                 init)
-                    _arguments '--luau[Create starter malm.luau]'
+                    _arguments \
+                        '--luau[Create starter malm.luau]' \
+                        '--flake=[Configure flake devShell]:flake_ref:' \
+                        '--json[Emit machine-readable JSON]'
                     ;;
                 run)
                     local task="" seen_dd=0 i w
@@ -249,7 +252,7 @@ _malm() {
                         '*:package:_malm_packages'
                     ;;
                 explain)
-                    _values 'topic' malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.luau.ctx.json malm.luau.ctx.style malm.luau.ctx.ui malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path ctx.json ctx.style ctx.ui fs path json style ui toml
+                    _values 'topic' malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.luau.ctx.json malm.luau.ctx.style malm.luau.ctx.ui malm.toml backends cache env flake gc versions luau task ctx ctx.fs ctx.path ctx.json ctx.style ctx.ui fs path json style ui toml devshell
                     ;;
                 validate)
                     _arguments '--backend[Test compatibility against backend]:backend:(nix aqua)'
@@ -262,6 +265,14 @@ _malm() {
                     ;;
                 cache)
                     _values 'action' gc
+                    ;;
+                shell|x)
+                    _arguments \
+                        '--flake[Use Nix flake devShell]:flake_ref:' \
+                        '--shell-hook[Capture shellHook env diff at build time]' \
+                        '--lib[Treat specs as libraries]' \
+                        '--backend[Explicit backend override]:backend:(nix aqua)' \
+                        '--json[Emit machine-readable JSON]'
                     ;;
                 clean)
                     _arguments \
@@ -352,18 +363,21 @@ complete -c malm -n '__fish_use_subcommand' -a 'doctor' -d 'Inspect configs, cac
 complete -c malm -n '__fish_use_subcommand' -a 'clean' -d 'Clean cached environments and GC roots'
 complete -c malm -n '__fish_use_subcommand' -a 'cache' -d 'Manage local cache'
 complete -c malm -n '__fish_seen_subcommand_from init' -l luau -d 'Create starter malm.luau'
+complete -c malm -n '__fish_seen_subcommand_from init' -l flake -d 'Configure [flake] devShell'
 complete -c malm -n '__fish_seen_subcommand_from run' -l dry-run -d 'Preview steps without executing'
 complete -c malm -n '__fish_seen_subcommand_from run' -s y -l yes -d 'Skip confirmation prompts'
 complete -c malm -n '__fish_seen_subcommand_from run' -l no-deps -d 'Skip task dependencies'
 complete -c malm -n '__fish_seen_subcommand_from run' -a '(__fish_malm_run_complete)'
 complete -c malm -n '__fish_seen_subcommand_from tasks' -s a -l all -d 'Include private tasks'
 complete -c malm -n '__fish_seen_subcommand_from types' -l setup -d 'Write .malm/malm.luau and configure .luaurc'
-complete -c malm -n '__fish_seen_subcommand_from explain' -a 'malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.luau.ctx.json malm.luau.ctx.style malm.luau.ctx.ui malm.toml backends cache env gc versions luau task ctx ctx.fs ctx.path ctx.json ctx.style ctx.ui fs path json style ui toml'
+complete -c malm -n '__fish_seen_subcommand_from explain' -a 'malm.luau malm.luau.task malm.luau.ctx malm.luau.ctx.fs malm.luau.ctx.path malm.luau.ctx.json malm.luau.ctx.style malm.luau.ctx.ui malm.toml backends cache env flake gc versions luau task ctx ctx.fs ctx.path ctx.json ctx.style ctx.ui fs path json style ui toml devshell'
 complete -c malm -n '__fish_seen_subcommand_from validate' -l backend -x -a 'nix aqua' -d 'Test compatibility against backend'
 complete -c malm -n '__fish_seen_subcommand_from help' -a 'init use remove install update list run tasks check validate types explain shell x search versions activate completions doctor clean cache help'
 complete -c malm -n '__fish_seen_subcommand_from activate completions' -a 'bash zsh fish'
 complete -c malm -n '__fish_seen_subcommand_from cache' -a 'gc'
 complete -c malm -n '__fish_seen_subcommand_from use shell x' -l lib -d 'Treat specs as libraries'
+complete -c malm -n '__fish_seen_subcommand_from shell x' -l flake -d 'Use Nix flake devShell'
+complete -c malm -n '__fish_seen_subcommand_from shell x' -l shell-hook -d 'Capture shellHook env diff at build time'
 complete -c malm -n '__fish_seen_subcommand_from use remove' -s g -l global -d 'Edit global config'
 complete -c malm -n '__fish_seen_subcommand_from remove' -l tool -d 'Only remove from tools'
 complete -c malm -n '__fish_seen_subcommand_from remove' -l lib -d 'Only remove from libraries'

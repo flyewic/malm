@@ -178,7 +178,7 @@ pub fn validate_store_path(path: &str) -> Result<(), BackendError> {
 }
 
 /// Validates a path segment extracted from `nix print-dev-env` (`/nix/store/...` with no `..`).
-pub(super) fn is_safe_store_subpath(segment: &str) -> bool {
+pub(crate) fn is_safe_store_subpath(segment: &str) -> bool {
     segment.starts_with("/nix/store/")
         && !segment.contains("..")
         && !segment.bytes().any(|b| b.is_ascii_control())

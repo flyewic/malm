@@ -97,6 +97,21 @@ pub struct RealizeRequest<'a> {
     pub package_dirs: BTreeMap<(PackageKind, String), PathBuf>,
 }
 
+/// Request passed to [`Backend::realize_flake_dev_shell`] to realize a Nix flake `devShell`.
+#[derive(Debug)]
+pub struct FlakeDevShellRequest<'a> {
+    /// Deterministic `blake3` environment key.
+    pub env_key: &'a str,
+    /// Flake devShell reference (e.g. `".#default"`, `"."`, `"github:org/repo#dev"`).
+    pub dev_shell: &'a str,
+    /// Root cache directory (e.g. `~/.cache/malm`).
+    pub cache_dir: &'a Path,
+    /// Directory containing the config file (or cwd) for resolving relative flake refs.
+    pub project_dir: Option<&'a Path>,
+    /// Whether to evaluate `shellHook` once at build time and capture its exported env diff.
+    pub run_shell_hook: bool,
+}
+
 /// Result of realizing a backend's packages into the local machine.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealizedEnv {
@@ -185,6 +200,22 @@ pub trait Backend: Send + Sync {
     ///
     /// Returns [`BackendError`] if building or fetching packages fails.
     fn realize(&self, req: &RealizeRequest<'_>) -> Result<RealizedEnv, BackendError>;
+
+    /// Realizes a Nix flake `devShell` (e.g. `.#default`) locally and returns its [`RealizedEnv`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if this backend does not support flake devShells or realization
+    /// fails.
+    fn realize_flake_dev_shell(
+        &self,
+        _req: &FlakeDevShellRequest<'_>,
+    ) -> Result<RealizedEnv, BackendError> {
+        Err(BackendError::Realize(format!(
+            "backend `{}` does not support flake devShells",
+            self.name()
+        )))
+    }
 
     /// Returns whether this backend supports the given package kind (`Tool` or `Library`).
     fn supports_kind(&self, _kind: PackageKind) -> bool {

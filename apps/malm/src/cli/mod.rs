@@ -8,7 +8,9 @@ mod types;
 
 pub(crate) use completions::render_completions;
 pub(crate) use parse::parse_args;
-pub(crate) use types::{CacheAction, CleanArgs, Commands, CompleteKind, ParseOutcome, RunArgs};
+pub(crate) use types::{
+    CacheAction, CleanArgs, Commands, CompleteKind, EphemeralArgs, ParseOutcome, RunArgs,
+};
 
 #[cfg(test)]
 mod tests {
@@ -101,7 +103,10 @@ mod tests {
         let init_luau = parse(&["malm", "init", "--luau"]).unwrap();
         assert!(matches!(
             init_luau.command,
-            Some(Commands::Init { luau: true })
+            Some(Commands::Init {
+                luau: true,
+                flake: None,
+            })
         ));
 
         let run_cmd = parse(&[
@@ -217,5 +222,44 @@ mod tests {
                 prior,
             })) if task == "deploy" && cur == "env=" && prior == ["region=us"]
         ));
+    }
+
+    #[test]
+    fn parses_flake_flags_for_init_shell_and_x() {
+        assert!(matches!(
+            parse(&["malm", "init", "--flake"]).unwrap().command,
+            Some(Commands::Init {
+                luau: false,
+                flake: Some(ref f),
+            }) if f == ".#default"
+        ));
+        assert!(matches!(
+            parse(&["malm", "init", "--luau", "--flake=.#dev"]).unwrap().command,
+            Some(Commands::Init {
+                luau: true,
+                flake: Some(ref f),
+            }) if f == ".#dev"
+        ));
+        assert!(matches!(
+            parse(&["malm", "shell", "--flake", ".#default", "--shell-hook"])
+                .unwrap()
+                .command,
+            Some(Commands::Shell(ref args))
+                if args.specs.is_empty()
+                    && args.flake.as_deref() == Some(".#default")
+                    && args.shell_hook
+        ));
+        assert!(matches!(
+            parse(&["malm", "x", "--flake=.#dev", "--", "cargo", "test"])
+                .unwrap()
+                .command,
+            Some(Commands::X { ref env, ref cmd })
+                if env.specs.is_empty()
+                    && env.flake.as_deref() == Some(".#dev")
+                    && !env.shell_hook
+                    && cmd == &["cargo", "test"]
+        ));
+        assert!(parse(&["malm", "init", "--flake=.#default", "extra"]).is_err());
+        assert!(parse(&["malm", "init", "--flake", "--luau", "extra"]).is_err());
     }
 }

@@ -8,10 +8,15 @@ use std::process::Command;
 
 use log::debug;
 use malm_backend::{BackendError, RealizedEnv};
+use malm_core::config::is_blocked_env_key;
 use malm_core::env::EnvPatch;
 use malm_core::lockfile::PackageKind;
+use malm_core::shell::{is_reserved_env_name, is_valid_shell_ident};
 
-use crate::nix_expr::{NixPlatformRef, validate_store_path};
+use crate::nix_expr::{
+    NixPlatformRef, is_devshell_prepend_var, is_ignored_devshell_var, is_safe_store_subpath,
+    is_store_only_prepend_var, validate_store_path,
+};
 use crate::nixhub::{OutputRecord, PlatformRecord, ReleaseRecord};
 
 /// Drops search-path entries for directories a package doesn't actually ship.
@@ -311,14 +316,7 @@ pub(crate) fn run_nix_build_expr(expr: &str, out_link: &Path) -> Result<(), Back
     Ok(())
 }
 
-pub(crate) fn run_nix_print_dev_env(
-    expr: &str,
-    profile_link: &Path,
-) -> Result<Vec<u8>, BackendError> {
-    debug!(
-        "running nix print-dev-env --json for {}",
-        profile_link.display()
-    );
+fn nix_print_dev_env_base_cmd() -> Command {
     // Resolve `nix` from parent PATH before `env_clear()` so NixOS, macOS, and standard Nix installs work.
     let nix_bin = resolve_executable("nix");
     let mut cmd = Command::new(&nix_bin);
@@ -347,8 +345,29 @@ pub(crate) fn run_nix_print_dev_env(
             cmd.env(key, val);
         }
     }
-    cmd.env("PATH", "/usr/bin:/bin");
+    let mut path_dirs = Vec::new();
+    if let Some(git_dir) = resolve_executable("git").parent().filter(|p| p.is_dir()) {
+        path_dirs.push(git_dir.to_path_buf());
+    }
+    path_dirs.push(PathBuf::from("/usr/bin"));
+    path_dirs.push(PathBuf::from("/bin"));
+    if let Ok(joined) = env::join_paths(path_dirs) {
+        cmd.env("PATH", joined);
+    } else {
+        cmd.env("PATH", "/usr/bin:/bin");
+    }
+    cmd
+}
 
+pub(crate) fn run_nix_print_dev_env(
+    expr: &str,
+    profile_link: &Path,
+) -> Result<Vec<u8>, BackendError> {
+    debug!(
+        "running nix print-dev-env --json for {}",
+        profile_link.display()
+    );
+    let mut cmd = nix_print_dev_env_base_cmd();
     let output = cmd
         .args([
             "print-dev-env",
@@ -371,4 +390,178 @@ pub(crate) fn run_nix_print_dev_env(
         )));
     }
     Ok(output.stdout)
+}
+
+pub(crate) fn run_nix_print_dev_env_installable(
+    installable: &str,
+    profile_link: &Path,
+    cwd: Option<&Path>,
+) -> Result<Vec<u8>, BackendError> {
+    debug!(
+        "running nix print-dev-env --json for `{installable}` -> {}",
+        profile_link.display()
+    );
+    let mut cmd = nix_print_dev_env_base_cmd();
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let output = cmd
+        .args([
+            "print-dev-env",
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "--json",
+            "--profile",
+        ])
+        .arg(profile_link)
+        .arg(installable)
+        .output()
+        .map_err(|e| BackendError::Realize(format!("failed to spawn nix print-dev-env: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(BackendError::Realize(format!(
+            "nix print-dev-env failed for `{installable}`: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(output.stdout)
+}
+
+/// Evaluates `shellHook` once at build time in a clean subshell and merges any newly exported
+/// environment variables or prepended `PATH` entries into `patch`.
+pub(crate) fn capture_shell_hook_diff(
+    hook_script: &str,
+    patch: &mut EnvPatch,
+    project_dir: Option<&Path>,
+) -> Result<(), BackendError> {
+    let bash_bin = resolve_executable("bash");
+    let mut seeded: BTreeMap<String, String> = BTreeMap::new();
+    for key in ["HOME", "USER", "TMPDIR"] {
+        if let Ok(val) = env::var(key) {
+            seeded.insert(key.to_owned(), val);
+        }
+    }
+
+    let mut path_parts = patch.path_prepend.clone();
+    path_parts.push("/usr/bin".to_owned());
+    path_parts.push("/bin".to_owned());
+    let seeded_path = path_parts.join(":");
+    seeded.insert("PATH".to_owned(), seeded_path);
+
+    for (k, entries) in &patch.env_prepend {
+        seeded.insert(k.clone(), entries.join(":"));
+    }
+    for (k, v) in &patch.env_set {
+        seeded.insert(k.clone(), v.clone());
+    }
+
+    let mut cmd = Command::new(&bash_bin);
+    cmd.env_clear();
+    for (k, v) in &seeded {
+        cmd.env(k, v);
+    }
+    if let Some(dir) = project_dir {
+        cmd.current_dir(dir);
+    }
+    // Pass `hook_script` as positional `$1` (not an env var) so it cannot leak into captured env,
+    // route hook stdout to stderr so fd 1 stays pure, propagate non-zero exit status, and emit
+    // NUL-delimited records with pure bash builtins (works on macOS where BSD `env` lacks `-0`).
+    let output = cmd
+        .args([
+            "-c",
+            "eval \"$1\" 1>&2 || exit $?; while IFS= read -r __k; do printf '%s=%s\\0' \"$__k\" \"${!__k}\"; done < <(compgen -e)",
+            "--",
+            hook_script,
+        ])
+        .output()
+        .map_err(|e| BackendError::Realize(format!("failed to execute flake shellHook: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(BackendError::Realize(format!(
+            "flake shellHook failed: {}",
+            stderr.trim()
+        )));
+    }
+
+    let seeded_path_set: BTreeSet<&str> = seeded
+        .get("PATH")
+        .map_or_default(|p| p.split(':').collect());
+
+    for record in output.stdout.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Ok(entry) = std::str::from_utf8(record) else {
+            continue;
+        };
+        let Some((k, v)) = entry.split_once('=') else {
+            continue;
+        };
+        if is_ignored_devshell_var(k) || !is_valid_shell_ident(k) || is_reserved_env_name(k) {
+            continue;
+        }
+        if k == "PATH" {
+            prepend_new_segments(
+                &mut patch.path_prepend,
+                v,
+                &seeded_path_set,
+                SegmentFilter::Any,
+            );
+            continue;
+        }
+        if is_devshell_prepend_var(k) {
+            let old_set: BTreeSet<&str> = seeded.get(k).map_or_default(|s| s.split(':').collect());
+            let slot = patch.env_prepend.entry(k.to_owned()).or_default();
+            let filter = if is_store_only_prepend_var(k) {
+                SegmentFilter::StoreOnly
+            } else {
+                SegmentFilter::Any
+            };
+            prepend_new_segments(slot, v, &old_set, filter);
+            continue;
+        }
+        if is_blocked_env_key(k) {
+            continue;
+        }
+        if seeded.get(k).map(String::as_str) != Some(v) {
+            patch.env_set.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    patch.env_prepend.retain(|_, entries| !entries.is_empty());
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum SegmentFilter {
+    Any,
+    StoreOnly,
+}
+
+fn prepend_new_segments(
+    slot: &mut Vec<String>,
+    value: &str,
+    seeded: &BTreeSet<&str>,
+    filter: SegmentFilter,
+) {
+    let mut extra: Vec<String> = Vec::new();
+    for seg in value.split(':') {
+        let trimmed = seg.trim();
+        let allowed = match filter {
+            SegmentFilter::StoreOnly => is_safe_store_subpath(trimmed),
+            SegmentFilter::Any => !trimmed.is_empty(),
+        };
+        if allowed
+            && !seeded.contains(trimmed)
+            && !slot.iter().any(|e| e == trimmed)
+            && !extra.iter().any(|e| e == trimmed)
+        {
+            extra.push(trimmed.to_owned());
+        }
+    }
+    if !extra.is_empty() {
+        extra.append(slot);
+        *slot = extra;
+    }
 }

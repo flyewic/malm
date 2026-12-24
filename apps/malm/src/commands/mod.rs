@@ -45,13 +45,13 @@ pub(crate) trait Command {
 impl Command for Commands {
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<ExitCode> {
         match self {
-            Self::Init { luau } => {
+            Self::Init { luau, flake } => {
                 let format = if *luau {
                     project::InitFormat::Luau
                 } else {
                     project::InitFormat::Toml
                 };
-                project::cmd_init(format, ctx)
+                project::cmd_init(format, flake.as_deref(), ctx)
             }
             Self::Use {
                 specs,
@@ -103,23 +103,8 @@ impl Command for Commands {
                 project::cmd_types(action, ctx)
             }
             Self::Explain { topic } => explain::cmd_explain(topic.as_deref(), ctx.mode),
-            Self::Shell {
-                specs,
-                lib,
-                backend,
-            } => ephemeral::cmd_ephemeral(ctx, specs, package_kind(*lib), backend.as_deref(), None),
-            Self::X {
-                specs,
-                lib,
-                backend,
-                cmd,
-            } => ephemeral::cmd_ephemeral(
-                ctx,
-                specs,
-                package_kind(*lib),
-                backend.as_deref(),
-                Some(cmd),
-            ),
+            Self::Shell(args) => args.execute(ctx),
+            Self::X { env, cmd } => ephemeral::run_ephemeral(ctx, env, Some(cmd)),
             Self::Search { query, backend } => query::cmd_search(ctx, backend.as_deref(), query),
             Self::Versions { package, backend } => {
                 query::cmd_versions(ctx, backend.as_deref(), package)
